@@ -300,6 +300,7 @@ mod tests {
             DiscoveredModule {
                 manifest,
                 directory: self.0.clone(),
+                git_revision: None,
             }
         }
         fn config(&self) -> serde_json::Value {

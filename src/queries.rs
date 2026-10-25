@@ -746,6 +746,43 @@ fn current_autostart(discovered: &crate::module_manager::DiscoveredModule) -> bo
         .unwrap_or(discovered.manifest.autostart)
 }
 
+/// Build the `module_list` JSON row for a module found on disk.
+///
+/// Kept as a pure helper so the manifest `version` and cached `git_commit`
+/// (null when not a git work tree) are directly testable.
+#[allow(clippy::too_many_arguments)]
+fn discovered_module_entry(
+    name: &str,
+    discovered: &crate::module_manager::DiscoveredModule,
+    price: u32,
+    min_rank: f32,
+    authority: u32,
+    avg_ms: Option<f32>,
+    credential_values: std::collections::HashMap<String, String>,
+    config_complete: bool,
+) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "description": discovered.manifest.description,
+        "version": discovered.manifest.version,
+        "git_commit": discovered.git_revision,
+        "uuid7": null,
+        "position": "unknown",
+        "priority": null,
+        "autostart": current_autostart(discovered),
+        "price": price,
+        "min_rank": min_rank,
+        "authority": authority,
+        "avg_ms": avg_ms,
+        "connected_at": null,
+        "shutdown_at": null,
+        "credentials": discovered.manifest.credentials,
+        "directory": discovered.directory.to_string_lossy().to_string(),
+        "credential_values": credential_values,
+        "config_complete": config_complete,
+    })
+}
+
 /// The LIVE gate fields (`price`, `min_rank`, `authority`) for a discovered
 /// module, re-read from its manifest on disk. The TUI edits a module's manifest
 /// at runtime (price / rank gate / authority); the cached discovery snapshot
@@ -987,24 +1024,16 @@ async fn dispatch(
                 };
                 entries.insert(
                     name.clone(),
-                    serde_json::json!({
-                        "name": name,
-                        "description": discovered.manifest.description,
-                        "uuid7": null,
-                        "position": "unknown",
-                        "priority": null,
-                        "autostart": current_autostart(discovered),
-                        "price": price,
-                        "min_rank": min_rank,
-                        "authority": authority,
-                        "avg_ms": module_timings.get(name.as_str()).copied(),
-                        "connected_at": null,
-                        "shutdown_at": null,
-                        "credentials": discovered.manifest.credentials,
-                        "directory": discovered.directory.to_string_lossy().to_string(),
-                        "credential_values": exposed_values,
-                        "config_complete": config_complete,
-                    }),
+                    discovered_module_entry(
+                        name,
+                        discovered,
+                        price,
+                        min_rank,
+                        authority,
+                        module_timings.get(name.as_str()).copied(),
+                        exposed_values,
+                        config_complete,
+                    ),
                 );
             }
 
@@ -1013,6 +1042,8 @@ async fn dispatch(
                 let entry = entries.entry(m.name.clone()).or_insert_with(|| {
                     serde_json::json!({
                         "name": m.name,
+                        "version": "",
+                        "git_commit": null,
                         "uuid7": null,
                         "position": "unknown",
                         "priority": null,
@@ -1049,6 +1080,8 @@ async fn dispatch(
                 let entry = entries.entry(s.module_name.clone()).or_insert_with(|| {
                     serde_json::json!({
                         "name": s.module_name,
+                        "version": "",
+                        "git_commit": null,
                         "uuid7": null,
                         "position": "unknown",
                         "priority": null,
@@ -1095,6 +1128,14 @@ async fn dispatch(
             // wrapped in a new top-level object. The values are identical on
             // every row; the TUI reads them from the first.
             for entry in entries.values_mut() {
+                // Rows that only ever came from modules.json / live sessions
+                // still carry the TUI's SEMVER + GIT columns, just empty.
+                if entry.get("version").is_none() {
+                    entry["version"] = serde_json::json!("");
+                }
+                if entry.get("git_commit").is_none() {
+                    entry["git_commit"] = serde_json::Value::Null;
+                }
                 entry["modules_configured"] = serde_json::json!(modules_configured);
                 entry["modules_live"] = serde_json::json!(modules_live);
                 entry["modules_ready"] = serde_json::json!(modules_ready);
@@ -4866,6 +4907,7 @@ fn current_autostart_reads_the_live_manifest_not_the_discovery_snapshot() {
             authority: crate::module_manager::default_authority(),
         },
         directory: dir.clone(),
+        git_revision: None,
     };
     // Discovery snapshot says false; the file says false -> false.
     assert!(!current_autostart(&discovered));
@@ -4892,6 +4934,59 @@ fn current_autostart_reads_the_live_manifest_not_the_discovery_snapshot() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn discovered_module_entry_exposes_version_and_git_commit() {
+    let manifest: crate::module_manager::ModuleManifest = serde_json::from_value(
+        serde_json::json!({ "name": "m", "version": "1.2.3" }),
+    )
+    .expect("minimal manifest deserializes");
+    let discovered = crate::module_manager::DiscoveredModule {
+        manifest,
+        directory: std::path::PathBuf::from("/nonexistent/cockatiel-module"),
+        git_revision: Some("abc1234".to_string()),
+    };
+
+    let entry = discovered_module_entry(
+        "m",
+        &discovered,
+        0,
+        0.0,
+        crate::module_manager::default_authority(),
+        None,
+        HashMap::new(),
+        false,
+    );
+
+    assert_eq!(entry["version"], serde_json::json!("1.2.3"));
+    assert_eq!(entry["git_commit"], serde_json::json!("abc1234"));
+}
+
+#[test]
+fn discovered_module_entry_reports_null_git_commit_when_unknown() {
+    let manifest: crate::module_manager::ModuleManifest =
+        serde_json::from_value(serde_json::json!({ "name": "m" }))
+            .expect("minimal manifest deserializes");
+    let discovered = crate::module_manager::DiscoveredModule {
+        manifest,
+        directory: std::path::PathBuf::from("/nonexistent/cockatiel-module"),
+        git_revision: None,
+    };
+
+    let entry = discovered_module_entry(
+        "m",
+        &discovered,
+        0,
+        0.0,
+        crate::module_manager::default_authority(),
+        None,
+        HashMap::new(),
+        false,
+    );
+
+    assert_eq!(entry["version"], serde_json::json!(""));
+    assert!(entry["git_commit"].is_null());
+}
+
 #[cfg(test)]
 fn stale_gate_discovered(dir: &std::path::Path) -> crate::module_manager::DiscoveredModule {
     crate::module_manager::DiscoveredModule {
@@ -4915,6 +5010,7 @@ fn stale_gate_discovered(dir: &std::path::Path) -> crate::module_manager::Discov
             authority: 0,
         },
         directory: dir.to_path_buf(),
+        git_revision: None,
     }
 }
 

@@ -121,6 +121,48 @@ pub fn default_authority() -> u32 {
 pub struct DiscoveredModule {
     pub manifest: ModuleManifest,
     pub directory: PathBuf,
+    /// Short (7-char) HEAD revision of the module's own git checkout, resolved
+    /// once at discovery. `None` when the directory is not the root of a git
+    /// work tree (including when it merely sits inside an unrelated parent
+    /// repo) or git is unavailable.
+    pub git_revision: Option<String>,
+}
+
+/// Run a git subcommand against `directory`, returning trimmed stdout on
+/// success. Any failure (git missing, non-zero exit, non-UTF-8, empty output)
+/// yields `None` — discovery must never fail because of git.
+fn git_stdout(directory: &Path, args: &[&str]) -> Option<String> {
+    let output = std::process::Command::new("git")
+        .arg("-C")
+        .arg(directory)
+        .args(args)
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+/// Resolve the short HEAD revision of the git work tree rooted exactly at
+/// `directory`.
+///
+/// The show-toplevel equality check is essential: a module directory nested
+/// inside an unrelated parent repo would otherwise inherit that repo's SHA.
+fn resolve_git_revision(directory: &Path) -> Option<String> {
+    let toplevel = PathBuf::from(git_stdout(directory, &["rev-parse", "--show-toplevel"])?);
+    let module_dir = directory.canonicalize().ok()?;
+    let toplevel = toplevel.canonicalize().ok()?;
+    if toplevel != module_dir {
+        return None;
+    }
+    git_stdout(directory, &["rev-parse", "--short=7", "HEAD"])
 }
 
 #[derive(Debug, Default)]
@@ -263,6 +305,7 @@ impl ModuleRegistry {
         Ok(Some(DiscoveredModule {
             manifest,
             directory: directory.to_path_buf(),
+            git_revision: resolve_git_revision(directory),
         }))
     }
 
@@ -285,6 +328,27 @@ mod tests {
 
     fn temp_root(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("ckt-modmgr-{}-{}", tag, uuid::Uuid::now_v7()))
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> Option<String> {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        Some(String::from_utf8(output.stdout).ok()?.trim().to_string())
+    }
+
+    fn git_available() -> bool {
+        std::process::Command::new("git")
+            .arg("--version")
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false)
     }
 
     fn write_manifest(dir: &Path, name: &str, kind: &str) {
@@ -383,5 +447,80 @@ mod tests {
         assert!(registry.get("actual-module").is_some());
         assert_eq!(registry.len(), 1);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn git_revision_is_none_without_a_repository() {
+        let dir = temp_root("nogit");
+        write_manifest(&dir, "plain-module", "module");
+
+        let discovered = ModuleRegistry::load_manifest(&dir)
+            .expect("manifest loads")
+            .expect("module is discovered");
+        assert_eq!(discovered.git_revision, None);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn git_revision_is_the_short_head_of_the_module_repo() {
+        if !git_available() {
+            eprintln!("skipping: git is not available");
+            return;
+        }
+
+        let dir = temp_root("git-module");
+        write_manifest(&dir, "git-module", "module");
+
+        let initialized = git(&dir, &["init"]).is_some()
+            && git(&dir, &["config", "user.email", "test@example.com"]).is_some()
+            && git(&dir, &["config", "user.name", "Cockatiel Test"]).is_some()
+            && git(&dir, &["add", "."]).is_some()
+            && git(&dir, &["commit", "-m", "init"]).is_some();
+        if !initialized {
+            eprintln!("skipping: could not initialize a test git repository");
+            let _ = fs::remove_dir_all(&dir);
+            return;
+        }
+
+        let expected = git(&dir, &["rev-parse", "--short=7", "HEAD"])
+            .expect("expected short revision");
+        assert_eq!(expected.len(), 7);
+
+        let discovered = ModuleRegistry::load_manifest(&dir)
+            .expect("manifest loads")
+            .expect("module is discovered");
+        assert_eq!(discovered.git_revision.as_deref(), Some(expected.as_str()));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_module_nested_inside_an_unrelated_repo_has_no_revision() {
+        if !git_available() {
+            eprintln!("skipping: git is not available");
+            return;
+        }
+
+        let parent = temp_root("unrelated-repo");
+        fs::create_dir_all(&parent).unwrap();
+        if git(&parent, &["init"]).is_none() {
+            eprintln!("skipping: could not initialize a test git repository");
+            let _ = fs::remove_dir_all(&parent);
+            return;
+        }
+
+        let module_dir = parent.join("nested-module");
+        write_manifest(&module_dir, "nested-module", "module");
+
+        let discovered = ModuleRegistry::load_manifest(&module_dir)
+            .expect("manifest loads")
+            .expect("module is discovered");
+        assert_eq!(
+            discovered.git_revision, None,
+            "a nested module must not inherit its unrelated parent repo's SHA"
+        );
+
+        let _ = fs::remove_dir_all(&parent);
     }
 }
