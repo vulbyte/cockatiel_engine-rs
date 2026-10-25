@@ -74,6 +74,31 @@ pub(crate) struct QueryOutcome {
     pub error: String,
 }
 
+/// The engine's build identity, stamped into the binary by `build.rs`.
+///
+/// Kept separate from the `engine_info` payload so the values can be asserted
+/// without constructing an engine/config.
+fn engine_build_identity() -> (&'static str, &'static str) {
+    (env!("CARGO_PKG_VERSION"), env!("COCKATIEL_GIT_HASH"))
+}
+
+/// The pure `engine_info` JSON payload: connection metadata plus the build
+/// identity the TUI renders as `Engine: v<version> (<commit>)`.
+fn engine_info_json(
+    port: u16,
+    pin: serde_json::Value,
+    timeline_database_location: &str,
+) -> serde_json::Value {
+    let (version, git_commit) = engine_build_identity();
+    serde_json::json!({
+        "port": port,
+        "pin": pin,
+        "timeline_database_location": timeline_database_location,
+        "version": version,
+        "git_commit": git_commit,
+    })
+}
+
 impl QueryOutcome {
     fn success(blob: Vec<u8>) -> Self {
         Self {
@@ -1115,11 +1140,11 @@ async fn dispatch(
             } else {
                 serde_json::Value::Null
             };
-            let json = serde_json::json!({
-                "port": config.port,
-                "pin": pin,
-                "timeline_database_location": config.timeline_database_location,
-            })
+            let json = engine_info_json(
+                config.port,
+                pin,
+                &config.timeline_database_location,
+            )
             .to_string();
             QueryOutcome::success(json.into_bytes())
         }
@@ -5113,4 +5138,33 @@ fn stream_schedule_load_round_trips_through_disk() {
     assert!(reloaded.statuses.is_empty());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn engine_info_carries_the_semver_and_git_commit() {
+    let json = engine_info_json(
+        9734,
+        serde_json::json!(123456),
+        "./cockatiel_data.db",
+    );
+
+    assert_eq!(
+        json.get("version").and_then(|v| v.as_str()),
+        Some(env!("CARGO_PKG_VERSION")),
+        "engine_info must report the crate's semver"
+    );
+    // Outside a git checkout the build script stamps "unknown"; the key is
+    // still present and non-empty either way.
+    let commit = json
+        .get("git_commit")
+        .and_then(|v| v.as_str())
+        .expect("engine_info must report a git_commit");
+    assert!(!commit.is_empty(), "git_commit must never be empty");
+
+    // The pre-existing connection fields are untouched.
+    assert_eq!(json.get("port").and_then(|v| v.as_u64()), Some(9734));
+    assert_eq!(
+        json.get("timeline_database_location").and_then(|v| v.as_str()),
+        Some("./cockatiel_data.db")
+    );
 }
