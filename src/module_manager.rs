@@ -50,6 +50,11 @@ pub struct ModuleManifest {
     #[serde(default)]
     pub version: String,
 
+    /// Optional UI accent colour (hex, e.g. `#9146FF`) supplied by the module
+    /// author. Empty means "no preference"; the TUI picks a fallback.
+    #[serde(default)]
+    pub color: String,
+
     /// Non-empty for core components (engine/tui/user-db/test-runner); a
     /// launchable plugin leaves it empty or sets `"module"`. Discovery skips
     /// anything else — the engine's own `modules/` now holds the user-db
@@ -522,5 +527,17 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn manifest_color_is_optional_and_parsed() {
+        let with_color: ModuleManifest =
+            serde_json::from_value(serde_json::json!({ "name": "m", "color": "#9146FF" }))
+                .expect("manifest with color deserializes");
+        assert_eq!(with_color.color, "#9146FF");
+
+        let without: ModuleManifest = serde_json::from_value(serde_json::json!({ "name": "m" }))
+            .expect("minimal manifest deserializes");
+        assert_eq!(without.color, "");
     }
 }

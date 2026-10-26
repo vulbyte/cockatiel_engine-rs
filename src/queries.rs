@@ -765,6 +765,7 @@ fn discovered_module_entry(
         "name": name,
         "description": discovered.manifest.description,
         "version": discovered.manifest.version,
+        "color": discovered.manifest.color,
         "git_commit": discovered.git_revision,
         "uuid7": null,
         "position": "unknown",
@@ -781,6 +782,22 @@ fn discovered_module_entry(
         "credential_values": credential_values,
         "config_complete": config_complete,
     })
+}
+
+/// Apply the empty defaults every `module_list` row carries even when it only
+/// came from `modules.json` or a live session (never discovered on disk).
+/// Kept as a pure helper so the fallback columns (`version`, `git_commit`,
+/// `color`) are directly testable.
+fn apply_module_row_defaults(entry: &mut serde_json::Value) {
+    if entry.get("version").is_none() {
+        entry["version"] = serde_json::json!("");
+    }
+    if entry.get("git_commit").is_none() {
+        entry["git_commit"] = serde_json::Value::Null;
+    }
+    if entry.get("color").is_none() {
+        entry["color"] = serde_json::json!("");
+    }
 }
 
 /// The LIVE gate fields (`price`, `min_rank`, `authority`) for a discovered
@@ -909,6 +926,81 @@ pub(crate) async fn handle_query_request(
     // the branch internals that key off the string keep working.
     let query_id = op.as_str_name().to_ascii_lowercase();
     dispatch(ctx, route, &query_id, &sql_from_params(req.params.as_ref())).await
+}
+
+/// The chart options carried in the `stats` query's existing `sql` field as a
+/// JSON payload (the TUI writes them there on the wire). All fields are
+/// optional:
+///
+/// * `window_secs` — look-back window; `0` (or absent) means ALL TIME.
+/// * `columns` — target number of time buckets, clamped to `1..=2000`;
+///   defaults to 240.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StatsChartParams {
+    pub window_secs: u64,
+    pub columns: u32,
+}
+
+pub(crate) const STATS_DEFAULT_COLUMNS: u32 = 240;
+pub(crate) const STATS_MIN_COLUMNS: u32 = 1;
+pub(crate) const STATS_MAX_COLUMNS: u32 = 2000;
+
+/// Parse the `stats` payload. Invalid / non-object JSON yields the defaults
+/// (all time, 240 columns) rather than failing the query — the stats surface is
+/// read-only diagnostics and a malformed option must not take it down.
+pub(crate) fn parse_stats_chart_params(payload: &str) -> StatsChartParams {
+    let value: serde_json::Value = serde_json::from_str(payload).unwrap_or_default();
+    let window_secs = value
+        .get("window_secs")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let columns = value
+        .get("columns")
+        .and_then(|v| v.as_u64())
+        .map(|c| c.clamp(STATS_MIN_COLUMNS as u64, STATS_MAX_COLUMNS as u64) as u32)
+        .unwrap_or(STATS_DEFAULT_COLUMNS);
+    StatsChartParams {
+        window_secs,
+        columns,
+    }
+}
+
+/// The resolved chart window. `bucket_ms` is kept at least one millisecond so
+/// the chart SQL always has a sane divisor and a very wide pane can still get
+/// one bucket per display column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ChartRange {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub bucket_ms: i64,
+}
+
+/// Resolve the chart window from the request and (for ALL TIME) the earliest
+/// persisted event timestamp. `min_persisted_at_ms` is `None` when the timeline
+/// has no persisted events, in which case the window collapses to `now_ms`.
+///
+/// The start is aligned DOWN to a bucket boundary after the bucket size is
+/// chosen, so every bucket label is stable regardless of `now_ms`.
+pub(crate) fn chart_range(
+    now_ms: i64,
+    window_secs: u64,
+    columns: u32,
+    min_persisted_at_ms: Option<i64>,
+) -> ChartRange {
+    let raw_start = if window_secs > 0 {
+        now_ms - (window_secs as i64) * 1000
+    } else {
+        min_persisted_at_ms.unwrap_or(now_ms)
+    };
+    let end_ms = now_ms;
+    let span_ms = end_ms.saturating_sub(raw_start);
+    let bucket_ms = (span_ms / columns.max(1) as i64).max(1);
+    let start_ms = (raw_start / bucket_ms) * bucket_ms;
+    ChartRange {
+        start_ms,
+        end_ms,
+        bucket_ms,
+    }
 }
 
 /// The body of each branch, reached only once [`caller_gate`] has admitted the
@@ -1129,13 +1221,8 @@ async fn dispatch(
             // every row; the TUI reads them from the first.
             for entry in entries.values_mut() {
                 // Rows that only ever came from modules.json / live sessions
-                // still carry the TUI's SEMVER + GIT columns, just empty.
-                if entry.get("version").is_none() {
-                    entry["version"] = serde_json::json!("");
-                }
-                if entry.get("git_commit").is_none() {
-                    entry["git_commit"] = serde_json::Value::Null;
-                }
+                // still carry the TUI's SEMVER + GIT + COLOUR columns, empty.
+                apply_module_row_defaults(entry);
                 entry["modules_configured"] = serde_json::json!(modules_configured);
                 entry["modules_live"] = serde_json::json!(modules_live);
                 entry["modules_ready"] = serde_json::json!(modules_ready);
@@ -1612,12 +1699,33 @@ async fn dispatch(
             // One-shot timeline aggregates for the control surface (the TUI
             // used to fire six raw-SQL stats queries every poll). Computed
             // engine-internally — a module can never reach this SQL.
+            //
+            // The chart window is chosen by the caller via the JSON payload in
+            // the payload's `sql` field (`window_secs`, `columns`); see
+            // [`parse_stats_chart_params`].
+            let params = parse_stats_chart_params(sql);
             let now_ms = std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_millis() as i64)
                 .unwrap_or(0);
-            let five_min_ago = now_ms - (5 * 60 * 1000);
-            let bucket_ms = 10_000i32;
+
+            let min_persisted_at_ms = if params.window_secs == 0 {
+                db.execute_query(
+                    "SELECT MIN(persisted_at) AS m FROM timeline_events WHERE persisted_at IS NOT NULL AND pipeline_status != 'audit'",
+                )
+                .await
+                .ok()
+                .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
+                .and_then(|v| v.get(0).and_then(|r| r.get("m")).and_then(|m| m.as_i64()))
+            } else {
+                None
+            };
+            let range = chart_range(
+                now_ms,
+                params.window_secs,
+                params.columns,
+                min_persisted_at_ms,
+            );
 
             let mut out = serde_json::Map::new();
 
@@ -1673,9 +1781,10 @@ async fn dispatch(
             }
             let chart_data = db
                 .execute_query(&format!(
-                    "SELECT (persisted_at / {bucket}) * {bucket} AS bucket, platform, COUNT(*) AS n FROM timeline_events WHERE persisted_at > {since} AND pipeline_status != 'audit' GROUP BY bucket, platform ORDER BY bucket ASC",
-                    bucket = bucket_ms,
-                    since = five_min_ago,
+                    "SELECT (persisted_at / {bucket}) * {bucket} AS bucket, platform, COUNT(*) AS n FROM timeline_events WHERE persisted_at >= {start} AND persisted_at <= {end} AND pipeline_status != 'audit' GROUP BY bucket, platform ORDER BY bucket ASC",
+                    bucket = range.bucket_ms,
+                    start = range.start_ms,
+                    end = range.end_ms,
                 ))
                 .await
                 .ok()
@@ -1683,6 +1792,9 @@ async fn dispatch(
             if let Some(v) = chart_data {
                 out.insert("chart_data".into(), v);
             }
+            out.insert("chart_start_ms".into(), serde_json::json!(range.start_ms));
+            out.insert("chart_end_ms".into(), serde_json::json!(range.end_ms));
+            out.insert("chart_bucket_ms".into(), serde_json::json!(range.bucket_ms));
 
             QueryOutcome::success(serde_json::to_string(&out).unwrap_or_default().into_bytes())
         }
@@ -4892,6 +5004,7 @@ fn current_autostart_reads_the_live_manifest_not_the_discovery_snapshot() {
             name: "m".into(),
             description: String::new(),
             version: String::new(),
+            color: String::new(),
             kind: String::new(),
             capabilities: "postprocess".into(),
             root_file: String::new(),
@@ -4937,7 +5050,7 @@ fn current_autostart_reads_the_live_manifest_not_the_discovery_snapshot() {
 #[test]
 fn discovered_module_entry_exposes_version_and_git_commit() {
     let manifest: crate::module_manager::ModuleManifest = serde_json::from_value(
-        serde_json::json!({ "name": "m", "version": "1.2.3" }),
+        serde_json::json!({ "name": "m", "version": "1.2.3", "color": "#9146FF" }),
     )
     .expect("minimal manifest deserializes");
     let discovered = crate::module_manager::DiscoveredModule {
@@ -4958,6 +5071,7 @@ fn discovered_module_entry_exposes_version_and_git_commit() {
     );
 
     assert_eq!(entry["version"], serde_json::json!("1.2.3"));
+    assert_eq!(entry["color"], serde_json::json!("#9146FF"));
     assert_eq!(entry["git_commit"], serde_json::json!("abc1234"));
 }
 
@@ -4987,6 +5101,116 @@ fn discovered_module_entry_reports_null_git_commit_when_unknown() {
     assert!(entry["git_commit"].is_null());
 }
 
+#[test]
+fn non_discovered_module_rows_get_empty_colour_and_defaults() {
+    // A row built only from modules.json / a live session never passes through
+    // `discovered_module_entry`, so the aggregate loop must fill the missing
+    // display fields with their empty defaults.
+    let mut row = serde_json::json!({ "name": "registered-only" });
+    apply_module_row_defaults(&mut row);
+    assert_eq!(row["version"], serde_json::json!(""));
+    assert!(row["git_commit"].is_null());
+    assert_eq!(row["color"], serde_json::json!(""));
+
+    // An existing colour is preserved (discovered rows already carry it).
+    let mut with_color = serde_json::json!({ "name": "m", "color": "#9146FF" });
+    apply_module_row_defaults(&mut with_color);
+    assert_eq!(with_color["color"], serde_json::json!("#9146FF"));
+}
+
+#[test]
+fn stats_payload_defaults_to_all_time_and_240_columns() {
+    let absent = parse_stats_chart_params("");
+    assert_eq!(absent.window_secs, 0);
+    assert_eq!(absent.columns, 240);
+
+    // Not an object (and invalid JSON) still falls back to the defaults.
+    assert_eq!(parse_stats_chart_params("not json"), absent);
+    assert_eq!(parse_stats_chart_params("[]"), absent);
+    assert_eq!(parse_stats_chart_params(r#"{"window_secs":null}"#), absent);
+}
+
+#[test]
+fn stats_payload_reads_window_and_clamps_columns() {
+    let parsed = parse_stats_chart_params(r#"{"window_secs":300,"columns":500}"#);
+    assert_eq!(parsed.window_secs, 300);
+    assert_eq!(parsed.columns, 500);
+
+    // An absent columns field keeps the default; a PRESENT 0 is clamped to 1.
+    assert_eq!(
+        parse_stats_chart_params(r#"{"window_secs":5,"columns":0}"#).columns,
+        1
+    );
+    assert_eq!(
+        parse_stats_chart_params(r#"{"window_secs":5}"#).columns,
+        240
+    );
+    // Clamp to 1..=2000.
+    assert_eq!(parse_stats_chart_params(r#"{"columns":0}"#).columns, 1);
+    assert_eq!(
+        parse_stats_chart_params(r#"{"columns":99999}"#).columns,
+        2000
+    );
+    assert_eq!(parse_stats_chart_params(r#"{"columns":1}"#).columns, 1);
+    assert_eq!(
+        parse_stats_chart_params(r#"{"columns":2000}"#).columns,
+        2000
+    );
+}
+
+#[test]
+fn chart_range_for_16_hours_and_240_columns() {
+    let now = 1_700_000_000_000i64;
+    let range = chart_range(now, 16 * 60 * 60, 240, None);
+    // 16h / 240 = 4 min buckets; 16h is an exact multiple so alignment is a
+    // no-op apart from rounding down to the 4-minute grid.
+    assert_eq!(range.bucket_ms, 240_000);
+    assert_eq!(range.end_ms, now);
+    assert_eq!(range.start_ms % range.bucket_ms, 0);
+    assert!(range.start_ms <= now - 16 * 60 * 60 * 1000);
+}
+
+#[test]
+fn chart_range_scales_buckets_to_the_requested_columns() {
+    let now = 1_700_000_000_000i64;
+    let range = chart_range(now, 5 * 60, 240, None);
+    // 300s / 240 = 1.25s -> 1250ms.
+    assert_eq!(range.bucket_ms, 1_250);
+    assert_eq!(range.start_ms, (now - 300_000) / 1_250 * 1_250);
+
+    // A very wide pane on a small window still gets sub-second buckets, so it
+    // can fill every display column instead of collapsing into the left edge.
+    let wide = chart_range(now, 5 * 60, 2000, None);
+    assert_eq!(wide.bucket_ms, 150);
+    assert_eq!(wide.start_ms, (now - 300_000) / 150 * 150);
+
+    // The bucket never goes below 1ms.
+    let tiny = chart_range(now, 1, 2000, None);
+    assert_eq!(tiny.bucket_ms, 1);
+}
+
+#[test]
+fn chart_range_all_time_starts_at_earliest_persisted_event() {
+    let now = 1_700_000_000_000i64;
+    let earliest = now - 86_400_000; // a day of history
+    let range = chart_range(now, 0, 240, Some(earliest));
+    assert_eq!(range.end_ms, now);
+    assert_eq!(range.bucket_ms, 86_400_000 / 240);
+    assert_eq!(range.start_ms, earliest / range.bucket_ms * range.bucket_ms);
+
+    // No persisted events at all: the window collapses to `now`; the 1ms
+    // bucket floor keeps the SQL divisor sane.
+    let empty = chart_range(now, 0, 240, None);
+    assert_eq!(
+        empty,
+        ChartRange {
+            start_ms: now,
+            end_ms: now,
+            bucket_ms: 1,
+        }
+    );
+}
+
 #[cfg(test)]
 fn stale_gate_discovered(dir: &std::path::Path) -> crate::module_manager::DiscoveredModule {
     crate::module_manager::DiscoveredModule {
@@ -4994,6 +5218,7 @@ fn stale_gate_discovered(dir: &std::path::Path) -> crate::module_manager::Discov
             name: "m".into(),
             description: String::new(),
             version: String::new(),
+            color: String::new(),
             kind: String::new(),
             capabilities: "postprocess".into(),
             root_file: String::new(),
