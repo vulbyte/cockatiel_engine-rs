@@ -2299,6 +2299,21 @@ async fn userdb_virtual_query(
             let channel = parse_channel_ref(payload.get("channel"));
             client.add_user(username, channel.as_ref()).await
         }
+        "userdb_rename_user" => {
+            let uuid7 = payload.get("uuid7").and_then(|v| v.as_str()).unwrap_or("");
+            let username = payload
+                .get("username")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if uuid7.is_empty() || username.trim().is_empty() {
+                return (
+                    false,
+                    Vec::new(),
+                    "userdb_rename_user requires uuid7 and a non-empty username".to_string(),
+                );
+            }
+            client.set_username(uuid7, username).await
+        }
         "userdb_delete_user" => {
             let uuid7 = payload.get("uuid7").and_then(|v| v.as_str()).unwrap_or("");
             let actor = payload

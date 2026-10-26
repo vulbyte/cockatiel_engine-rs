@@ -321,6 +321,17 @@ impl UserDbClient {
         .await
     }
 
+    /// Reserved WriteUserValue key for the temporary username-rename bridge.
+    /// Must stay byte-identical to the user-db module's constant.
+    pub const SET_USERNAME_RESERVED_KEY: &'static str = "\u{0}__cockatiel_set_username__";
+
+    /// Rename a user (tunnelled through `write_user_value` under the reserved
+    /// key until a proto `SetUsername` op exists).
+    pub async fn set_username(&self, uuid7: &str, username: &str) -> Result<UserDbResponse, String> {
+        self.write_user_value(uuid7, Self::SET_USERNAME_RESERVED_KEY, username)
+            .await
+    }
+
     /// Set a user's global block (tunnelled through `write_user_value` under
     /// [`BLOCK_RESERVED_KEY`] until a dedicated proto op ships). `by_json` is
     /// the acting moderator as JSON; it is embedded structured when it parses

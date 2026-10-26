@@ -8,6 +8,7 @@ mod auth_tests;
 mod command_tests;
 mod config_tests;
 mod db_tests;
+mod donation_tests;
 mod e2e_pipeline_tests;
 mod handshake_tests;
 mod ingest_fetch_tests;

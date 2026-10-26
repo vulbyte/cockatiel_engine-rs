@@ -783,6 +783,56 @@ async fn load_blocked_users(
     Ok(blocked)
 }
 
+/// Donation → score conversion: 1 unit of the donation currency = 1000 score.
+/// `amount_micros` is millionths of the currency unit, so 1 USD (1_000_000
+/// micros) credits 1000 points. Capped to the 32-bit score column.
+pub fn donation_score_delta(amount_micros: i64) -> i32 {
+    let score = amount_micros.max(0) / 1000;
+    score.min(i32::MAX as i64) as i32
+}
+
+/// Credit a donation's score after the user was resolved/enriched. Best-effort:
+/// a failed user-db write never drops the donation message.
+async fn award_donation_score(
+    client: &SharedUserDbClient,
+    chat: &mut cockatiel_protobuf::ChatMessage,
+    donation: &crate::pipeline::DonationInfo,
+) -> Result<(), String> {
+    let delta = donation_score_delta(donation.amount_micros);
+    if delta <= 0 || chat.user_uuid7.is_empty() {
+        return Ok(());
+    }
+    let reason = format!("donation {}", donation.kind);
+    match client.adjust_score_only(&chat.user_uuid7, delta, &reason).await {
+        Ok(resp) if resp.success => {
+            if let Some(user) = resp.user {
+                if let Some(styling) = chat
+                    .user_data
+                    .as_mut()
+                    .and_then(|u| u.styling.as_mut())
+                {
+                    styling
+                        .css_properties
+                        .insert("score".to_string(), user.score.to_string());
+                    styling
+                        .css_properties
+                        .insert("total_score".to_string(), user.total_score.to_string());
+                }
+            }
+        }
+        Ok(resp) => {
+            return Err(format!(
+                "score credit failed for {}: {}",
+                chat.user_uuid7, resp.error
+            ));
+        }
+        Err(e) => {
+            return Err(format!("score credit failed for {}: {}", chat.user_uuid7, e));
+        }
+    }
+    Ok(())
+}
+
 pub async fn enrich_chat_user(
     client: &SharedUserDbClient,
     stream_tracker: &SharedStreamTracker,
@@ -793,6 +843,14 @@ pub async fn enrich_chat_user(
         return;
     }
     let uid = chat.user_uuid7.clone();
+    // The adapter may supply the platform's human display name separately from
+    // the stable account id (e.g. Picarto: `n` display name, `u` account id).
+    // Keep it before the user-db record replaces `user_data`.
+    let adapter_username = chat
+        .user_data
+        .as_ref()
+        .map(|u| u.username.trim().to_string())
+        .filter(|u| !u.is_empty());
     // If the identifier looks like a UUID, look up by uuid; otherwise treat it
     // as a platform handle/channel and resolve via find-by-channel.
     let looks_like_uuid = uid.len() == 36 && uid.chars().filter(|c| *c == '-').count() == 4;
@@ -907,10 +965,18 @@ pub async fn enrich_chat_user(
             appeals: Vec::new(),
         });
     }
+    // Older Picarto records were created before the display name was passed
+    // separately, so their stored username can literally be the account id
+    // (`user_uuid7`). Keep the stable id as the anchor but display the
+    // adapter-provided human name in that case.
+    let display_username = match adapter_username {
+        Some(name) if user.username.trim().is_empty() || user.username == uid => name,
+        _ => user.username,
+    };
     chat.user_uuid7 = user.uuid7.clone();
     chat.user_data = Some(cockatiel_protobuf::UserData {
         uuid: user.uuid7,
-        username: user.username,
+        username: display_username,
         is_sponsor: user.is_sponsor,
         is_moderator: user.is_moderator,
         is_admin: user.is_admin,
@@ -3436,8 +3502,11 @@ where
                                     // two WebSocket round-trips. A plain message that
                                     // no catch-all, command module or connected display
                                     // cares about is left with `user_data == None`.
+                                    // Donations ALWAYS enrich: they need the canonical
+                                    // user for the score credit and the badge.
                                     // Every guard is dropped before the enrich await:
                                     // a std MutexGuard must never be held across one.
+                                    let donation = crate::pipeline::DonationInfo::parse(&chat.raw_data);
                                     let connected = connected_module_names(&orchestrator.module_senders).await;
                                     let fetch = {
                                         let cfg = orchestrator.config.lock().await;
@@ -3449,7 +3518,7 @@ where
                                             &connected,
                                         )
                                     };
-                                    if fetch {
+                                    if fetch || donation.is_some() {
                                         enrich_chat_user(
                                             &user_db_client,
                                             &orchestrator.stream_tracker,
@@ -3457,6 +3526,15 @@ where
                                             chat,
                                         )
                                         .await;
+                                    }
+                                    if let Some(ref donation) = donation
+                                        && let Err(e) =
+                                            award_donation_score(&user_db_client, chat, donation).await
+                                    {
+                                        log_event_broadcast(
+                                            &ui_state,
+                                            format!("[donation] {}", e),
+                                        );
                                     }
                                     // A real user message from an adapter: count it toward
                                     // the user's `messages_sent` (a rank factor). Best-effort
