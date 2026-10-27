@@ -726,8 +726,8 @@ pub struct PipelineState {
 
 /// The cost/authority gate for one module, read from its manifest:
 ///
-///  - `authority`: minimum role. 0=user (no gate), 1=mod (mod|admin|owner),
-///    2=admin (admin|owner), 3=owner. Cascades up.
+///  - `authority`: minimum role. 0=user (no gate), 1=sponsor, 2=mod,
+///    3=admin, 4=owner. Cascades up.
 ///  - `min_rank`: the user's rank (0-1 float) must be >= this. 0 = no gate.
 ///  - `price`: score deducted from the user's CURRENT score when the module
 ///    receives their message. 0 = free. Lifetime `total_score` is untouched.
@@ -749,9 +749,10 @@ impl ModuleGate {
 
 /// The per-module authority tiers, aligned with the `User` role flags.
 pub const AUTHORITY_USER: u32 = 0;
-pub const AUTHORITY_MOD: u32 = 1;
-pub const AUTHORITY_ADMIN: u32 = 2;
-pub const AUTHORITY_OWNER: u32 = 3;
+pub const AUTHORITY_SPONSOR: u32 = 1;
+pub const AUTHORITY_MOD: u32 = 2;
+pub const AUTHORITY_ADMIN: u32 = 3;
+pub const AUTHORITY_OWNER: u32 = 4;
 
 #[derive(Clone)]
 pub struct PipelineOrchestrator {
@@ -1001,9 +1002,9 @@ impl PipelineOrchestrator {
             return false;
         };
 
-        // Authority gate (cascades up): mod=1 admits mod|admin|owner, admin=2
-        // admits admin|owner, owner=3 admits owner. A user's tier is their
-        // HIGHEST held role.
+        // Authority gate (cascades up): sponsor=1 admits sponsor|mod|admin|owner,
+        // mod=2 admits mod|admin|owner, admin=3 admits admin|owner, owner=4
+        // admits owner. A user's tier is their HIGHEST held role.
         if gate.authority > 0 {
             let tier = if user.is_owner {
                 AUTHORITY_OWNER
@@ -1011,6 +1012,8 @@ impl PipelineOrchestrator {
                 AUTHORITY_ADMIN
             } else if user.is_moderator {
                 AUTHORITY_MOD
+            } else if user.is_sponsor {
+                AUTHORITY_SPONSOR
             } else {
                 AUTHORITY_USER
             };
@@ -1444,7 +1447,7 @@ impl PipelineOrchestrator {
         };
 
         let container = ContainerForModule {
-            version: 2,
+            version: 3,
             auth_token: String::new(),
             module_instance_uuid7: String::new(),
             payload: Some(ModulePayload::MessagePreProcess(
@@ -1574,7 +1577,7 @@ impl PipelineOrchestrator {
         let module_name = &cfg.in_process_modules[state.current_in_process_index];
 
         let container = ContainerForModule {
-            version: 2,
+            version: 3,
             auth_token: String::new(),
             module_instance_uuid7: String::new(),
             payload: Some(ModulePayload::MessageInProcess(
@@ -1718,7 +1721,7 @@ impl PipelineOrchestrator {
         };
 
         let container = ContainerForModule {
-            version: 2,
+            version: 3,
             auth_token: String::new(),
             module_instance_uuid7: String::new(),
             payload: Some(ModulePayload::MessagePostProcess(
@@ -2108,7 +2111,7 @@ impl PipelineOrchestrator {
 
         let container = match entry.stage.as_str() {
             "pre_process" => ContainerForModule {
-                version: 2,
+                version: 3,
                 auth_token: String::new(),
                 module_instance_uuid7: String::new(),
                 payload: Some(ModulePayload::MessagePreProcess(
@@ -2129,7 +2132,7 @@ impl PipelineOrchestrator {
                 )),
             },
             "in_process" => ContainerForModule {
-                version: 2,
+                version: 3,
                 auth_token: String::new(),
                 module_instance_uuid7: String::new(),
                 payload: Some(ModulePayload::MessageInProcess(
@@ -2152,7 +2155,7 @@ impl PipelineOrchestrator {
                 )),
             },
             "post_process" => ContainerForModule {
-                version: 2,
+                version: 3,
                 auth_token: String::new(),
                 module_instance_uuid7: String::new(),
                 payload: Some(ModulePayload::MessagePostProcess(

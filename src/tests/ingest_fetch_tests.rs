@@ -17,6 +17,7 @@ use crate::cockatiel_protobuf::{
 };
 use crate::command_registry::CommandRegistry;
 use crate::database::{DatabaseConfig, DatabaseManager};
+use crate::module_manager::ModuleRegistry;
 use crate::pipeline::{PipelineConfig, PipelineOrchestrator};
 use crate::{EngineState, IngestCommandOutcome, handle_command_on_ingest, should_fetch_user_data};
 use std::collections::HashMap;
@@ -121,6 +122,12 @@ async fn test_orchestrator(
         Arc::new(tokio::sync::Mutex::new(HashMap::new())),
         Arc::clone(registry),
     )
+}
+
+/// No manifests are needed for these parse/fetch tests; an empty discovery
+/// snapshot is the fail-closed routing input.
+fn empty_discovered_registry() -> Arc<Mutex<ModuleRegistry>> {
+    Arc::new(Mutex::new(ModuleRegistry::new()))
 }
 
 // ─────────────────────────── the decision matrix ───────────────────────────
@@ -298,7 +305,14 @@ async fn command_is_parsed_before_the_fetch_decision() {
     ));
 
     // Step 1 of the ingest path: classify + act.
-    let outcome = handle_command_on_ingest(&mut c, &registry, &orchestrator, &ui_state).await;
+    let outcome = handle_command_on_ingest(
+        &mut c,
+        &registry,
+        &orchestrator,
+        &ui_state,
+        &empty_discovered_registry(),
+    )
+    .await;
     assert_eq!(outcome, IngestCommandOutcome::Attached);
     assert!(outcome.command_attached());
     assert_eq!(c.command.as_ref().unwrap().command_name, "tts");
@@ -324,7 +338,14 @@ async fn plain_message_attaches_nothing_and_skips_the_fetch() {
     let cfg = cfg_with_post_process(&[]);
 
     let mut c = chat("just chatting");
-    let outcome = handle_command_on_ingest(&mut c, &registry, &orchestrator, &ui_state).await;
+    let outcome = handle_command_on_ingest(
+        &mut c,
+        &registry,
+        &orchestrator,
+        &ui_state,
+        &empty_discovered_registry(),
+    )
+    .await;
     assert_eq!(outcome, IngestCommandOutcome::EngineHandled);
     assert!(!outcome.command_attached());
     assert!(c.command.is_none());
@@ -353,8 +374,14 @@ async fn help_and_apology_are_engine_handled_not_attached() {
 
     // `!help` is handled by the engine.
     let mut help = chat("!help");
-    let help_outcome =
-        handle_command_on_ingest(&mut help, &registry, &orchestrator, &ui_state).await;
+    let help_outcome = handle_command_on_ingest(
+        &mut help,
+        &registry,
+        &orchestrator,
+        &ui_state,
+        &empty_discovered_registry(),
+    )
+    .await;
     assert_eq!(help_outcome, IngestCommandOutcome::EngineHandled);
     assert!(!help_outcome.command_attached());
     assert!(help.command.is_none());
@@ -367,8 +394,14 @@ async fn help_and_apology_are_engine_handled_not_attached() {
 
     // An unregistered command under the alerting `!` flag gets the apology.
     let mut bogus = chat("!bogus whatever");
-    let bogus_outcome =
-        handle_command_on_ingest(&mut bogus, &registry, &orchestrator, &ui_state).await;
+    let bogus_outcome = handle_command_on_ingest(
+        &mut bogus,
+        &registry,
+        &orchestrator,
+        &ui_state,
+        &empty_discovered_registry(),
+    )
+    .await;
     assert_eq!(bogus_outcome, IngestCommandOutcome::EngineHandled);
     assert!(!bogus_outcome.command_attached());
     assert!(bogus.command.is_none());
@@ -427,7 +460,7 @@ async fn connect_pre_process(
 /// message, which is what an input-stage adapter sends.
 fn adapter_container(chat: ChatMessage) -> ContainerForEngine {
     ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: String::new(),
         module_name: "twitch-adapter".to_string(),
         module_instance_uuid7: "0198aabb-0000-7000-8000-0000000000aa".to_string(),
@@ -466,7 +499,14 @@ async fn plain_message_reaches_a_catch_all_and_completes() {
     let mut rx = connect_pre_process(&orchestrator, "watcher").await;
 
     let mut c = chat("hello everyone");
-    let outcome = handle_command_on_ingest(&mut c, &registry, &orchestrator, &ui_state).await;
+    let outcome = handle_command_on_ingest(
+        &mut c,
+        &registry,
+        &orchestrator,
+        &ui_state,
+        &empty_discovered_registry(),
+    )
+    .await;
     // The catch-all means the fetch is NOT skipped — the message is enriched.
     assert!(should_fetch_user_data(
         outcome.command_attached(),
@@ -499,7 +539,7 @@ async fn plain_message_reaches_a_catch_all_and_completes() {
     // And the message still runs the rest of the pipeline to completion.
     let uuid = bcast.message_uuid7.clone();
     let ack = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: String::new(),
         module_name: "watcher".to_string(),
         module_instance_uuid7: "0198aabb-0000-7000-8000-0000000000dd".to_string(),
@@ -539,7 +579,14 @@ async fn attached_command_still_routes_with_the_command_attached() {
 
     let mut c = chat("!tts -p 2 hello everyone");
     assert_eq!(
-        handle_command_on_ingest(&mut c, &registry, &orchestrator, &ui_state).await,
+        handle_command_on_ingest(
+            &mut c,
+            &registry,
+            &orchestrator,
+            &ui_state,
+            &empty_discovered_registry(),
+        )
+        .await,
         IngestCommandOutcome::Attached
     );
     assert!(
@@ -567,7 +614,7 @@ async fn attached_command_still_routes_with_the_command_attached() {
     // Ack it so the row completes rather than waiting on the timeout sweep.
     let uuid = bcast.message_uuid7.clone();
     let ack = ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: String::new(),
         module_name: "tts-service".to_string(),
         module_instance_uuid7: "0198aabb-0000-7000-8000-0000000000ee".to_string(),
@@ -619,8 +666,10 @@ fn banned_chat(raw: &str, command_name: Option<&str>) -> ChatMessage {
 
 /// An orchestrator with a connected catch-all `watcher` so a message that is
 /// NOT dropped would be broadcast to it.
-async fn enforcement_orchestrator(
-) -> (PipelineOrchestrator, tokio::sync::mpsc::Receiver<ContainerForModule>) {
+async fn enforcement_orchestrator() -> (
+    PipelineOrchestrator,
+    tokio::sync::mpsc::Receiver<ContainerForModule>,
+) {
     let db = test_db().await;
     let cfg = PipelineConfig {
         pre_process_modules: names(&["watcher"]),

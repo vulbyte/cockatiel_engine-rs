@@ -17,10 +17,11 @@
 //!    the operator in a prior session keeps its operator-set placement; only a
 //!    never-before-placed module is added.
 //! 3. **Connection config** — each discovered module gets a `config.json` in its
-//!    own directory with `ip`/`port`/`pin`/`module_name`/`position`/`priority`
-//!    pointing at this engine, but ONLY if the file does not already exist or is
-//!    missing those keys. Existing configs (including `module_specific`
-//!    credentials) are never overwritten.
+//!    data directory (`<data_root>/modules/<name>/`) with
+//!    `ip`/`port`/`pin`/`module_name`/`position`/`priority` pointing at this
+//!    engine, but ONLY if the file does not already exist or is missing those
+//!    keys. Existing configs (including `module_specific` credentials) are
+//!    never overwritten, and the module's install directory is never written.
 //!
 //! All three are idempotent: running the engine again is a no-op once the
 //! configs exist, and the operator's prior choices (approvals, stage moves,
@@ -82,13 +83,9 @@ pub fn run(config_state: &Arc<Mutex<ConfigState>>, registry: &ModuleRegistry) ->
         if let Some(msg) = add_to_ordering(config_state, name, &module.manifest.capabilities) {
             log.push(format!("[auto-config] {}: {}", name, msg));
         }
-        if let Some(msg) = write_connection_config(
-            &module.directory,
-            name,
-            &module.manifest.capabilities,
-            engine_port,
-            engine_pin,
-        ) {
+        if let Some(msg) =
+            write_connection_config(name, &module.manifest.capabilities, engine_port, engine_pin)
+        {
             log.push(format!("[auto-config] {}: {}", name, msg));
         }
     }
@@ -203,18 +200,51 @@ fn add_to_ordering(
     }
 }
 
-/// Ensure the module's own `config.json` has connection fields pointing at this
-/// engine. Only missing keys are filled in — an existing config (with
-/// `module_specific` credentials, prior values, etc.) is preserved wholesale.
+/// Ensure the module's own `config.json` (in its DATA directory) has connection
+/// fields pointing at this engine. Only missing keys are filled in — an
+/// existing config (with `module_specific` credentials, prior values, etc.) is
+/// preserved wholesale. Parent directories are created on write.
 fn write_connection_config(
-    module_dir: &std::path::Path,
     name: &str,
     capabilities: &str,
     engine_port: u16,
     engine_pin: u32,
 ) -> Option<String> {
-    let path = module_dir.join("config.json");
+    write_connection_config_at(
+        crate::module_paths::module_config_path(name),
+        name,
+        capabilities,
+        engine_port,
+        engine_pin,
+    )
+}
 
+/// [`write_connection_config`] with an injected data root, so tests do not touch
+/// the real `~/.cockatiel`.
+#[allow(dead_code)] // injection seam for tests
+fn write_connection_config_in(
+    name: &str,
+    capabilities: &str,
+    engine_port: u16,
+    engine_pin: u32,
+    data_root: &std::path::Path,
+) -> Option<String> {
+    write_connection_config_at(
+        crate::module_paths::module_config_path_in(name, data_root),
+        name,
+        capabilities,
+        engine_port,
+        engine_pin,
+    )
+}
+
+fn write_connection_config_at(
+    path: std::path::PathBuf,
+    name: &str,
+    capabilities: &str,
+    engine_port: u16,
+    engine_pin: u32,
+) -> Option<String> {
     let mut root: serde_json::Value = match std::fs::read_to_string(&path) {
         Ok(content) => serde_json::from_str(&content).unwrap_or_else(|_| serde_json::json!({})),
         Err(_) => serde_json::json!({}),
@@ -245,8 +275,26 @@ fn write_connection_config(
 
     match serde_json::to_string_pretty(&root) {
         Ok(pretty) => {
-            let _ = config::write_atomic(&path, &pretty);
-            Some("wrote connection config.json (missing fields only)".to_string())
+            if let Some(parent) = path.parent()
+                && let Err(e) = std::fs::create_dir_all(parent)
+            {
+                return Some(format!(
+                    "failed to create module data dir {}: {}",
+                    parent.display(),
+                    e
+                ));
+            }
+            match config::write_atomic(&path, &pretty) {
+                Ok(()) => Some(format!(
+                    "wrote connection config {} (missing fields only)",
+                    path.display()
+                )),
+                Err(e) => Some(format!(
+                    "failed to write connection config {}: {}",
+                    path.display(),
+                    e
+                )),
+            }
         }
         Err(e) => Some(format!("failed to write connection config.json: {}", e)),
     }
@@ -270,39 +318,40 @@ mod tests {
 
     #[test]
     fn write_connection_config_fills_missing_fields_only() {
-        let dir = std::env::temp_dir().join(format!("ckt-acfg-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let root = std::env::temp_dir().join(format!("ckt-acfg-{}", uuid::Uuid::now_v7()));
+        let module_dir = crate::module_paths::module_data_dir_in("m", &root);
+        std::fs::create_dir_all(&module_dir).unwrap();
         // A pre-existing config with a custom port and module_specific block.
         std::fs::write(
-            dir.join("config.json"),
+            module_dir.join("config.json"),
             r#"{"ip":"10.0.0.5","port":9999,"module_name":"m","module_specific":{"k":"v"}}"#,
         )
         .unwrap();
 
-        let msg = write_connection_config(&dir, "m", "input", 9734, 987400);
+        let msg = write_connection_config_in("m", "input", 9734, 987400, &root);
         assert!(
             msg.is_some(),
             "missing pin/position/priority should be filled"
         );
 
-        let root: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
+        let root_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(module_dir.join("config.json")).unwrap())
                 .unwrap();
         // Existing values are preserved.
-        assert_eq!(root["ip"], "10.0.0.5");
-        assert_eq!(root["port"], 9999);
-        assert_eq!(root["module_specific"]["k"], "v");
+        assert_eq!(root_json["ip"], "10.0.0.5");
+        assert_eq!(root_json["port"], 9999);
+        assert_eq!(root_json["module_specific"]["k"], "v");
         // Missing values are filled in.
-        assert_eq!(root["pin"], 987400);
-        assert_eq!(root["position"], "input");
-        assert_eq!(root["priority"], 100);
-        assert_eq!(root["module_name"], "m");
+        assert_eq!(root_json["pin"], 987400);
+        assert_eq!(root_json["position"], "input");
+        assert_eq!(root_json["priority"], 100);
+        assert_eq!(root_json["module_name"], "m");
 
         // A second run is a no-op (nothing left to fill).
-        let msg2 = write_connection_config(&dir, "m", "input", 9734, 987400);
+        let msg2 = write_connection_config_in("m", "input", 9734, 987400, &root);
         assert!(msg2.is_none(), "second run must not rewrite");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -346,22 +395,29 @@ mod tests {
     }
 
     #[test]
-    fn write_connection_config_creates_missing_file() {
-        let dir = std::env::temp_dir().join(format!("ckt-acfg-{}", uuid::Uuid::now_v7()));
-        std::fs::create_dir_all(&dir).unwrap();
+    fn write_connection_config_creates_missing_file_in_data_dir() {
+        let root = std::env::temp_dir().join(format!("ckt-acfg-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&root).unwrap();
 
-        let msg = write_connection_config(&dir, "brand-new", "postprocess", 9734, 1234);
+        let msg = write_connection_config_in("brand-new", "postprocess", 9734, 1234, &root);
         assert!(msg.is_some(), "a missing config.json should be created");
 
-        let root: serde_json::Value =
-            serde_json::from_str(&std::fs::read_to_string(dir.join("config.json")).unwrap())
-                .unwrap();
-        assert_eq!(root["ip"], DEFAULT_BIND_IP);
-        assert_eq!(root["port"], 9734);
-        assert_eq!(root["pin"], 1234);
-        assert_eq!(root["module_name"], "brand-new");
-        assert_eq!(root["position"], "postprocess");
+        let config_path = crate::module_paths::module_config_path_in("brand-new", &root);
+        let root_json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&config_path).unwrap()).unwrap();
+        assert_eq!(root_json["ip"], DEFAULT_BIND_IP);
+        assert_eq!(root_json["port"], 9734);
+        assert_eq!(root_json["pin"], 1234);
+        assert_eq!(root_json["module_name"], "brand-new");
+        assert_eq!(root_json["position"], "postprocess");
 
-        let _ = std::fs::remove_dir_all(&dir);
+        // The module install directory (the root that used to receive the
+        // config) must not be written.
+        assert!(
+            !root.join("config.json").exists(),
+            "auto-config must not write the install directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

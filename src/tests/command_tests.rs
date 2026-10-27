@@ -109,8 +109,14 @@ fn alerting_module_wants_plain_messages_pure_owner_does_not() {
 #[test]
 fn closest_command_suggests_near_misses_only() {
     let r = reg_with_commands();
-    assert_eq!(crate::closest_command(&r, "!", "reprimandd").as_deref(), Some("reprimand"));
-    assert_eq!(crate::closest_command(&r, "!", "ts").as_deref(), Some("tts"));
+    assert_eq!(
+        crate::closest_command(&r, "!", "reprimandd").as_deref(),
+        Some("reprimand")
+    );
+    assert_eq!(
+        crate::closest_command(&r, "!", "ts").as_deref(),
+        Some("tts")
+    );
     // nothing close → no suggestion
     assert_eq!(crate::closest_command(&r, "!", "bogusxyz"), None);
 }

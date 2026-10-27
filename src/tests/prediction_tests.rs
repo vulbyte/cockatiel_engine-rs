@@ -36,7 +36,7 @@ fn the_prediction_update_arm_exists_and_mirrors_the_prompt_forward() {
         "the arm must build a fresh container"
     );
     assert!(
-        arm.contains("version: 2,"),
+        arm.contains("version: 3,"),
         "the forward must carry the protocol version"
     );
     assert!(
@@ -64,25 +64,27 @@ fn the_prediction_update_arm_exists_and_mirrors_the_prompt_forward() {
     );
 }
 
-/// Only the events module (the brain) or the TUI control surface may
-/// broadcast a prediction bar; any other module is ignored with a log line that
-/// names it. A random module spoofing a bar would be indistinguishable from a
-/// real one, so the origin is gated before the forward.
+/// Only a module declaring `broadcast:prediction` (the events brain) or the
+/// control surface may broadcast a prediction bar; any other module is ignored
+/// with a log line that names it. A random module spoofing a bar would be
+/// indistinguishable from a real one, so the origin is gated before the forward.
 #[test]
 fn the_prediction_update_relay_gates_the_origin() {
     let src = include_str!("../main.rs");
     let arm = prediction_arm(src);
 
     assert!(
-        arm.contains("module_name != \"events\"") && arm.contains("is_control_surface"),
-        "only the events module or the control surface may broadcast"
+        arm.contains("may_broadcast")
+            && arm.contains("broadcast:prediction")
+            && arm.contains("effective_permissions"),
+        "only the permission holder or the control surface may broadcast"
     );
     assert!(
         arm.contains("log_event_broadcast"),
         "an unauthorised broadcaster must be called out"
     );
     assert!(
-        arm.contains("only the events module or TUI may broadcast"),
+        arm.contains("lacks the 'broadcast:prediction' permission"),
         "the log line must name the rule that was violated"
     );
 }
@@ -113,7 +115,7 @@ fn the_poll_update_arm_exists_and_mirrors_the_prediction_forward() {
         "the arm must build a fresh container"
     );
     assert!(
-        arm.contains("version: 2,"),
+        arm.contains("version: 3,"),
         "the forward must carry the protocol version"
     );
     assert!(
@@ -136,15 +138,52 @@ fn the_poll_update_relay_gates_the_origin() {
     let arm = poll_arm(src);
 
     assert!(
-        arm.contains("module_name != \"events\"") && arm.contains("is_control_surface"),
-        "only the events module or the control surface may broadcast"
+        arm.contains("may_broadcast")
+            && arm.contains("broadcast:poll")
+            && arm.contains("effective_permissions"),
+        "only the permission holder or the control surface may broadcast"
     );
     assert!(
         arm.contains("log_event_broadcast"),
         "an unauthorised broadcaster must be called out"
     );
     assert!(
-        arm.contains("only the events module or TUI may broadcast"),
+        arm.contains("lacks the 'broadcast:poll' permission"),
+        "the log line must name the rule that was violated"
+    );
+}
+
+/// Extract the TimerUpdate arm from the receive loop's `match
+/// container.payload`, between its own head and the following PromptResponse
+/// arm.
+fn timer_arm(src: &str) -> &str {
+    let start = src
+        .find("Some(EnginePayload::TimerUpdate(ref update)) => {")
+        .expect("the receive loop must have a TimerUpdate relay arm");
+    let end = src[start..]
+        .find("Some(EnginePayload::PromptResponse(ref resp)) => {")
+        .expect("the TimerUpdate arm must end where the PromptResponse arm begins")
+        + start;
+    &src[start..end]
+}
+
+#[test]
+fn the_timer_update_relay_gates_the_origin() {
+    let src = include_str!("../main.rs");
+    let arm = timer_arm(src);
+
+    assert!(
+        arm.contains("may_broadcast")
+            && arm.contains("broadcast:timer")
+            && arm.contains("effective_permissions"),
+        "only the permission holder or the control surface may broadcast"
+    );
+    assert!(
+        arm.contains("log_event_broadcast"),
+        "an unauthorised broadcaster must be called out"
+    );
+    assert!(
+        arm.contains("lacks the 'broadcast:timer' permission"),
         "the log line must name the rule that was violated"
     );
 }

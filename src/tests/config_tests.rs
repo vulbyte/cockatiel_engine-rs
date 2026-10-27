@@ -527,3 +527,41 @@ fn update_config_re_reads_disk_so_it_never_clobbers_an_external_move() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ── Hot module discovery ─────────────────────────────────────────────
+
+#[test]
+fn module_rescan_secs_defaults_to_five_and_zero_disables() {
+    let absent: Config = serde_json::from_str(MINIMAL).unwrap();
+    assert_eq!(
+        absent.module_rescan_secs, 5,
+        "a missing key must poll every 5s"
+    );
+
+    let disabled: Config =
+        serde_json::from_str(&MINIMAL.replace('}', ",\"module_rescan_secs\": 0}")).unwrap();
+    assert_eq!(
+        disabled.module_rescan_secs, 0,
+        "0 must survive as the explicit disable value"
+    );
+
+    let template = include_str!("../config.rs");
+    assert!(
+        template.contains("\"module_rescan_secs\": 5"),
+        "the generated config.json must include hot discovery"
+    );
+}
+
+#[test]
+fn backfill_writes_module_rescan_secs_default() {
+    let dir = std::env::temp_dir().join(format!("cockatiel-rescan-{}", uuid::Uuid::new_v4()));
+    let (state, path) = temp_state(&dir, MINIMAL);
+
+    backfill_config_defaults(&state);
+
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(v["module_rescan_secs"], 5);
+
+    std::fs::remove_dir_all(&dir).ok();
+}

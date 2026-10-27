@@ -31,7 +31,7 @@ use crate::cockatiel_protobuf::{
 /// called, so the unit-level harness supplies the parsed command directly.)
 fn adapter_ingest_command(raw: &str, name: &str) -> ContainerForEngine {
     ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: String::new(),
         module_name: "adapter".into(),
         module_instance_uuid7: String::new(),

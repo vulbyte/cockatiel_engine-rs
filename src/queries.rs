@@ -47,8 +47,9 @@ use crate::pipeline::{PipelineOrchestrator, SendOutcome};
 use crate::stream_rewards::{SharedStreamTracker, apply_multiplier};
 use crate::user_db_client::{SharedUserDbClient, userdb_response_to_json};
 use crate::{
-    EngineState, PromptSink, SharedChannelStats, SharedPromptRoutes, is_control_surface,
-    is_test_runner, log_event, log_event_broadcast, may_read_other_credentials, userdb_actor_perm,
+    EngineState, PromptSink, SharedChannelStats, SharedPromptRoutes, effective_permissions,
+    is_control_surface, is_test_runner, log_event, log_event_broadcast, may_read_other_credentials,
+    userdb_actor_perm,
 };
 
 /// TEMPORARY account-merge bridge.
@@ -82,6 +83,27 @@ fn engine_build_identity() -> (&'static str, &'static str) {
     (env!("CARGO_PKG_VERSION"), env!("COCKATIEL_GIT_HASH"))
 }
 
+/// The canonical authority tier ladder exposed to modules by `engine_info`.
+/// Order is display order; values are the gate numbers from
+/// [`crate::pipeline`]. Kept as a pure constant so the payload is testable.
+pub(crate) const AUTHORITY_TIERS: [(&str, u32); 5] = [
+    ("user", crate::pipeline::AUTHORITY_USER),
+    ("sponsor", crate::pipeline::AUTHORITY_SPONSOR),
+    ("mod", crate::pipeline::AUTHORITY_MOD),
+    ("admin", crate::pipeline::AUTHORITY_ADMIN),
+    ("owner", crate::pipeline::AUTHORITY_OWNER),
+];
+
+/// The `authority_tiers` array for `engine_info`, rendered from
+/// [`AUTHORITY_TIERS`].
+fn authority_tiers_json() -> serde_json::Value {
+    AUTHORITY_TIERS
+        .iter()
+        .map(|(name, value)| serde_json::json!({ "name": name, "value": value }))
+        .collect::<Vec<_>>()
+        .into()
+}
+
 /// The pure `engine_info` JSON payload: connection metadata plus the build
 /// identity the TUI renders as `Engine: v<version> (<commit>)`.
 fn engine_info_json(
@@ -96,6 +118,7 @@ fn engine_info_json(
         "timeline_database_location": timeline_database_location,
         "version": version,
         "git_commit": git_commit,
+        "authority_tiers": authority_tiers_json(),
     })
 }
 
@@ -310,6 +333,21 @@ impl StreamSchedule {
     }
 }
 
+/// A module's self-reported resident-set size, as last reported to the engine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ModuleMetrics {
+    pub rss_bytes: u64,
+    /// When the engine accepted the report (epoch milliseconds).
+    pub updated_at_ms: i64,
+}
+
+/// Self-reported module RAM metrics, keyed by the CALLING module's name.
+///
+/// A module may be remote (a separate process, possibly on another host), so
+/// the engine cannot measure this itself; the value is trusted only as far as
+/// the module's own report goes and is never attributed to another module.
+pub(crate) type SharedModuleMetrics = Arc<Mutex<HashMap<String, ModuleMetrics>>>;
+
 pub(crate) struct QueryContext<'a> {
     /// The timeline database.
     pub db: &'a DatabaseManager,
@@ -340,6 +378,9 @@ pub(crate) struct QueryContext<'a> {
     /// Desired stream control + adapter statuses, for `stream_control` /
     /// `stream_schedule` / `stream_control_status`.
     pub stream_schedule: &'a SharedStreamSchedule,
+    /// Self-reported module RAM metrics, for `module_metrics_report` and the
+    /// `ram_bytes` column of `module_list`.
+    pub module_metrics: &'a SharedModuleMetrics,
     /// The calling module — this is what every gate keys off.
     pub module_name: &'a str,
     /// The calling module's instance uuid, echoed on the response.
@@ -421,6 +462,12 @@ pub(crate) enum QueryRoute {
     /// `bans.json` is picked up on the next refresh. Open to every authenticated
     /// module: a module reports only its OWN bans and the engine aggregates.
     ModuleBansReport,
+    /// A module's self-reported resident memory (`module_metrics_report`).
+    /// Open to every authenticated module: a module reports only its OWN
+    /// footprint, and the engine stores it under `ctx.module_name` — never a
+    /// name taken from the payload. The caller may be remote, so this is the
+    /// only source of RAM data the engine has.
+    ModuleMetricsReport,
     /// Any `userdb_`-prefixed query_id, after the exact `userdb_adjust_score`
     /// and `userdb_block`/`userdb_unblock` matches above have had their chance.
     UserdbFamily,
@@ -480,6 +527,9 @@ pub(crate) fn classify_query(query_id: &str) -> QueryRoute {
         "userdb_block" | "userdb_unblock" => QueryRoute::UserdbBlock,
         // A module's report of its own bans — merged into the engine cache.
         "module_bans_report" => QueryRoute::ModuleBansReport,
+        // A module's self-report of its own RAM footprint. Stored under the
+        // CALLING module (`ctx.module_name`), never a name in the payload.
+        "module_metrics_report" => QueryRoute::ModuleMetricsReport,
         _ if query_id.starts_with("userdb_") => QueryRoute::UserdbFamily,
         "prediction_get_score" => QueryRoute::PredictionGetScore,
         "channel_viewers" => QueryRoute::ChannelViewers,
@@ -516,51 +566,51 @@ pub(crate) fn classify_query(query_id: &str) -> QueryRoute {
 /// `engine_info` — are open to any connected module;
 /// `engine_info` and `module_list` redact the secrets a normal module may not
 /// see, and `db_status` exposes no secrets at all.
-/// Whether `caller` is one of the platform adapters allowed to report stream
-/// control status. The `stream-manager-stub` module (which exercises the flow
-/// without real platform credentials) is included.
-fn is_stream_adapter(caller: &str) -> bool {
-    matches!(
-        caller,
-        "twitch-adapter"
-            | "youtube-adapter"
-            | "kick-adapter"
-            | "discord-adapter"
-            | "stream-manager-stub"
-    )
+/// Whether the caller's manifest declares `adapter:stream-control` — the
+/// capability that lets a module report stream control status. Name-free, so
+/// the stub (or any future adapter) can exercise the flow by declaring it.
+fn has_stream_control(permissions: &[String]) -> bool {
+    permissions
+        .iter()
+        .any(|permission| permission == "adapter:stream-control")
 }
 
-pub(crate) fn caller_gate(route: QueryRoute, caller: &str) -> Option<&'static str> {
+pub(crate) fn caller_gate(
+    route: QueryRoute,
+    permissions: &[String],
+) -> Option<&'static str> {
+    let control_surface = is_control_surface(permissions);
+    let has = |permission: &str| crate::has_permission(permissions, permission);
     match route {
         QueryRoute::TestRun => {
-            (!is_control_surface(caller)).then_some("Test runner access denied: not the TUI")
+            (!control_surface).then_some("Test runner access denied: not the TUI")
         }
-        QueryRoute::TestProbe => (!is_control_surface(caller) && !is_test_runner(caller))
+        QueryRoute::TestProbe => (!control_surface && !is_test_runner(permissions))
             .then_some("test_probe denied: not the TUI/test-runner"),
         QueryRoute::PipelineSetPaused => {
-            (!is_control_surface(caller)).then_some("pipeline_set_paused denied: not the TUI")
+            (!control_surface).then_some("pipeline_set_paused denied: not the TUI")
         }
         // Killing the engine is the most consequential thing a caller can ask
-        // for, so the gate is the TUI alone. The compliance test-runner is NOT
-        // admitted for the same reason it is not admitted for
-        // `pipeline_set_paused`: it must not be able to stop the engine that is
-        // timing it. Whether the *TUI* is allowed to ask at all is a separate
-        // question, answered by the engine's own `shutdown_on_request` config
-        // flag in the branch body.
+        // for, so the gate is the control surface alone. The compliance
+        // test-runner is NOT admitted for the same reason it is not admitted
+        // for `pipeline_set_paused`: it must not be able to stop the engine
+        // that is timing it. Whether the *TUI* is allowed to ask at all is a
+        // separate question, answered by the engine's own
+        // `shutdown_on_request` config flag in the branch body.
         QueryRoute::EngineShutdown => {
-            (!is_control_surface(caller)).then_some("engine_shutdown denied: not the TUI")
+            (!control_surface).then_some("engine_shutdown denied: not the TUI")
         }
         QueryRoute::AuditList | QueryRoute::AuditApprove | QueryRoute::AuditReject => {
-            (!is_control_surface(caller)).then_some("Audit access denied: not the TUI")
+            (!control_surface).then_some("Audit access denied: not the TUI")
         }
-        QueryRoute::UserdbAdjustScore => {
-            (!is_control_surface(caller) && caller != "score-messages" && caller != "events")
-                .then_some("userdb_adjust_score denied: not the TUI, score-messages, or events")
-        }
-        QueryRoute::ChatReply => (!is_control_surface(caller) && caller != "clip")
+        QueryRoute::UserdbAdjustScore => (!control_surface && !has("score:adjust"))
+            .then_some("userdb_adjust_score denied: not the TUI, score-messages, or events"),
+        QueryRoute::ChatReply => (!control_surface && !has("chat:reply"))
             .then_some("chat_reply denied: not the clip module or the TUI"),
-        QueryRoute::PredictionGetScore => (!is_control_surface(caller) && caller != "events")
-            .then_some("prediction_get_score denied: not the events module"),
+        QueryRoute::PredictionGetScore => {
+            (!control_surface && !has("prediction:read-score"))
+                .then_some("prediction_get_score denied: not the events module")
+        }
         // Block / unblock are the one slice of the userdb family a normal
         // module may call: admitted here, with the actor named in the payload
         // required to be mod/admin/owner inside the handler (exactly the
@@ -570,27 +620,32 @@ pub(crate) fn caller_gate(route: QueryRoute, caller: &str) -> Option<&'static st
         // aggregates them. There is no cross-module privilege to protect — a
         // module that lies about its bans only affects its own scope.
         QueryRoute::ModuleBansReport => None,
+        // Any authenticated module may report its own RAM; the engine keys it
+        // by the caller, so one module cannot speak for another.
+        QueryRoute::ModuleMetricsReport => None,
         QueryRoute::UserdbFamily => {
-            (!is_control_surface(caller)).then_some("User database access denied: not the TUI")
+            (!control_surface).then_some("User database access denied: not the TUI")
         }
         QueryRoute::SetCredentials => {
-            (!is_control_surface(caller)).then_some("set_credentials denied: not the TUI")
+            (!control_surface).then_some("set_credentials denied: not the TUI")
         }
         QueryRoute::TestArchive => {
-            (!is_test_runner(caller)).then_some("test_archive access denied: not the test runner")
+            (!has("test:archive")).then_some("test_archive access denied: not the test runner")
         }
         QueryRoute::Stats => {
-            (!is_control_surface(caller)).then_some("stats access denied: not the control surface")
+            (!control_surface).then_some("stats access denied: not the control surface")
         }
         QueryRoute::StreamLeaderboard => {
-            (!is_control_surface(caller)).then_some("stream_leaderboard denied: not the TUI")
+            (!control_surface).then_some("stream_leaderboard denied: not the TUI")
         }
-        QueryRoute::StreamLeaderboardReport => (caller != "stream-leaderboard")
-            .then_some("leaderboard_report denied: not the stream-leaderboard module"),
+        QueryRoute::StreamLeaderboardReport => {
+            (!has("leaderboard:report"))
+                .then_some("leaderboard_report denied: not the stream-leaderboard module")
+        }
         QueryRoute::StreamControl => {
-            (!is_control_surface(caller)).then_some("stream_control denied: not the TUI")
+            (!control_surface).then_some("stream_control denied: not the TUI")
         }
-        QueryRoute::StreamControlStatus => (!is_stream_adapter(caller))
+        QueryRoute::StreamControlStatus => (!has_stream_control(permissions))
             .then_some("stream_control_status denied: not a platform adapter"),
         // There is no raw-SQL escape hatch and no unknown-query path: a query
         // the engine does not name is denied outright.
@@ -619,7 +674,7 @@ pub(crate) fn build_query_response(
     outcome: QueryOutcome,
 ) -> ContainerForModule {
     ContainerForModule {
-        version: 2,
+        version: 3,
         auth_token: auth_token.to_string(),
         module_instance_uuid7: instance_uuid7.to_string(),
         payload: Some(Payload::DatabaseQueryResult(DatabaseQueryResult {
@@ -798,6 +853,9 @@ fn apply_module_row_defaults(entry: &mut serde_json::Value) {
     if entry.get("color").is_none() {
         entry["color"] = serde_json::json!("");
     }
+    if entry.get("ram_bytes").is_none() {
+        entry["ram_bytes"] = serde_json::Value::Null;
+    }
 }
 
 /// The LIVE gate fields (`price`, `min_rank`, `authority`) for a discovered
@@ -838,10 +896,14 @@ pub(crate) async fn handle_query(
     sql: &str,
 ) -> QueryOutcome {
     let route = classify_query(query_id);
-    if let Some(denial) = caller_gate(route, ctx.module_name) {
+    let permissions = effective_permissions(
+        &ctx.discovered_registry.lock().unwrap(),
+        ctx.module_name,
+    );
+    if let Some(denial) = caller_gate(route, &permissions) {
         return QueryOutcome::denied(denial);
     }
-    dispatch(ctx, route, query_id, sql).await
+    dispatch(ctx, route, query_id, sql, &permissions).await
 }
 
 /// Map a wire `QueryOp` to the route it answers. `None` for an operation the
@@ -918,14 +980,25 @@ pub(crate) async fn handle_query_request(
     let Some(route) = route_from_op(op) else {
         return QueryOutcome::denied("query denied: no such operation");
     };
-    if let Some(denial) = caller_gate(route, ctx.module_name) {
+    let permissions = effective_permissions(
+        &ctx.discovered_registry.lock().unwrap(),
+        ctx.module_name,
+    );
+    if let Some(denial) = caller_gate(route, &permissions) {
         return QueryOutcome::denied(denial);
     }
     // For the ops that still parse a JSON blob, the params ride in `json`;
     // everything else ignores params. The query_id is derived from the op so
     // the branch internals that key off the string keep working.
     let query_id = op.as_str_name().to_ascii_lowercase();
-    dispatch(ctx, route, &query_id, &sql_from_params(req.params.as_ref())).await
+    dispatch(
+        ctx,
+        route,
+        &query_id,
+        &sql_from_params(req.params.as_ref()),
+        &permissions,
+    )
+    .await
 }
 
 /// The chart options carried in the `stats` query's existing `sql` field as a
@@ -1011,6 +1084,7 @@ async fn dispatch(
     route: QueryRoute,
     query_id: &str,
     sql: &str,
+    permissions: &[String],
 ) -> QueryOutcome {
     let QueryContext {
         db,
@@ -1026,6 +1100,7 @@ async fn dispatch(
         module_name,
         shutdown,
         peer_loopback,
+        module_metrics,
         ..
     } = ctx;
     let module_name: &str = module_name;
@@ -1103,7 +1178,7 @@ async fn dispatch(
             // `credential_values` contains `.env` secrets; only the
             // TUI control surface and term-chat (OAuth login) may see
             // them. Other modules get the structural list redacted.
-            let expose_creds = may_read_other_credentials(module_name);
+            let expose_creds = may_read_other_credentials(permissions);
             for (name, discovered) in discovered_registry.lock().unwrap().iter() {
                 let (price, min_rank, authority) = live_gate(discovered);
                 let cred_values = credential_values_map(discovered);
@@ -1219,10 +1294,19 @@ async fn dispatch(
             // consumer, so the aggregate is carried on each entry rather than
             // wrapped in a new top-level object. The values are identical on
             // every row; the TUI reads them from the first.
-            for entry in entries.values_mut() {
+            // Self-reported RAM is judged once, against a single instant, and
+            // only reports fresher than the TTL are exposed; a stale (or
+            // never-heard-from) module gets null.
+            let ram_now_ms = now_ms();
+            let fresh_ram = fresh_module_ram_metrics(module_metrics, ram_now_ms);
+            for (name, entry) in entries.iter_mut() {
                 // Rows that only ever came from modules.json / live sessions
                 // still carry the TUI's SEMVER + GIT + COLOUR columns, empty.
                 apply_module_row_defaults(entry);
+                entry["ram_bytes"] = fresh_ram
+                    .get(name)
+                    .map(|bytes| serde_json::json!(bytes))
+                    .unwrap_or(serde_json::Value::Null);
                 entry["modules_configured"] = serde_json::json!(modules_configured);
                 entry["modules_live"] = serde_json::json!(modules_live);
                 entry["modules_ready"] = serde_json::json!(modules_ready);
@@ -1263,17 +1347,13 @@ async fn dispatch(
             // The PIN is the master key for first connections — only
             // the TUI control surface may read it. Other callers get
             // connection metadata only.
-            let pin = if is_control_surface(module_name) {
+            let pin = if is_control_surface(permissions) {
                 serde_json::json!(crate::config::get_pin(config_state))
             } else {
                 serde_json::Value::Null
             };
-            let json = engine_info_json(
-                config.port,
-                pin,
-                &config.timeline_database_location,
-            )
-            .to_string();
+            let json =
+                engine_info_json(config.port, pin, &config.timeline_database_location).to_string();
             QueryOutcome::success(json.into_bytes())
         }
         QueryRoute::PipelineSetPaused => {
@@ -1411,16 +1491,13 @@ async fn dispatch(
                     .await
                     .ok()
                     .flatten()
-                    .and_then(|e| {
-                        e.get("reason")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                    })
+                    .and_then(|e| e.get("reason").and_then(|v| v.as_str()).map(str::to_string))
                     .unwrap_or_default();
                 resolve_block_appeal(
                     db,
                     user_db_client,
                     &orchestrator.module_senders,
+                    discovered_registry,
                     ui_state,
                     uuid7,
                     &reason,
@@ -1441,24 +1518,44 @@ async fn dispatch(
             // Mod commands from adapters: resolve the target user
             // by platform + handle, then apply the action. The
             // actor (human trigger) is verified first.
-            mod_virtual_query(user_db_client, query_id, sql, ui_state, module_name)
-                .await
-                .into()
+            mod_virtual_query(
+                user_db_client,
+                query_id,
+                sql,
+                ui_state,
+                module_name,
+                permissions,
+            )
+            .await
+            .into()
         }
         QueryRoute::ChatCommend | QueryRoute::ChatReprimand => {
             // Chat-command ratings (commend/reprimand modules):
             // ANY verified user may rate another user (no mod
             // status required). The 24h reprimand cooldown is
             // enforced in the user-db rating_history.
-            chat_rating_virtual_query(user_db_client, query_id, sql, ui_state, module_name)
-                .await
-                .into()
+            chat_rating_virtual_query(
+                user_db_client,
+                query_id,
+                sql,
+                ui_state,
+                module_name,
+                permissions,
+            )
+            .await
+            .into()
         }
         QueryRoute::ChatVerifyIdentity => {
             // Identity bootstrap / write-through — term-chat only.
-            chat_verify_identity_virtual_query(user_db_client, sql, ui_state, module_name)
-                .await
-                .into()
+            chat_verify_identity_virtual_query(
+                user_db_client,
+                sql,
+                ui_state,
+                module_name,
+                permissions,
+            )
+            .await
+            .into()
         }
         QueryRoute::ChatReply => {
             // Engine-originated platform reply on behalf of a module. The engine
@@ -1485,6 +1582,7 @@ async fn dispatch(
                 crate::engine_reply_to_platform(
                     orchestrator,
                     ui_state,
+                    discovered_registry,
                     platform,
                     channel_id,
                     message,
@@ -1571,6 +1669,13 @@ async fn dispatch(
                 }
                 Err(e) => QueryOutcome::denied(e),
             }
+        }
+        QueryRoute::ModuleMetricsReport => {
+            // A module's self-reported RAM. The report is keyed by the CALLING
+            // module, so a caller cannot claim another module's footprint by
+            // putting a name in the payload. Malformed, zero, or absurd values
+            // are refused outright rather than poisoning the shared map.
+            apply_module_metrics_report(module_metrics, module_name, sql)
         }
         QueryRoute::UserdbFamily => {
             // User database is engine-internal — only the TUI
@@ -2105,10 +2210,7 @@ async fn resolve_block_actor_and_target(
         return Err("permission denied: missing actor".to_string());
     };
     let actor_uuid = actor.get("uuid7").and_then(|v| v.as_str()).unwrap_or("");
-    let actor_platform = actor
-        .get("platform")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
+    let actor_platform = actor.get("platform").and_then(|v| v.as_str()).unwrap_or("");
     let actor_handle = actor.get("handle").and_then(|v| v.as_str()).unwrap_or("");
     let resolved = if !actor_uuid.is_empty() {
         client.get_user(actor_uuid, "", "", "").await
@@ -2193,6 +2295,74 @@ fn parse_module_bans_report(sql: &str) -> Result<std::collections::HashSet<Strin
     Ok(keys)
 }
 
+/// How long a self-reported module RAM value stays valid in `module_list`.
+pub(crate) const MODULE_METRICS_TTL_MS: i64 = 30_000;
+/// Reject reports above this (1 TiB) as absurd.
+const MODULE_METRICS_MAX_RSS_BYTES: u64 = 1 << 40;
+
+/// Parse a module's `module_metrics_report` payload. The wire shape is
+/// `{"rss_bytes": <u64>}`. Zero is meaningless (a live process always uses
+/// some memory) and values above 1 TiB are treated as bogus, so neither can
+/// pollute the shared map.
+fn parse_module_metrics_report(sql: &str) -> Result<u64, String> {
+    let value: serde_json::Value =
+        serde_json::from_str(sql).map_err(|e| format!("Invalid module metrics payload: {}", e))?;
+    let rss_bytes = value
+        .get("rss_bytes")
+        .and_then(|v| v.as_u64())
+        .ok_or_else(|| {
+            "module metrics payload requires rss_bytes as a positive integer".to_string()
+        })?;
+    if rss_bytes == 0 {
+        return Err("module metrics rss_bytes must be greater than zero".to_string());
+    }
+    if rss_bytes > MODULE_METRICS_MAX_RSS_BYTES {
+        return Err(format!(
+            "module metrics rss_bytes exceeds the {} byte limit",
+            MODULE_METRICS_MAX_RSS_BYTES
+        ));
+    }
+    Ok(rss_bytes)
+}
+
+/// Accept a `module_metrics_report`: validate the report and store it under the
+/// CALLING module's name (`caller`), never a name from the payload.
+pub(crate) fn apply_module_metrics_report(
+    store: &SharedModuleMetrics,
+    caller: &str,
+    sql: &str,
+) -> QueryOutcome {
+    match parse_module_metrics_report(sql) {
+        Ok(rss_bytes) => {
+            store.lock().unwrap().insert(
+                caller.to_string(),
+                ModuleMetrics {
+                    rss_bytes,
+                    updated_at_ms: now_ms(),
+                },
+            );
+            QueryOutcome::success(br#"{"ok":true}"#.to_vec())
+        }
+        Err(e) => QueryOutcome::denied(e),
+    }
+}
+
+/// Snapshot the module RAM values that are still fresh at `now_ms`, keyed by
+/// module name. `module_list` takes this once per response so every row is
+/// judged against the same instant.
+pub(crate) fn fresh_module_ram_metrics(
+    store: &SharedModuleMetrics,
+    now_ms: i64,
+) -> HashMap<String, u64> {
+    store
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, m)| now_ms.saturating_sub(m.updated_at_ms) < MODULE_METRICS_TTL_MS)
+        .map(|(name, m)| (name.clone(), m.rss_bytes))
+        .collect()
+}
+
 /// Prefix the block module puts in the audit `flags` of a held appeal. A held
 /// row whose flags carry it is a block appeal, not an ordinary flagged message.
 pub(crate) const BLOCK_APPEAL_REASON_PREFIX: &str = "block appeal ";
@@ -2215,15 +2385,22 @@ pub(crate) fn is_block_appeal_reason(reason: &str) -> bool {
 /// * approval unblocks the appealing user directly through the user DB (the TUI
 ///   is a trusted control surface, so its audit action is the authority — the
 ///   chat path's actor gate does not apply);
-/// * either decision is relayed to the `block` module over the legacy
-///   `DatabaseQueryResult` pair so its local `appeals.json` record is resolved
-///   too. Best-effort: a disconnected module must not fail the audit action.
+/// * either decision is relayed to every module declaring
+///   `block:appeal-resolve` over the legacy `DatabaseQueryResult` pair so its
+///   local `appeals.json` record is resolved too. Best-effort: a disconnected
+///   module must not fail the audit action.
+///
+/// The `"block appeal "` reason prefix stays a protocol convention between the
+/// engine and the block module (see [`BLOCK_APPEAL_REASON_PREFIX`]); only the
+/// target lookup is permission-driven.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn resolve_block_appeal(
     db: &DatabaseManager,
     user_db_client: &SharedUserDbClient,
     module_senders: &Arc<
         tokio::sync::Mutex<HashMap<String, tokio::sync::mpsc::Sender<ContainerForModule>>>,
     >,
+    discovered_registry: &Arc<Mutex<ModuleRegistry>>,
     ui_state: &Arc<Mutex<EngineState>>,
     uuid7: &str,
     reason: &str,
@@ -2251,7 +2428,10 @@ pub(crate) async fn resolve_block_appeal(
             ),
             Ok(_) => log_event(
                 ui_state,
-                format!("[audit] block appeal approved but unblock failed for {}", user_uuid7),
+                format!(
+                    "[audit] block appeal approved but unblock failed for {}",
+                    user_uuid7
+                ),
             ),
             Err(e) => log_event(
                 ui_state,
@@ -2262,7 +2442,7 @@ pub(crate) async fn resolve_block_appeal(
     let status = if approved { "approved" } else { "denied" };
     let blob = serde_json::json!({ "uuid7": uuid7, "status": status }).to_string();
     let container = ContainerForModule {
-        version: 2,
+        version: 3,
         auth_token: String::new(),
         module_instance_uuid7: String::new(),
         payload: Some(Payload::DatabaseQueryResult(DatabaseQueryResult {
@@ -2272,8 +2452,23 @@ pub(crate) async fn resolve_block_appeal(
             result_blob: blob.into_bytes(),
         })),
     };
-    let _ = crate::pipeline::send_to_module(module_senders, "block", container, "block_appeal_resolve")
+    let targets = block_appeal_targets(&discovered_registry.lock().unwrap());
+    for target in targets {
+        let _ = crate::pipeline::send_to_module(
+            module_senders,
+            &target,
+            container.clone(),
+            "block_appeal_resolve",
+        )
         .await;
+    }
+}
+
+/// Every discovered module that declares `block:appeal-resolve`, sorted by
+/// name for deterministic delivery. Name-free: a fork or rename is reached as
+/// long as its manifest carries the permission.
+pub(crate) fn block_appeal_targets(registry: &ModuleRegistry) -> Vec<String> {
+    registry.modules_with_permission("block:appeal-resolve")
 }
 
 async fn userdb_virtual_query(
@@ -3006,6 +3201,7 @@ async fn mod_virtual_query(
     sql: &str,
     ui_state: &Arc<Mutex<EngineState>>,
     requester: &str,
+    permissions: &[String],
 ) -> (bool, Vec<u8>, String) {
     let payload: serde_json::Value = match serde_json::from_str(sql) {
         Ok(v) => v,
@@ -3070,8 +3266,14 @@ async fn mod_virtual_query(
         None => {
             // SYSTEM path: the automated scorer applies ±1 score deltas for
             // every message. No other mod_* action may run without an actor.
-            if !matches!(query_id, "mod_commend" | "mod_reprimand") || requester != "score-messages"
-            {
+            // The scorer is identified by its declared rating permission, not
+            // by name, so a renamed/forked scorer works the same way.
+            let required = match query_id {
+                "mod_commend" => Some("chat:commend"),
+                "mod_reprimand" => Some("chat:reprimand"),
+                _ => None,
+            };
+            if !required.is_some_and(|permission| crate::has_permission(permissions, permission)) {
                 log_event(
                     ui_state,
                     format!(
@@ -3215,25 +3417,28 @@ async fn chat_rating_virtual_query(
     sql: &str,
     ui_state: &Arc<Mutex<EngineState>>,
     requester: &str,
+    permissions: &[String],
 ) -> (bool, Vec<u8>, String) {
-    // Gate to the two dedicated modules so no random module can fake ratings.
+    // Gate to the rating capability so no random module can fake ratings. The
+    // permission (not the module's name) decides, so a renamed or forked
+    // commend/reprimand module is admitted when it declares the right one.
     let expected = if query_id == "chat_commend" {
-        "commend"
+        "chat:commend"
     } else {
-        "reprimand"
+        "chat:reprimand"
     };
-    if requester != expected {
+    if !crate::has_permission(permissions, expected) {
         log_event(
             ui_state,
             format!(
-                "[{}] {} denied: requester '{}' is not the '{}' module",
-                requester, query_id, requester, expected
+                "[{}] {} denied: module lacks the '{}' permission",
+                requester, query_id, expected
             ),
         );
         return (
             false,
             Vec::new(),
-            format!("{} denied: not the '{}' module", query_id, expected),
+            format!("{} denied: missing '{}' permission", query_id, expected),
         );
     }
 
@@ -3370,19 +3575,20 @@ async fn chat_verify_identity_virtual_query(
     sql: &str,
     ui_state: &Arc<Mutex<EngineState>>,
     module_name: &str,
+    permissions: &[String],
 ) -> (bool, Vec<u8>, String) {
-    if module_name != "term-chat" {
+    if !crate::may_write_identity(permissions) {
         log_event(
             ui_state,
             format!(
-                "[{}] chat_verify_identity denied: not term-chat",
+                "[{}] chat_verify_identity denied: module lacks the 'identity:write' permission",
                 module_name
             ),
         );
         return (
             false,
             Vec::new(),
-            "access denied: not term-chat".to_string(),
+            "access denied: missing 'identity:write' permission".to_string(),
         );
     }
 
@@ -3586,13 +3792,13 @@ fn module_load_counts(
         .iter()
         .filter(|s| s.authenticated && s.shutdown_at.is_none() && !s.unresponsive)
         .map(|s| s.module_name.as_str())
-        .filter(|name| !is_control_surface(name))
+        .filter(|name| !is_control_surface(&effective_permissions(discovered, name)))
         .collect();
     let mut expected: std::collections::HashSet<&str> = discovered
         .iter()
         .filter(|(_, m)| current_autostart(m))
         .map(|(name, _)| name.as_str())
-        .filter(|name| !is_control_surface(name))
+        .filter(|name| !is_control_surface(&effective_permissions(discovered, name)))
         .collect();
     expected.extend(live_names.iter().copied());
     let configured = expected.len();
@@ -3706,7 +3912,7 @@ async fn handle_test_probe(
 
     let probe_payload = build_probe_payload(&ptype, &pjson);
     let container = ContainerForModule {
-        version: 2,
+        version: 3,
         auth_token: String::new(),
         module_instance_uuid7: instance_uuid.clone(),
         payload: probe_payload,
@@ -3786,14 +3992,47 @@ mod tests {
     /// runner, not the automated scorer.
     const NORMAL: &str = "twitch-adapter";
 
+    /// Manifest permission fixtures for the gate matrix. Every route now keys
+    /// off a declared permission; the caller name is only a label for the
+    /// fixture, never an input to the gate.
+    fn test_permissions(caller: &str) -> Vec<String> {
+        let permissions: &[&str] = match caller {
+            TUI => &["surface:control"],
+            TUI_CHILD => &["surface:control-child"],
+            TEST_RUNNER => &["surface:test-runner", "test:archive"],
+            SCORE_MESSAGES => &["score:adjust", "chat:commend", "chat:reprimand"],
+            EVENTS => &[
+                "score:adjust",
+                "prediction:read-score",
+                "broadcast:prediction",
+                "broadcast:poll",
+                "broadcast:timer",
+            ],
+            TERM_CHAT => &["identity:write", "credentials:read-others"],
+            CLIP => &["chat:reply"],
+            "stream-leaderboard" => &["leaderboard:report"],
+            "twitch-adapter"
+            | "youtube-adapter"
+            | "kick-adapter"
+            | "discord-adapter"
+            | "picarto-adapter"
+            | "stream-manager-stub" => &["adapter:stream-control"],
+            _ => &[],
+        };
+        permissions
+            .iter()
+            .map(|permission| (*permission).to_string())
+            .collect()
+    }
+
     /// Is this operation available to `caller` at all, per the real gate?
     fn allows(query_id: &str, caller: &str) -> bool {
-        caller_gate(classify_query(query_id), caller).is_none()
+        caller_gate(classify_query(query_id), &test_permissions(caller)).is_none()
     }
 
     /// The exact denial string the caller would see, or `None` if allowed.
     fn denial(query_id: &str, caller: &str) -> Option<&'static str> {
-        caller_gate(classify_query(query_id), caller)
+        caller_gate(classify_query(query_id), &test_permissions(caller))
     }
 
     // ── 1. Permission / routing matrix ────────────────────────────────────
@@ -3815,6 +4054,15 @@ mod tests {
             ("db_status", "", true),
             ("module_list", NORMAL, true),
             ("engine_info", NORMAL, true),
+            // ── module_metrics_report: every authenticated module may report
+            // its OWN RAM; the engine keys the report by the caller, so there
+            // is no cross-module privilege to protect.
+            ("module_metrics_report", NORMAL, true),
+            ("module_metrics_report", TERM_CHAT, true),
+            ("module_metrics_report", SCORE_MESSAGES, true),
+            ("module_metrics_report", TEST_RUNNER, true),
+            ("module_metrics_report", TUI, true),
+            ("module_metrics_report", "", true),
             // ── test_run: the TUI control surface ONLY. Note the test runner
             // itself is NOT admitted — it is a different caller.
             ("test_run", TUI, true),
@@ -3990,6 +4238,85 @@ mod tests {
                 allows(query_id, caller)
             );
         }
+    }
+
+    #[test]
+    fn stream_control_status_keys_off_the_permission_not_the_name() {
+        let route = classify_query("stream_control_status");
+        let with_permission = vec!["adapter:stream-control".to_string()];
+
+        // A name the engine has never heard of is admitted when its manifest
+        // declares the capability (the old hardcoded list would have refused).
+        assert!(caller_gate(route, &with_permission).is_none());
+        // A familiar adapter name without the permission is refused (fail
+        // closed on missing/old manifests).
+        assert!(caller_gate(route, &[]).is_some());
+        assert!(caller_gate(route, &[]).is_some());
+    }
+
+    #[test]
+    fn gates_admit_a_renamed_module_and_deny_a_name_without_the_permission() {
+        // A fork/rename carrying the right permission is admitted...
+        assert!(caller_gate(
+            classify_query("chat_reply"),
+            &["chat:reply".to_string()]
+        )
+        .is_none());
+        assert!(caller_gate(
+            classify_query("prediction_get_score"),
+            &["prediction:read-score".to_string()]
+        )
+        .is_none());
+        assert!(caller_gate(
+            classify_query("leaderboard_report"),
+            &["leaderboard:report".to_string()]
+        )
+        .is_none());
+        assert!(caller_gate(
+            classify_query("test_archive"),
+            &["test:archive".to_string()]
+        )
+        .is_none());
+        assert!(caller_gate(
+            classify_query("userdb_adjust_score"),
+            &["score:adjust".to_string()]
+        )
+        .is_none());
+
+        // ...while the familiar names WITHOUT the permission are refused.
+        assert!(caller_gate(classify_query("chat_reply"), &[]).is_some());
+        assert!(caller_gate(classify_query("prediction_get_score"), &[]).is_some());
+        assert!(caller_gate(classify_query("leaderboard_report"), &[]).is_some());
+        assert!(caller_gate(classify_query("test_archive"), &[]).is_some());
+        assert!(caller_gate(classify_query("userdb_adjust_score"), &[]).is_some());
+    }
+
+    #[test]
+    fn block_appeal_targets_are_found_by_permission_not_by_name() {
+        let dir = std::env::temp_dir().join(format!("ckt-appeal-{}", Uuid::new_v4()));
+        let write_manifest = |name: &str, permissions: &str| {
+            let mdir = dir.join(name);
+            std::fs::create_dir_all(&mdir).unwrap();
+            std::fs::write(
+                mdir.join("cockatiel_module_info.json"),
+                format!(r#"{{"name":"{}","permissions":{}}}"#, name, permissions),
+            )
+            .unwrap();
+        };
+        write_manifest("block-fork", r#"["block:appeal-resolve"]"#);
+        write_manifest("block", r#"["platform:twitch"]"#);
+        write_manifest("another-appealer", r#"["block:appeal-resolve"]"#);
+
+        let mut registry = crate::module_manager::ModuleRegistry::new();
+        registry.discover(std::slice::from_ref(&dir)).unwrap();
+
+        assert_eq!(
+            block_appeal_targets(&registry),
+            vec!["another-appealer".to_string(), "block-fork".to_string()],
+            "lookup must follow the permission, sorted, and ignore the bare name"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4206,6 +4533,8 @@ mod tests {
         ("userdb_unblock", QueryRoute::UserdbBlock),
         // A module's own-ban report (any authenticated module).
         ("module_bans_report", QueryRoute::ModuleBansReport),
+        // A module's self-reported RAM (any authenticated module).
+        ("module_metrics_report", QueryRoute::ModuleMetricsReport),
         // Predictions read surface.
         ("prediction_get_score", QueryRoute::PredictionGetScore),
         // One-shot timeline aggregates (control surface).
@@ -4752,7 +5081,7 @@ mod tests {
             QueryOutcome::success(blob.clone()),
         );
         // Envelope.
-        assert_eq!(container.version, 2);
+        assert_eq!(container.version, cockatiel_proto::PROTOCOL_VERSION);
         assert_eq!(container.auth_token, "token-abc");
         assert_eq!(
             container.module_instance_uuid7,
@@ -4802,7 +5131,10 @@ mod tests {
                 "tok",
                 "uuid",
                 query_id,
-                QueryOutcome::denied(caller_gate(classify_query(query_id), NORMAL).unwrap()),
+                QueryOutcome::denied(
+                    caller_gate(classify_query(query_id), &test_permissions(NORMAL))
+                        .unwrap(),
+                ),
             );
             let r = result_of(&container);
             assert!(!r.success, "{query_id:?} denial must not report success");
@@ -4838,6 +5170,119 @@ mod tests {
         assert!(outcome.success);
         assert!(outcome.result_blob.is_empty());
         assert_eq!(outcome.error, "");
+    }
+
+    // ── 5. Self-reported module RAM ───────────────────────────────────────
+
+    fn metrics_store() -> SharedModuleMetrics {
+        Arc::new(Mutex::new(HashMap::new()))
+    }
+
+    #[test]
+    fn a_metrics_report_is_accepted_from_an_arbitrary_module_and_stored_under_it() {
+        let store = metrics_store();
+        let outcome =
+            apply_module_metrics_report(&store, "youtube-adapter", r#"{"rss_bytes": 123456789}"#);
+        assert!(outcome.success);
+        assert_eq!(outcome.result_blob, br#"{"ok":true}"#);
+        let map = store.lock().unwrap();
+        let stored = map.get("youtube-adapter").expect("stored under the caller");
+        assert_eq!(stored.rss_bytes, 123_456_789);
+        assert!(stored.updated_at_ms > 0);
+    }
+
+    #[test]
+    fn a_metrics_report_cannot_spoof_another_modules_key() {
+        // The payload names another module; the engine must ignore it and key
+        // the report by the authenticated caller.
+        let store = metrics_store();
+        let outcome = apply_module_metrics_report(
+            &store,
+            "twitch-adapter",
+            r#"{"rss_bytes": 4096, "module_name": "cockatiel-tui", "name": "cockatiel-tui"}"#,
+        );
+        assert!(outcome.success);
+        let map = store.lock().unwrap();
+        assert!(
+            map.contains_key("twitch-adapter"),
+            "the caller owns the report"
+        );
+        assert!(
+            !map.contains_key("cockatiel-tui"),
+            "a payload name must never become a map key"
+        );
+    }
+
+    #[test]
+    fn malformed_zero_and_absurd_metrics_reports_are_rejected() {
+        let store = metrics_store();
+        for payload in [
+            "",
+            "{",
+            "{}",
+            "[]",
+            r#"{"rss_bytes": 0}"#,
+            r#"{"rss_bytes": -1}"#,
+            r#"{"rss_bytes": "123"}"#,
+            r#"{"rss_bytes": 1099511627777}"#,
+        ] {
+            let outcome = apply_module_metrics_report(&store, NORMAL, payload);
+            assert!(!outcome.success, "payload {payload:?} must be denied");
+            assert!(outcome.result_blob.is_empty());
+        }
+        assert!(
+            store.lock().unwrap().is_empty(),
+            "a rejected report must not be stored"
+        );
+    }
+
+    #[test]
+    fn module_list_ram_exposes_fresh_values_and_hides_stale_ones() {
+        let store = metrics_store();
+        let now = now_ms();
+        {
+            let mut map = store.lock().unwrap();
+            map.insert(
+                "fresh".to_string(),
+                ModuleMetrics {
+                    rss_bytes: 4096,
+                    updated_at_ms: now - 1_000,
+                },
+            );
+            map.insert(
+                "at-ttl".to_string(),
+                ModuleMetrics {
+                    rss_bytes: 8192,
+                    updated_at_ms: now - MODULE_METRICS_TTL_MS,
+                },
+            );
+            map.insert(
+                "stale".to_string(),
+                ModuleMetrics {
+                    rss_bytes: 16_384,
+                    updated_at_ms: now - MODULE_METRICS_TTL_MS - 1,
+                },
+            );
+        }
+        let fresh = fresh_module_ram_metrics(&store, now);
+        assert_eq!(fresh.get("fresh"), Some(&4096));
+        assert!(!fresh.contains_key("at-ttl"), "30s old is stale");
+        assert!(!fresh.contains_key("stale"));
+        assert!(
+            !fresh.contains_key("never-reported"),
+            "a module with no report has no value"
+        );
+    }
+
+    #[test]
+    fn module_list_rows_default_ram_bytes_to_null() {
+        let mut row = serde_json::json!({ "name": "clip" });
+        apply_module_row_defaults(&mut row);
+        assert_eq!(row["ram_bytes"], serde_json::Value::Null);
+        // An existing value must survive the defaults pass.
+        let mut reported = serde_json::json!({ "name": "clip", "ram_bytes": 1234 });
+        apply_module_row_defaults(&mut reported);
+        assert_eq!(reported["ram_bytes"], serde_json::json!(1234));
     }
 }
 
@@ -5028,6 +5473,8 @@ fn current_autostart_reads_the_live_manifest_not_the_discovery_snapshot() {
             autostart: false,
             terminal: false,
             credentials: vec![],
+            permissions: vec![],
+            setup_url: String::new(),
             unresponsive_timeout_secs: 0,
             probe_response_secs: 0,
             price: 0,
@@ -5242,6 +5689,8 @@ fn stale_gate_discovered(dir: &std::path::Path) -> crate::module_manager::Discov
             autostart: false,
             terminal: false,
             credentials: vec![],
+            permissions: vec![],
+            setup_url: String::new(),
             unresponsive_timeout_secs: 0,
             probe_response_secs: 0,
             // STALE discovery snapshot: the TUI has not edited these yet.
@@ -5478,11 +5927,7 @@ fn stream_schedule_load_round_trips_through_disk() {
 
 #[test]
 fn engine_info_carries_the_semver_and_git_commit() {
-    let json = engine_info_json(
-        9734,
-        serde_json::json!(123456),
-        "./cockatiel_data.db",
-    );
+    let json = engine_info_json(9734, serde_json::json!(123456), "./cockatiel_data.db");
 
     assert_eq!(
         json.get("version").and_then(|v| v.as_str()),
@@ -5500,7 +5945,25 @@ fn engine_info_carries_the_semver_and_git_commit() {
     // The pre-existing connection fields are untouched.
     assert_eq!(json.get("port").and_then(|v| v.as_u64()), Some(9734));
     assert_eq!(
-        json.get("timeline_database_location").and_then(|v| v.as_str()),
+        json.get("timeline_database_location")
+            .and_then(|v| v.as_str()),
         Some("./cockatiel_data.db")
+    );
+}
+
+#[test]
+fn engine_info_carries_the_canonical_authority_tiers() {
+    let json = engine_info_json(9734, serde_json::json!(123456), "./cockatiel_data.db");
+
+    assert_eq!(
+        json.get("authority_tiers"),
+        Some(&serde_json::json!([
+            {"name": "user", "value": 0},
+            {"name": "sponsor", "value": 1},
+            {"name": "mod", "value": 2},
+            {"name": "admin", "value": 3},
+            {"name": "owner", "value": 4},
+        ])),
+        "engine_info must expose the canonical 5-tier authority scale"
     );
 }

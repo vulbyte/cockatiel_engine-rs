@@ -105,7 +105,7 @@ pub(super) fn wired_orchestrator(
 /// An adapter's "here is a new chat message" container: the DB-as-queue entry.
 pub(super) fn adapter_ingest(raw_message: &str) -> ContainerForEngine {
     ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: String::new(),
         module_name: "adapter".into(),
         module_instance_uuid7: String::new(),
@@ -128,7 +128,7 @@ pub(super) fn adapter_ingest(raw_message: &str) -> ContainerForEngine {
 
 pub(super) fn from_module(module_name: &str, payload: EnginePayload) -> ContainerForEngine {
     ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: String::new(),
         module_name: module_name.into(),
         module_instance_uuid7: String::new(),
@@ -641,7 +641,7 @@ async fn a_receipt_less_module_is_resent_not_advanced() {
 /// Build a pure receipt ping (`MessageAck`) from a module for a message.
 fn ack_container(module: &str, uuid7: &str) -> ContainerForEngine {
     ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: String::new(),
         module_name: module.to_string(),
         module_instance_uuid7: String::new(),
@@ -778,24 +778,28 @@ async fn permit_module_gate_semantics() {
     assert!(orchestrator.permit_module("", "paid").await);
 }
 
-/// The authority cascade: mod admits mod|admin|owner, admin admits admin|owner,
-/// owner admits owner — never a lower tier. Mirrors the `User` role flags.
+/// The authority cascade: sponsor admits sponsor|mod|admin|owner, mod admits
+/// mod|admin|owner, admin admits admin|owner, owner admits owner — never a
+/// lower tier. Mirrors the `User` role flags.
 #[tokio::test]
 async fn module_authority_cascades_up_and_never_down() {
     use crate::pipeline::{
-        AUTHORITY_ADMIN, AUTHORITY_MOD, AUTHORITY_OWNER, AUTHORITY_USER, ModuleGate,
+        AUTHORITY_ADMIN, AUTHORITY_MOD, AUTHORITY_OWNER, AUTHORITY_SPONSOR, AUTHORITY_USER,
+        ModuleGate,
     };
 
     // A helper that reports the authority tier a role set passes for a gate.
     // This is a pure projection of the same logic permit_module uses, kept here
     // so the cascade rule is asserted independently of the user-db round-trip.
-    let tier = |is_owner: bool, is_admin: bool, is_moderator: bool| -> u32 {
+    let tier = |is_owner: bool, is_admin: bool, is_moderator: bool, is_sponsor: bool| -> u32 {
         if is_owner {
             AUTHORITY_OWNER
         } else if is_admin {
             AUTHORITY_ADMIN
         } else if is_moderator {
             AUTHORITY_MOD
+        } else if is_sponsor {
+            AUTHORITY_SPONSOR
         } else {
             AUTHORITY_USER
         }
@@ -803,25 +807,45 @@ async fn module_authority_cascades_up_and_never_down() {
     // A gate is satisfied when the user's tier >= the gate's authority.
     let satisfied = |gate: u32, user_tier: u32| user_tier >= gate;
 
+    // The canonical scale itself.
+    assert_eq!(AUTHORITY_USER, 0);
+    assert_eq!(AUTHORITY_SPONSOR, 1);
+    assert_eq!(AUTHORITY_MOD, 2);
+    assert_eq!(AUTHORITY_ADMIN, 3);
+    assert_eq!(AUTHORITY_OWNER, 4);
+
     // user (0) passes only an authority-0 gate.
-    assert!(satisfied(AUTHORITY_USER, tier(false, false, false)));
-    assert!(!satisfied(AUTHORITY_MOD, tier(false, false, false)));
-    // mod (1) passes mod and user gates, not admin/owner.
-    let t_mod = tier(false, false, true);
+    assert!(satisfied(AUTHORITY_USER, tier(false, false, false, false)));
+    assert!(!satisfied(
+        AUTHORITY_SPONSOR,
+        tier(false, false, false, false)
+    ));
+    // sponsor (1) passes sponsor and user gates, not mod/admin/owner.
+    let t_sponsor = tier(false, false, false, true);
+    assert!(satisfied(AUTHORITY_SPONSOR, t_sponsor));
+    assert!(satisfied(AUTHORITY_USER, t_sponsor));
+    assert!(!satisfied(AUTHORITY_MOD, t_sponsor));
+    assert!(!satisfied(AUTHORITY_ADMIN, t_sponsor));
+    assert!(!satisfied(AUTHORITY_OWNER, t_sponsor));
+    // mod (2) passes mod, sponsor and user gates, not admin/owner.
+    let t_mod = tier(false, false, true, false);
     assert!(satisfied(AUTHORITY_MOD, t_mod));
+    assert!(satisfied(AUTHORITY_SPONSOR, t_mod));
     assert!(satisfied(AUTHORITY_USER, t_mod));
     assert!(!satisfied(AUTHORITY_ADMIN, t_mod));
     assert!(!satisfied(AUTHORITY_OWNER, t_mod));
-    // admin (2) passes admin, mod, user.
-    let t_admin = tier(false, true, false);
+    // admin (3) passes admin, mod, sponsor and user.
+    let t_admin = tier(false, true, false, false);
     assert!(satisfied(AUTHORITY_ADMIN, t_admin));
     assert!(satisfied(AUTHORITY_MOD, t_admin));
+    assert!(satisfied(AUTHORITY_SPONSOR, t_admin));
     assert!(!satisfied(AUTHORITY_OWNER, t_admin));
-    // owner (3) passes everything.
-    let t_owner = tier(true, false, false);
+    // owner (4) passes everything.
+    let t_owner = tier(true, false, false, false);
     assert!(satisfied(AUTHORITY_OWNER, t_owner));
     assert!(satisfied(AUTHORITY_ADMIN, t_owner));
     assert!(satisfied(AUTHORITY_MOD, t_owner));
+    assert!(satisfied(AUTHORITY_SPONSOR, t_owner));
 
     // And the gate struct's open-check: (0,0,0) is open, anything else isn't.
     let open = ModuleGate {
@@ -831,7 +855,7 @@ async fn module_authority_cascades_up_and_never_down() {
     };
     assert!(open.is_open());
     let closed = ModuleGate {
-        authority: AUTHORITY_MOD,
+        authority: AUTHORITY_SPONSOR,
         min_rank: 0.0,
         price: 0,
     };
@@ -1355,7 +1379,7 @@ async fn duplicate_connection_shadow_cannot_evict_live_slot() {
     // probe deadline would expire and the module would be killed as unresponsive.
     {
         let probe = ContainerForModule {
-            version: 2,
+            version: 3,
             auth_token: String::new(),
             module_instance_uuid7: String::new(),
             payload: Some(ModulePayload::AuthVerify(
@@ -1419,7 +1443,7 @@ const DONATION_JSON: &[u8] = br#"{"donation":{"kind":"superchat","amount_micros"
 /// An adapter ingest container carrying arbitrary `raw_data`.
 fn ingest_with_raw_data(raw_data: &[u8]) -> ContainerForEngine {
     ContainerForEngine {
-        version: 2,
+        version: 3,
         auth_token: String::new(),
         module_name: "adapter".into(),
         module_instance_uuid7: String::new(),

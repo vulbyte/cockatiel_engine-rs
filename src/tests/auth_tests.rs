@@ -4,7 +4,8 @@
 use crate::auth::{AuthStore, generate_auth_token};
 use crate::{
     compose_rejection_broadcast, compose_rejection_record, is_always_trusted, is_control_surface,
-    is_loopback_addr, is_test_runner, may_read_other_credentials, userdb_actor_perm,
+    is_loopback_addr, is_test_runner, may_broadcast, may_read_other_credentials,
+    may_write_identity, userdb_actor_perm,
 };
 
 #[test]
@@ -36,36 +37,96 @@ fn loopback_addr_detection() {
     ));
 }
 
-/// A2 — identity gates: only the TUI / test-runner / audit-viewer reach the
-/// privileged roles; ordinary modules cannot.
+/// A2 — identity gates key off manifest permissions, not module names: a
+/// renamed/forked control surface or test runner is admitted, and a module with
+/// the familiar name but no permission is refused.
 #[test]
 fn control_surface_and_trusted_roles() {
-    assert!(is_control_surface("cockatiel-tui"));
-    assert!(is_control_surface("cockatiel-tui-child"));
-    assert!(!is_control_surface("twitch-adapter"));
-    assert!(!is_control_surface("reprimand"));
-    assert!(!is_control_surface(""));
+    assert!(is_control_surface(&["surface:control".to_string()]));
+    assert!(is_control_surface(&["surface:control-child".to_string()]));
+    assert!(!is_control_surface(&[]));
+    assert!(!is_control_surface(&["platform:twitch".to_string()]));
 
-    assert!(is_always_trusted("cockatiel-tui"));
-    assert!(is_always_trusted("cockatiel-test-runner"));
+    assert!(is_always_trusted(&["surface:control".to_string()]));
+    assert!(is_always_trusted(&["surface:test-runner".to_string()]));
     // audit-viewer is NOT always-trusted: it uses the client SDK (fresh uuid
     // per connect), so it auto-approves by name like any registered module
     // instead of needing the pinned control-surface uuid.
-    assert!(!is_always_trusted("cockatiel-audit-viewer"));
-    assert!(!is_always_trusted("twitch-adapter"));
+    assert!(!is_always_trusted(&[]));
+    assert!(!is_always_trusted(&["adapter:send".to_string()]));
 
-    assert!(is_test_runner("cockatiel-test-runner"));
-    assert!(!is_test_runner("cockatiel-tui"));
+    assert!(is_test_runner(&["surface:test-runner".to_string()]));
+    assert!(!is_test_runner(&["surface:control".to_string()]));
+
+    // A forked/renamed module is admitted by permission alone.
+    assert!(is_control_surface(&["surface:control".to_string()]));
+    assert!(is_test_runner(&["surface:test-runner".to_string()]));
 }
 
-/// A2 — credential reads: only the TUI and term-chat's OAuth login may read
-/// other modules' secrets.
+/// Core components are skipped by launchable-module discovery (`kind` is
+/// `tui`/`test-runner`), so their runtime identity gets the compatibility
+/// permissions their manifests declare.
+#[test]
+fn core_component_fallback_mirrors_manifest_permissions() {
+    let registry = crate::module_manager::ModuleRegistry::new();
+    let tui = crate::effective_permissions(&registry, "cockatiel-tui");
+    assert!(is_control_surface(&tui));
+    let child = crate::effective_permissions(&registry, "cockatiel-tui-child");
+    assert!(is_control_surface(&child));
+    let runner = crate::effective_permissions(&registry, "cockatiel-test-runner");
+    assert!(is_test_runner(&runner));
+    assert!(crate::has_permission(&runner, "test:archive"));
+    assert!(crate::effective_permissions(&registry, "twitch-adapter").is_empty());
+}
+
+/// A2 — credential reads: only the control surface and modules declaring
+/// `credentials:read-others` (term-chat's OAuth login) may read other modules'
+/// secrets.
 #[test]
 fn credential_read_gate() {
-    assert!(may_read_other_credentials("cockatiel-tui"));
-    assert!(may_read_other_credentials("term-chat"));
-    assert!(!may_read_other_credentials("twitch-adapter"));
-    assert!(!may_read_other_credentials("reprimand"));
+    assert!(may_read_other_credentials(&["surface:control".to_string()]));
+    assert!(may_read_other_credentials(&[
+        "identity:write".to_string(),
+        "credentials:read-others".to_string()
+    ]));
+    assert!(!may_read_other_credentials(&["platform:twitch".to_string()]));
+    assert!(!may_read_other_credentials(&["chat:reprimand".to_string()]));
+}
+
+/// Identity writes and event broadcasts are permission-gated; the control
+/// surface keeps both powers.
+#[test]
+fn identity_write_and_broadcast_permissions() {
+    assert!(may_write_identity(&["identity:write".to_string()]));
+    assert!(!may_write_identity(&["surface:control".to_string()]));
+    assert!(!may_write_identity(&[]));
+
+    assert!(may_broadcast(
+        &["broadcast:prediction".to_string()],
+        "broadcast:prediction"
+    ));
+    assert!(may_broadcast(
+        &["broadcast:poll".to_string()],
+        "broadcast:poll"
+    ));
+    assert!(may_broadcast(
+        &["broadcast:timer".to_string()],
+        "broadcast:timer"
+    ));
+    // A broadcast permission does not grant a DIFFERENT broadcast.
+    assert!(!may_broadcast(
+        &["broadcast:prediction".to_string()],
+        "broadcast:poll"
+    ));
+    assert!(may_broadcast(
+        &["surface:control".to_string()],
+        "broadcast:prediction"
+    ));
+    assert!(may_broadcast(
+        &["surface:control-child".to_string()],
+        "broadcast:poll"
+    ));
+    assert!(!may_broadcast(&[], "broadcast:timer"));
 }
 
 /// A3 — JWT name-trust: a valid token bound to its module name passes; the

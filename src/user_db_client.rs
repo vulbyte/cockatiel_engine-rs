@@ -327,7 +327,11 @@ impl UserDbClient {
 
     /// Rename a user (tunnelled through `write_user_value` under the reserved
     /// key until a proto `SetUsername` op exists).
-    pub async fn set_username(&self, uuid7: &str, username: &str) -> Result<UserDbResponse, String> {
+    pub async fn set_username(
+        &self,
+        uuid7: &str,
+        username: &str,
+    ) -> Result<UserDbResponse, String> {
         self.write_user_value(uuid7, Self::SET_USERNAME_RESERVED_KEY, username)
             .await
     }

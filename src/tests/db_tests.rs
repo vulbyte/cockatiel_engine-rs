@@ -1006,8 +1006,18 @@ async fn cull_timeline_noise_keeps_newest_and_spares_non_noise() {
     let deleted = db.cull_timeline_noise(2).await.unwrap();
     assert_eq!(deleted, 3, "5 noise rows with keep=2 leaves 2, deletes 3");
 
-    assert_eq!(count(&db, &format!("SELECT COUNT(*) AS n FROM timeline_events WHERE {NOISE}")).await, 2);
-    assert_eq!(count(&db, "SELECT COUNT(*) AS n FROM timeline_events").await, 4);
+    assert_eq!(
+        count(
+            &db,
+            &format!("SELECT COUNT(*) AS n FROM timeline_events WHERE {NOISE}")
+        )
+        .await,
+        2
+    );
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) AS n FROM timeline_events").await,
+        4
+    );
     assert_eq!(
         count(
             &db,
@@ -1040,8 +1050,7 @@ async fn cull_timeline_noise_with_zero_keep_drops_all_noise() {
     let db = test_db().await;
 
     for i in 0..4 {
-        let flags =
-            serde_json::json!({ "source": "engine", "kind": "module_connect" }).to_string();
+        let flags = serde_json::json!({ "source": "engine", "kind": "module_connect" }).to_string();
         db.insert_archival_event("engine", "module_lifecycle", &format!("noise {i}"), &flags)
             .await
             .unwrap();
@@ -1058,8 +1067,15 @@ async fn cull_timeline_noise_with_zero_keep_drops_all_noise() {
     let deleted = db.cull_timeline_noise(0).await.unwrap();
     assert_eq!(deleted, 4);
     assert_eq!(
-        count(&db, &format!("SELECT COUNT(*) AS n FROM timeline_events WHERE {NOISE}")).await,
+        count(
+            &db,
+            &format!("SELECT COUNT(*) AS n FROM timeline_events WHERE {NOISE}")
+        )
+        .await,
         0
     );
-    assert_eq!(count(&db, "SELECT COUNT(*) AS n FROM timeline_events").await, 2);
+    assert_eq!(
+        count(&db, "SELECT COUNT(*) AS n FROM timeline_events").await,
+        2
+    );
 }

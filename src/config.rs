@@ -143,6 +143,32 @@ pub struct Config {
     /// `bans.json` are picked up. Defaults to 60; 0 falls back to the default.
     #[serde(default = "default_module_bans_refresh_secs")]
     pub module_bans_refresh_secs: u32,
+
+    /// Seconds between module-manifest rescans. A changed manifest (version,
+    /// colour, credentials schema, gates, …) and newly added/removed modules
+    /// become visible without restarting the engine. Defaults to 5; 0 disables
+    /// hot discovery.
+    #[serde(default = "default_module_rescan_secs")]
+    pub module_rescan_secs: u32,
+
+    /// Path to the donation currency/PPP rate table. Relative paths resolve
+    /// against the directory holding config.json. Defaults to
+    /// `currency_rates.json`.
+    #[serde(default = "default_currency_rates_path")]
+    pub currency_rates_path: String,
+
+    /// Frankfurter-compatible endpoint used to refresh FX rates. Defaults to
+    /// the supported-currency query.
+    #[serde(default = "default_currency_rates_url")]
+    pub currency_rates_url: String,
+
+    /// Seconds between FX refreshes. Defaults to 86400 (daily).
+    #[serde(default = "default_currency_rates_refresh_secs")]
+    pub currency_rates_refresh_secs: u32,
+
+    /// Donation scoring basis: "ppp" (default) or "fx".
+    #[serde(default = "default_donation_score_basis")]
+    pub donation_score_basis: String,
 }
 
 fn default_probe_interval_secs() -> u32 {
@@ -232,6 +258,26 @@ fn default_module_bans_enabled() -> bool {
 
 fn default_module_bans_refresh_secs() -> u32 {
     60
+}
+
+fn default_module_rescan_secs() -> u32 {
+    5
+}
+
+fn default_currency_rates_path() -> String {
+    "currency_rates.json".to_string()
+}
+
+fn default_currency_rates_url() -> String {
+    "https://api.frankfurter.app/latest?from=USD&to=EUR,CNY,JPY,GBP,INR,AUD,CAD,BRL,MXN".to_string()
+}
+
+fn default_currency_rates_refresh_secs() -> u32 {
+    86400
+}
+
+fn default_donation_score_basis() -> String {
+    "ppp".to_string()
 }
 
 /// Should the engine boot with the message pipeline held?
@@ -446,7 +492,7 @@ pub fn backfill_config_defaults(state: &Arc<Mutex<ConfigState>>) {
     };
 
     let mut changed = false;
-    let defaults: [(&str, serde_json::Value); 13] = [
+    let defaults: [(&str, serde_json::Value); 18] = [
         (
             "max_message_bytes",
             serde_json::json!(default_max_message_bytes()),
@@ -495,6 +541,26 @@ pub fn backfill_config_defaults(state: &Arc<Mutex<ConfigState>>) {
         (
             "module_bans_refresh_secs",
             serde_json::json!(default_module_bans_refresh_secs()),
+        ),
+        (
+            "module_rescan_secs",
+            serde_json::json!(default_module_rescan_secs()),
+        ),
+        (
+            "currency_rates_path",
+            serde_json::json!(default_currency_rates_path()),
+        ),
+        (
+            "currency_rates_url",
+            serde_json::json!(default_currency_rates_url()),
+        ),
+        (
+            "currency_rates_refresh_secs",
+            serde_json::json!(default_currency_rates_refresh_secs()),
+        ),
+        (
+            "donation_score_basis",
+            serde_json::json!(default_donation_score_basis()),
         ),
     ];
     for (key, value) in defaults {
@@ -604,7 +670,12 @@ const CONFIG_TEMPLATE: &str = r#"{
     "log_min_severity": 0.3,
     "timeline_keep_noise_rows": 1000,
     "module_bans_enabled": true,
-    "module_bans_refresh_secs": 60
+    "module_bans_refresh_secs": 60,
+    "module_rescan_secs": 5,
+    "currency_rates_path": "currency_rates.json",
+    "currency_rates_url": "https://api.frankfurter.app/latest?from=USD&to=EUR,CNY,JPY,GBP,INR,AUD,CAD,BRL,MXN",
+    "currency_rates_refresh_secs": 86400,
+    "donation_score_basis": "ppp"
 }"#;
 
 pub fn create_config(directory: PathBuf) -> Result<String, String> {

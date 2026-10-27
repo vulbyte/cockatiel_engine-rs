@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CredentialField {
     pub key: String,
     pub label: String,
@@ -40,7 +40,7 @@ impl CredentialField {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModuleManifest {
     pub name: String,
 
@@ -83,6 +83,19 @@ pub struct ModuleManifest {
     #[serde(default)]
     pub credentials: Vec<CredentialField>,
 
+    /// Capabilities this module declares to the engine (e.g.
+    /// `platform:twitch`, `adapter:send`, `adapter:channel-stats`,
+    /// `adapter:stream-control`). Routing and authorization key off these;
+    /// the engine no longer hardcodes adapter/module names. An empty list
+    /// grants nothing (fail closed).
+    #[serde(default)]
+    pub permissions: Vec<String>,
+
+    /// Optional setup/docs URL shown when the engine prompts the operator to
+    /// approve this module. Empty means "no link".
+    #[serde(default)]
+    pub setup_url: String,
+
     /// Optional per-module dead-air threshold (seconds) before the engine
     /// probes this module. 0 = use the engine config default (30s).
     #[serde(default)]
@@ -106,8 +119,8 @@ pub struct ModuleManifest {
     pub min_rank: f32,
 
     /// The minimum authority (role) a user needs for the module to run on
-    /// their message. Cascades UP: 0=user (no gate), 1=mod (mod|admin|owner),
-    /// 2=admin (admin|owner), 3=owner. A missing field defaults to MOD — new
+    /// their message. Cascades UP: 0=user (no gate), 1=sponsor, 2=mod,
+    /// 3=admin, 4=owner. A missing field defaults to MOD — new
     /// modules are mod-gated by default; existing modules opt down to `user`
     /// (0) explicitly. This keeps the safe default (a random new module can't
     /// run for every viewer) while letting an operator open a module up.
@@ -116,13 +129,13 @@ pub struct ModuleManifest {
 }
 
 /// The default authority for a module with no explicit `authority` field: MOD
-/// (1). New modules are mod-gated by default; existing modules explicitly set
+/// (2). New modules are mod-gated by default; existing modules explicitly set
 /// `authority: 0` (user) to stay open.
 pub fn default_authority() -> u32 {
-    1
+    2
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredModule {
     pub manifest: ModuleManifest,
     pub directory: PathBuf,
@@ -170,9 +183,42 @@ fn resolve_git_revision(directory: &Path) -> Option<String> {
     git_stdout(directory, &["rev-parse", "--short=7", "HEAD"])
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct ModuleRegistry {
     modules: HashMap<String, DiscoveredModule>,
+}
+
+/// The names that changed between two discovery snapshots.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DiscoveryDelta {
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
+    pub changed: Vec<String>,
+}
+
+impl DiscoveryDelta {
+    pub fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty() && self.changed.is_empty()
+    }
+}
+
+impl std::fmt::Display for DiscoveryDelta {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let names = |v: &[String]| {
+            if v.is_empty() {
+                "-".to_string()
+            } else {
+                v.join(",")
+            }
+        };
+        write!(
+            f,
+            "added [{}], removed [{}], changed [{}]",
+            names(&self.added),
+            names(&self.removed),
+            names(&self.changed)
+        )
+    }
 }
 
 impl ModuleRegistry {
@@ -314,8 +360,102 @@ impl ModuleRegistry {
         }))
     }
 
+    /// Merge a fresh discovery snapshot into this registry.
+    ///
+    /// Present modules are replaced wholesale, so manifest edits (version,
+    /// colour, credentials, gates, …) become visible immediately. When
+    /// `prune_missing` is true, modules no longer found on disk are dropped;
+    /// a caller that saw scan errors passes false so a transient failure (an
+    /// unreadable directory, a half-written manifest) cannot make the whole
+    /// registry disappear. Returns only the names that actually changed.
+    pub fn merge_discovery(
+        &mut self,
+        fresh: ModuleRegistry,
+        prune_missing: bool,
+    ) -> DiscoveryDelta {
+        let mut delta = DiscoveryDelta::default();
+
+        let fresh_names: std::collections::HashSet<String> =
+            fresh.modules.keys().cloned().collect();
+        for (name, module) in fresh.modules {
+            match self.modules.get(&name) {
+                None => delta.added.push(name.clone()),
+                Some(existing) if existing != &module => delta.changed.push(name.clone()),
+                _ => {}
+            }
+            self.modules.insert(name, module);
+        }
+
+        if prune_missing {
+            self.modules.retain(|name, _| {
+                if fresh_names.contains(name) {
+                    true
+                } else {
+                    delta.removed.push(name.clone());
+                    false
+                }
+            });
+        }
+
+        delta.added.sort();
+        delta.removed.sort();
+        delta.changed.sort();
+        delta
+    }
+
     pub fn get(&self, name: &str) -> Option<&DiscoveredModule> {
         self.modules.get(name)
+    }
+
+    /// The permissions a module's CURRENT discovered manifest declares.
+    /// Unknown modules yield an empty slice, so every permission check fails
+    /// closed.
+    pub fn permissions(&self, name: &str) -> &[String] {
+        self.modules
+            .get(name)
+            .map(|module| module.manifest.permissions.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Whether `name` declares `permission`. Unknown modules and undeclared
+    /// permissions are both `false`.
+    pub fn has_permission(&self, name: &str, permission: &str) -> bool {
+        self.permissions(name)
+            .iter()
+            .any(|declared| declared == permission)
+    }
+
+    /// Every discovered module that declares `permission`, sorted by name so
+    /// routing is deterministic.
+    pub fn modules_with_permission(&self, permission: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .modules
+            .iter()
+            .filter(|(_, module)| {
+                module
+                    .manifest
+                    .permissions
+                    .iter()
+                    .any(|declared| declared == permission)
+            })
+            .map(|(name, _)| name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Every discovered module that declares `platform:<platform>` (the
+    /// platform-adapter capability), sorted by name.
+    pub fn modules_for_platform(&self, platform: &str) -> Vec<String> {
+        self.modules_with_permission(&format!("platform:{}", platform))
+    }
+
+    /// The module's declared setup URL, or an empty string when it has none.
+    pub fn setup_url(&self, name: &str) -> &str {
+        self.modules
+            .get(name)
+            .map(|module| module.manifest.setup_url.as_str())
+            .unwrap_or("")
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (&String, &DiscoveredModule)> {
@@ -488,8 +628,8 @@ mod tests {
             return;
         }
 
-        let expected = git(&dir, &["rev-parse", "--short=7", "HEAD"])
-            .expect("expected short revision");
+        let expected =
+            git(&dir, &["rev-parse", "--short=7", "HEAD"]).expect("expected short revision");
         assert_eq!(expected.len(), 7);
 
         let discovered = ModuleRegistry::load_manifest(&dir)
@@ -539,5 +679,117 @@ mod tests {
         let without: ModuleManifest = serde_json::from_value(serde_json::json!({ "name": "m" }))
             .expect("minimal manifest deserializes");
         assert_eq!(without.color, "");
+    }
+
+    #[test]
+    fn permissions_and_setup_url_drive_lookup_and_routing() {
+        let root = temp_root("permissions");
+        let adapter = root.join("twitch");
+        fs::create_dir_all(&adapter).unwrap();
+        fs::write(
+            adapter.join("cockatiel_module_info.json"),
+            r#"{
+                "name": "twitch-adapter",
+                "kind": "module",
+                "permissions": ["platform:twitch", "adapter:send", "adapter:channel-stats", "adapter:stream-control"],
+                "setup_url": "https://example.test/setup"
+            }"#,
+        )
+        .unwrap();
+        write_manifest(&root.join("plain"), "plain", "module");
+
+        let mut registry = ModuleRegistry::new();
+        registry
+            .discover(std::slice::from_ref(&root))
+            .expect("discovery succeeds");
+
+        assert!(registry.has_permission("twitch-adapter", "adapter:send"));
+        assert!(registry.has_permission("twitch-adapter", "adapter:channel-stats"));
+        assert!(registry.has_permission("twitch-adapter", "adapter:stream-control"));
+        assert_eq!(
+            registry.modules_with_permission("adapter:send"),
+            vec!["twitch-adapter".to_string()]
+        );
+        assert_eq!(
+            registry.modules_for_platform("twitch"),
+            vec!["twitch-adapter".to_string()]
+        );
+        assert!(registry.modules_for_platform("kick").is_empty());
+        assert_eq!(
+            registry.setup_url("twitch-adapter"),
+            "https://example.test/setup"
+        );
+
+        // Missing fields default to "no permissions / no link".
+        assert!(registry.permissions("plain").is_empty());
+        assert!(!registry.has_permission("plain", "adapter:send"));
+        assert_eq!(registry.setup_url("plain"), "");
+        // Unknown modules fail closed too.
+        assert!(!registry.has_permission("missing", "adapter:send"));
+        assert!(registry.permissions("missing").is_empty());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_discovery_adds_removes_and_updates_changed_manifests() {
+        let root = temp_root("merge");
+        write_manifest(&root.join("keep"), "keep", "module");
+        write_manifest(&root.join("change"), "change", "module");
+        write_manifest(&root.join("remove"), "remove", "module");
+
+        let mut old = ModuleRegistry::new();
+        old.discover(std::slice::from_ref(&root))
+            .expect("initial discovery succeeds");
+
+        // Rewrite the changed module's manifest and delete the removed one.
+        fs::write(
+            root.join("change").join("cockatiel_module_info.json"),
+            r##"{"name":"change","kind":"module","version":"2.0.0","color":"#fff"}"##,
+        )
+        .unwrap();
+        fs::remove_dir_all(root.join("remove")).unwrap();
+        write_manifest(&root.join("new"), "new", "module");
+
+        let mut fresh = ModuleRegistry::new();
+        fresh
+            .discover(std::slice::from_ref(&root))
+            .expect("second discovery succeeds");
+
+        let delta = old.merge_discovery(fresh, true);
+
+        assert_eq!(delta.added, vec!["new".to_string()]);
+        assert_eq!(delta.removed, vec!["remove".to_string()]);
+        assert_eq!(delta.changed, vec!["change".to_string()]);
+
+        assert!(old.get("new").is_some());
+        assert!(old.get("remove").is_none());
+        assert!(old.get("keep").is_some());
+        let changed = old.get("change").expect("changed module remains");
+        assert_eq!(changed.manifest.version, "2.0.0");
+        assert_eq!(changed.manifest.color, "#fff");
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merge_discovery_without_prune_keeps_missing_modules() {
+        let root = temp_root("merge-keep");
+        write_manifest(&root.join("keep"), "keep", "module");
+
+        let mut old = ModuleRegistry::new();
+        old.discover(std::slice::from_ref(&root))
+            .expect("initial discovery succeeds");
+
+        // An empty snapshot simulates a transient scan failure.
+        let delta = old.merge_discovery(ModuleRegistry::new(), false);
+
+        assert!(delta.is_empty(), "nothing was added/changed/removed");
+        assert!(
+            old.get("keep").is_some(),
+            "a failed scan must not wipe the registry"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

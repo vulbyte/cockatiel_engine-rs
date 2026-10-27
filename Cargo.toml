@@ -6,7 +6,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
-cockatiel-proto = { git = "https://github.com/vulbyte/cockatiel_proto", rev = "244a592f6f6750cc009f1650be18d2ba4097eb0d" }
+cockatiel-proto = { path = "../cockatiel_lib/rust/cockatiel-proto" }
 tokio = { version = "1.38", features = ["full"] }
 tokio-tungstenite = "0.24"
 futures-util = "0.3"
@@ -22,6 +22,7 @@ jsonwebtoken = { version = "11", features = ["rust_crypto"] }
 tokio-rustls = "0.26"
 rustls-pemfile = "2"
 rcgen = "0.13"
+reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
 
 [build-dependencies]
 prost-build = "0.14"

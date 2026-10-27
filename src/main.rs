@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     env, fs,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering},
@@ -24,12 +24,14 @@ use uuid::Uuid;
 /* MODULES & CONFIG */
 #[path = "./module_manager.rs"]
 mod module_manager;
-use module_manager::ModuleRegistry;
+use module_manager::{DiscoveryDelta, ModuleRegistry};
 
 mod tls;
 
 mod config;
 use config::{Config, ConfigState, get_config, verify_config};
+
+mod module_paths;
 
 mod removed_modules;
 
@@ -57,8 +59,9 @@ use pipeline::{PipelineConfig, PipelineOrchestrator, SendOutcome};
 
 /* QUERY SURFACE */
 mod queries;
-use queries::{QueryContext, SharedShutdown, ShutdownStage};
+use queries::{QueryContext, SharedModuleMetrics, SharedShutdown, ShutdownStage};
 
+mod currency;
 mod rank_chart;
 mod stream_rewards;
 use stream_rewards::SharedStreamTracker;
@@ -108,15 +111,18 @@ pub(crate) type SharedChannelStats = Arc<Mutex<HashMap<String, ChannelStatsEntry
 /// `text` clears it) and relays it to every other connected module.
 pub(crate) type SharedStatusNotices = Arc<Mutex<HashMap<String, StatusNotice>>>;
 
-/// The platform adapters allowed to publish channel stats. A random module
-/// spoofing viewer counts would poison every consumer, so the relay gate keys
-/// off these names.
-pub(crate) const CHANNEL_STATS_ADAPTERS: [&str; 4] = [
-    "twitch-adapter",
-    "kick-adapter",
-    "youtube-adapter",
-    "discord-adapter",
-];
+/// The outbound targets for a `SendToPlatforms` request, resolved from the
+/// CURRENT discovered manifests: `"all"` means every module that declares
+/// `adapter:send`, and any other platform name means every module that
+/// declares `platform:<name>`. Unknown platforms and modules without the
+/// capability produce an empty list (fail closed).
+pub(crate) fn platform_send_targets(registry: &ModuleRegistry, platform: &str) -> Vec<String> {
+    if platform == "all" {
+        registry.modules_with_permission("adapter:send")
+    } else {
+        registry.modules_for_platform(platform)
+    }
+}
 
 /// The outcome of asking the user via a broadcast prompt.
 enum PromptOutcome {
@@ -344,6 +350,144 @@ fn warn_stage_capability_mismatch(
     }
 }
 
+/// Discover modules using the shared search-path rules, returning the fresh
+/// snapshot plus any non-fatal diagnostics (unreadable dirs, invalid manifests).
+fn scan_modules(search_paths: &[PathBuf]) -> (ModuleRegistry, Vec<String>) {
+    let mut registry = ModuleRegistry::new();
+    let errors = registry.discover(search_paths).err().unwrap_or_default();
+    (registry, errors)
+}
+
+/// The result of one hot-discovery pass. Kept separate from logging so the
+/// "only notify on change" rule is testable.
+#[derive(Debug, Default)]
+pub(crate) struct RescanOutcome {
+    pub(crate) delta: DiscoveryDelta,
+    pub(crate) auto_log: Vec<String>,
+    pub(crate) errors: Vec<String>,
+}
+
+/// Rescan the module roots, merge the snapshot into the live registry, and run
+/// the startup auto-config pass so new modules are registered/ordered/wired.
+///
+/// A scan with diagnostics does not prune missing modules — a transient
+/// unreadable directory or half-written manifest must never wipe the registry.
+/// Additions and manifest updates that were found are still merged.
+pub(crate) fn rescan_modules(
+    registry: &Arc<Mutex<ModuleRegistry>>,
+    search_paths: &[PathBuf],
+    config_state: &Arc<Mutex<ConfigState>>,
+) -> RescanOutcome {
+    let (fresh, errors) = scan_modules(search_paths);
+    let delta = {
+        let mut guard = registry.lock().unwrap();
+        guard.merge_discovery(fresh, errors.is_empty())
+    };
+    // auto_config is idempotent: existing registrations, operator ordering and
+    // connection configs are preserved; only genuinely new/edited modules need
+    // work. Snapshot the registry, then call it without holding the lock so a
+    // slow filesystem cannot stall module_list / credential reads.
+    let snapshot = registry.lock().unwrap().clone();
+    let auto_log = auto_config::run(config_state, &snapshot);
+    RescanOutcome {
+        delta,
+        auto_log,
+        errors,
+    }
+}
+
+/// Emit the changed names (and the auto-config work they triggered). A poll
+/// with no additions/removals/manifest edits is silent.
+pub(crate) fn notify_rescan_changes<F>(outcome: &RescanOutcome, mut notify: F)
+where
+    F: FnMut(String),
+{
+    if outcome.delta.is_empty() {
+        return;
+    }
+    for line in &outcome.auto_log {
+        notify(line.clone());
+    }
+    for error in &outcome.errors {
+        notify(format!("Module discovery: {}", error));
+    }
+    notify(format!("Module registry changed: {}", outcome.delta));
+}
+
+/// The gate map for the current discovered manifests.
+fn discovered_gates(
+    registry: &Arc<Mutex<ModuleRegistry>>,
+) -> std::collections::HashMap<String, crate::pipeline::ModuleGate> {
+    let reg = registry.lock().unwrap();
+    reg.iter()
+        .map(|(name, m)| {
+            (
+                name.clone(),
+                crate::pipeline::ModuleGate {
+                    authority: m.manifest.authority,
+                    min_rank: m.manifest.min_rank,
+                    price: m.manifest.price,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Keep the discovered registry fresh for the lifetime of the engine. The scan
+/// and auto-config I/O run on the blocking pool so the connection/pipeline
+/// tasks are never stalled by a slow filesystem.
+fn spawn_module_rescan_task(
+    interval_secs: u32,
+    search_paths: Vec<PathBuf>,
+    discovered_registry: Arc<Mutex<ModuleRegistry>>,
+    config_state: Arc<Mutex<ConfigState>>,
+    ui_state: Arc<Mutex<EngineState>>,
+    orchestrator: PipelineOrchestrator,
+) {
+    if interval_secs == 0 {
+        log_event_broadcast(
+            &ui_state,
+            "Module hot discovery disabled (module_rescan_secs=0)",
+        );
+        return;
+    }
+    log_event_broadcast(
+        &ui_state,
+        format!("Module hot discovery every {}s", interval_secs),
+    );
+
+    tokio::spawn(async move {
+        let interval = Duration::from_secs(interval_secs as u64);
+        loop {
+            tokio::time::sleep(interval).await;
+
+            let registry = Arc::clone(&discovered_registry);
+            let config_state = Arc::clone(&config_state);
+            let paths = search_paths.clone();
+            let outcome = match tokio::task::spawn_blocking(move || {
+                rescan_modules(&registry, &paths, &config_state)
+            })
+            .await
+            {
+                Ok(outcome) => outcome,
+                Err(error) => {
+                    log_event_broadcast(
+                        &ui_state,
+                        format!("Module hot discovery task failed: {}", error),
+                    );
+                    continue;
+                }
+            };
+
+            if outcome.delta.is_empty() {
+                continue;
+            }
+            notify_rescan_changes(&outcome, |line| log_event_broadcast(&ui_state, line));
+            orchestrator.set_module_gates(discovered_gates(&discovered_registry));
+        }
+    });
+}
+
 fn module_search_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
 
@@ -569,6 +713,7 @@ pub async fn handle_command_on_ingest(
     registry: &Arc<Mutex<CommandRegistry>>,
     orchestrator: &PipelineOrchestrator,
     ui_state: &Arc<Mutex<EngineState>>,
+    discovered_registry: &Arc<Mutex<ModuleRegistry>>,
 ) -> IngestCommandOutcome {
     let action = {
         let reg = registry.lock().unwrap();
@@ -596,7 +741,15 @@ pub async fn handle_command_on_ingest(
             };
             let platform = chat.platform.clone();
             let channel_id = chat.channel_id.clone();
-            engine_reply_to_platform(orchestrator, ui_state, &platform, &channel_id, &reply).await;
+            engine_reply_to_platform(
+                orchestrator,
+                ui_state,
+                discovered_registry,
+                &platform,
+                &channel_id,
+                &reply,
+            )
+            .await;
         }
         CommandAction::Alert { flag, name } => {
             let who = if chat
@@ -625,7 +778,15 @@ pub async fn handle_command_on_ingest(
                     "{who}, `{flag}{name}` isn't a command — try `!help` to see all available commands"
                 ),
             };
-            engine_reply_to_platform(orchestrator, ui_state, &platform, &channel_id, &reply).await;
+            engine_reply_to_platform(
+                orchestrator,
+                ui_state,
+                discovered_registry,
+                &platform,
+                &channel_id,
+                &reply,
+            )
+            .await;
         }
         CommandAction::None => {}
     }
@@ -637,23 +798,25 @@ pub async fn handle_command_on_ingest(
 pub async fn engine_reply_to_platform(
     orchestrator: &PipelineOrchestrator,
     ui_state: &Arc<Mutex<EngineState>>,
+    discovered_registry: &Arc<Mutex<ModuleRegistry>>,
     platform: &str,
     channel_id: &str,
     msg: &str,
 ) {
-    let targets: Vec<&str> = match platform {
-        "all" => vec![
-            "twitch-adapter",
-            "kick-adapter",
-            "youtube-adapter",
-            "discord-adapter",
-        ],
-        "twitch" => vec!["twitch-adapter"],
-        "kick" => vec!["kick-adapter"],
-        "youtube" => vec!["youtube-adapter"],
-        "discord" => vec!["discord-adapter"],
-        _ => return,
+    let targets = {
+        let registry = discovered_registry.lock().unwrap();
+        platform_send_targets(&registry, platform)
     };
+    if targets.is_empty() {
+        log_event(
+            ui_state,
+            format!(
+                "[Commands] no adapter for platform '{}' (or unknown platform)",
+                platform
+            ),
+        );
+        return;
+    }
     let send = cockatiel_protobuf::SendToPlatforms {
         msg: msg.to_string(),
         level: 0,
@@ -668,7 +831,7 @@ pub async fn engine_reply_to_platform(
         ..Default::default()
     };
     let container = ContainerForModule {
-        version: 2,
+        version: 3,
         auth_token: String::new(),
         module_instance_uuid7: String::new(),
         payload: Some(ModulePayload::SendToPlatforms(send)),
@@ -676,7 +839,7 @@ pub async fn engine_reply_to_platform(
     for name in targets {
         let sent = crate::pipeline::send_to_module(
             &orchestrator.module_senders,
-            name,
+            &name,
             container.clone(),
             "commands",
         )
@@ -783,12 +946,10 @@ async fn load_blocked_users(
     Ok(blocked)
 }
 
-/// Donation → score conversion: 1 unit of the donation currency = 1000 score.
-/// `amount_micros` is millionths of the currency unit, so 1 USD (1_000_000
-/// micros) credits 1000 points. Capped to the 32-bit score column.
+/// Donation → score conversion for a USD donation, kept as a thin wrapper over
+/// the currency table so existing callers/tests share one scoring rule.
 pub fn donation_score_delta(amount_micros: i64) -> i32 {
-    let score = amount_micros.max(0) / 1000;
-    score.min(i32::MAX as i64) as i32
+    currency::current_score_delta(amount_micros, "USD")
 }
 
 /// Credit a donation's score after the user was resolved/enriched. Best-effort:
@@ -798,19 +959,18 @@ async fn award_donation_score(
     chat: &mut cockatiel_protobuf::ChatMessage,
     donation: &crate::pipeline::DonationInfo,
 ) -> Result<(), String> {
-    let delta = donation_score_delta(donation.amount_micros);
+    let delta = currency::current_score_delta(donation.amount_micros, &donation.currency);
     if delta <= 0 || chat.user_uuid7.is_empty() {
         return Ok(());
     }
-    let reason = format!("donation {}", donation.kind);
-    match client.adjust_score_only(&chat.user_uuid7, delta, &reason).await {
+    let reason = format!("donation {} ({})", donation.kind, donation.currency);
+    match client
+        .adjust_score_only(&chat.user_uuid7, delta, &reason)
+        .await
+    {
         Ok(resp) if resp.success => {
             if let Some(user) = resp.user {
-                if let Some(styling) = chat
-                    .user_data
-                    .as_mut()
-                    .and_then(|u| u.styling.as_mut())
-                {
+                if let Some(styling) = chat.user_data.as_mut().and_then(|u| u.styling.as_mut()) {
                     styling
                         .css_properties
                         .insert("score".to_string(), user.score.to_string());
@@ -827,7 +987,10 @@ async fn award_donation_score(
             ));
         }
         Err(e) => {
-            return Err(format!("score credit failed for {}: {}", chat.user_uuid7, e));
+            return Err(format!(
+                "score credit failed for {}: {}",
+                chat.user_uuid7, e
+            ));
         }
     }
     Ok(())
@@ -990,11 +1153,62 @@ pub async fn enrich_chat_user(
     });
 }
 
-/// The TUI control surface is always trusted — otherwise it would block its
-/// own connection waiting on a prompt it is supposed to show. The compliance
-/// test runner is also trusted so it can run without an interactive prompt.
-fn is_always_trusted(name: &str) -> bool {
-    name == "cockatiel-tui" || name == "cockatiel-tui-child" || name == "cockatiel-test-runner"
+/// Manifest permissions the engine keys privileged core behaviour off.
+pub(crate) const PERM_SURFACE_CONTROL: &str = "surface:control";
+pub(crate) const PERM_SURFACE_CONTROL_CHILD: &str = "surface:control-child";
+pub(crate) const PERM_SURFACE_TEST_RUNNER: &str = "surface:test-runner";
+pub(crate) const PERM_CREDENTIALS_READ_OTHERS: &str = "credentials:read-others";
+
+/// Compatibility permissions for the built-in core components whose manifests
+/// are NOT part of launchable module discovery (`kind` is `tui`/`test-runner`,
+/// which discovery deliberately skips). Their manifests still declare these
+/// permissions; this bridge lets the runtime identity resolve them until core
+/// components are indexed by the registry too.
+pub(crate) fn builtin_core_permissions(name: &str) -> &'static [&'static str] {
+    match name {
+        "cockatiel-tui" => &[PERM_SURFACE_CONTROL],
+        "cockatiel-tui-child" => &[PERM_SURFACE_CONTROL_CHILD],
+        "cockatiel-test-runner" => &[PERM_SURFACE_TEST_RUNNER, "test:archive"],
+        _ => &[],
+    }
+}
+
+/// The permissions that apply to a connected module: its discovered manifest's
+/// declared permissions, or — for an unindexed built-in core component — the
+/// compatibility fallback above. Ordinary modules get exactly what they
+/// declared (including an empty list, which grants nothing).
+pub(crate) fn effective_permissions(registry: &ModuleRegistry, name: &str) -> Vec<String> {
+    let declared = registry.permissions(name);
+    if !declared.is_empty() {
+        return declared.to_vec();
+    }
+    builtin_core_permissions(name)
+        .iter()
+        .map(|permission| (*permission).to_string())
+        .collect()
+}
+
+pub(crate) fn has_permission(permissions: &[String], permission: &str) -> bool {
+    permissions
+        .iter()
+        .any(|declared| declared == permission)
+}
+
+/// The TUI (or a detached TUI sub-window) is the operator's control surface.
+pub(crate) fn is_control_surface(permissions: &[String]) -> bool {
+    has_permission(permissions, PERM_SURFACE_CONTROL)
+        || has_permission(permissions, PERM_SURFACE_CONTROL_CHILD)
+}
+
+pub(crate) fn is_test_runner(permissions: &[String]) -> bool {
+    has_permission(permissions, PERM_SURFACE_TEST_RUNNER)
+}
+
+/// The control surface is always trusted — otherwise it would block its own
+/// connection waiting on a prompt it is supposed to show. The compliance test
+/// runner is also trusted so it can run without an interactive prompt.
+fn is_always_trusted(permissions: &[String]) -> bool {
+    is_control_surface(permissions) || is_test_runner(permissions)
     // NOTE: cockatiel-audit-viewer is intentionally NOT always-trusted. It
     // connects via the client SDK, which performs a first-contact handshake
     // with a fresh instance uuid on every connect — and the control-surface
@@ -1067,35 +1281,32 @@ pub(crate) fn userdb_actor_perm(peer_loopback: bool, actor_role: &str) -> String
     }
 }
 
-/// The TUI (or a detached TUI sub-window) is the operator's control surface:
-/// it may run tests, inspect/release held-audit messages, and access the user
-/// database. The name is bound to the session's JWT, so this check is sound.
-pub(crate) fn is_control_surface(name: &str) -> bool {
-    name == "cockatiel-tui" || name == "cockatiel-tui-child"
-}
-
 /// Who may read OTHER modules' credential values from `module_list`.
-/// The TUI control surface (operator) and term-chat (which legitimately reads
-/// adapter client ids/secrets to drive its OAuth login flows) may see them;
-/// every other module gets the structural list with `credential_values`
-/// redacted, so one module cannot dump another module's secrets.
-pub(crate) fn may_read_other_credentials(name: &str) -> bool {
-    is_control_surface(name) || name == "term-chat"
+/// The control surface (operator) and any module declaring
+/// `credentials:read-others` (term-chat, which legitimately reads adapter
+/// client ids/secrets to drive its OAuth login flows) may see them; every other
+/// module gets the structural list with `credential_values` redacted, so one
+/// module cannot dump another module's secrets.
+pub(crate) fn may_read_other_credentials(permissions: &[String]) -> bool {
+    is_control_surface(permissions)
+        || has_permission(permissions, PERM_CREDENTIALS_READ_OTHERS)
 }
 
-/// The compliance test-runner may archive test results to the timeline.
-pub(crate) fn is_test_runner(name: &str) -> bool {
-    name == "cockatiel-test-runner"
+/// Who may write platform-verified identity/roles through `chat_verify_identity`.
+pub(crate) fn may_write_identity(permissions: &[String]) -> bool {
+    has_permission(permissions, "identity:write")
 }
 
-/// Best-effort link to the setup/docs page relevant to the prompt's subject.
-fn prompt_link_for(module_name: &str) -> String {
-    match module_name {
-        "twitch-adapter" => "https://dev.twitch.tv/console/apps".to_string(),
-        "kick-adapter" => "https://kick.com/settings/developer".to_string(),
-        "youtube-adapter" => "https://console.cloud.google.com/apis/credentials".to_string(),
-        _ => "https://github.com/vulbyte/cockatiel".to_string(),
-    }
+/// Who may relay a signed event broadcast. The control surface keeps its relay
+/// power; otherwise the caller must declare the broadcast's own permission.
+pub(crate) fn may_broadcast(permissions: &[String], permission: &str) -> bool {
+    is_control_surface(permissions) || has_permission(permissions, permission)
+}
+
+/// Link to the setup/docs page a module declares in its manifest. No
+/// declaration means no link — the engine no longer guesses by module name.
+fn prompt_link_for(registry: &ModuleRegistry, module_name: &str) -> String {
+    registry.setup_url(module_name).to_string()
 }
 
 /// 0.0–1.0 severity for a timeline log kind. Only events at or above the
@@ -1175,7 +1386,7 @@ async fn broadcast_prompt_and_wait(
         .insert(prompt_id.clone(), PromptSink::Engine(tx));
 
     let container = ContainerForModule {
-        version: 2,
+        version: 3,
         auth_token: String::new(),
         module_instance_uuid7: String::new(),
         payload: Some(ModulePayload::Prompt(prompt)),
@@ -1186,11 +1397,9 @@ async fn broadcast_prompt_and_wait(
         // of back-pressure. Still bounded: one wedged module must never wedge
         // the broadcast for every other UI.
         if sender.try_send(container.clone()).is_err() {
-            let _ = tokio::time::timeout(
-                Duration::from_millis(500),
-                sender.send(container.clone()),
-            )
-            .await;
+            let _ =
+                tokio::time::timeout(Duration::from_millis(500), sender.send(container.clone()))
+                    .await;
         }
     }
 
@@ -1223,13 +1432,14 @@ async fn prompt_user_to_allow(
 ) -> Option<bool> {
     // Context for the prompt: the module's own description (from its manifest)
     // when available, plus a link to where the user can configure / learn more.
-    let description = discovered_registry
-        .lock()
-        .unwrap()
-        .get(module_name)
-        .map(|m| m.manifest.description.clone())
-        .filter(|d| !d.is_empty());
-    let link = prompt_link_for(module_name);
+    let (description, link) = {
+        let registry = discovered_registry.lock().unwrap();
+        let description = registry
+            .get(module_name)
+            .map(|m| m.manifest.description.clone())
+            .filter(|d| !d.is_empty());
+        (description, prompt_link_for(&registry, module_name))
+    };
 
     let mut details = format!(
         "Module '{}' [{}] wants to connect on position '{}' (priority {}).",
@@ -1348,6 +1558,7 @@ async fn handle_audit_flag(
     module_senders: &Arc<
         tokio::sync::Mutex<HashMap<String, tokio::sync::mpsc::Sender<ContainerForModule>>>,
     >,
+    discovered_registry: &Arc<Mutex<ModuleRegistry>>,
     prompt_routes: &SharedPromptRoutes,
     ui_state: &Arc<Mutex<EngineState>>,
 ) {
@@ -1404,6 +1615,7 @@ async fn handle_audit_flag(
                 db,
                 user_db_client,
                 module_senders,
+                discovered_registry,
                 ui_state,
                 &flag.message_uuid7,
                 &flag.reason,
@@ -1422,6 +1634,7 @@ async fn handle_audit_flag(
                 db,
                 user_db_client,
                 module_senders,
+                discovered_registry,
                 ui_state,
                 &flag.message_uuid7,
                 &flag.reason,
@@ -1497,20 +1710,15 @@ cockatiel
     let ui_state = Arc::new(Mutex::new(EngineState::new()));
     let modules: Arc<Mutex<HashMap<String, ModuleInfo>>> = Arc::new(Mutex::new(HashMap::new()));
 
-    let mut discovered_registry_inner = ModuleRegistry::new();
     let search_paths = module_search_paths();
     log_event_broadcast(
         &ui_state,
         format!("Searching for modules in {} paths...", search_paths.len()),
     );
 
-    match discovered_registry_inner.discover(&search_paths) {
-        Ok(()) => {}
-        Err(errors) => {
-            for error in errors {
-                log_event_broadcast(&ui_state, format!("Module discovery: {}", error));
-            }
-        }
+    let (discovered_registry_inner, discovery_errors) = scan_modules(&search_paths);
+    for error in discovery_errors {
+        log_event_broadcast(&ui_state, format!("Module discovery: {}", error));
     }
 
     log_event_broadcast(
@@ -1554,6 +1762,34 @@ cockatiel
     // resolved to code defaults in memory via #[serde(default)] — this makes
     // them explicit and editable on disk).
     config::backfill_config_defaults(&config_state);
+
+    // Donation scoring: load the currency/PPP table and refresh FX in the
+    // background (immediately, then daily by default). A relative path is
+    // resolved next to config.json, never against whatever cwd the engine
+    // happened to be started from.
+    {
+        let currency_path = {
+            let state = config_state.lock().unwrap();
+            let configured = PathBuf::from(&config.currency_rates_path);
+            if configured.is_absolute() {
+                configured
+            } else {
+                state
+                    .path
+                    .parent()
+                    .unwrap_or_else(|| Path::new("."))
+                    .join(configured)
+            }
+        };
+        currency::init(&currency_path, &config.donation_score_basis);
+        currency::spawn_refresh_task(
+            currency_path.to_string_lossy().to_string(),
+            config.currency_rates_url.clone(),
+            config.currency_rates_refresh_secs,
+            config.donation_score_basis.clone(),
+        );
+    }
+
     let auth_store = AuthStore::new(jwt_secret);
     let module_registry = ModuleRegistryPersistence::load(&config_state);
 
@@ -1743,7 +1979,7 @@ cockatiel
                         let deadline = now_ms + (response * 1000) as i64;
                         auth_store.mark_probed(&session.instance_uuid7, now_ms, deadline);
                         let probe = ContainerForModule {
-                            version: 2,
+                            version: 3,
                             auth_token: String::new(),
                             module_instance_uuid7: String::new(),
                             payload: Some(ModulePayload::AuthVerify(
@@ -1789,7 +2025,7 @@ cockatiel
         tokio::spawn(async move {
             while let Some(line) = log_rx.recv().await {
                 let container = ContainerForModule {
-                    version: 2,
+                    version: 3,
                     auth_token: String::new(),
                     module_instance_uuid7: String::new(),
                     payload: Some(ModulePayload::Log(Log {
@@ -1845,24 +2081,22 @@ cockatiel
     // meet the module's authority + rank and pay its price for the module to
     // run on their message.
     {
-        let gates: std::collections::HashMap<String, crate::pipeline::ModuleGate> = {
-            let reg = discovered_registry.lock().unwrap();
-            reg.iter()
-                .map(|(name, m)| {
-                    (
-                        name.clone(),
-                        crate::pipeline::ModuleGate {
-                            authority: m.manifest.authority,
-                            min_rank: m.manifest.min_rank,
-                            price: m.manifest.price,
-                        },
-                    )
-                })
-                .collect()
-        };
-        orchestrator.set_module_gates(gates);
+        orchestrator.set_module_gates(discovered_gates(&discovered_registry));
         orchestrator.user_db = Some(user_db_client.clone());
     }
+
+    // Hot module discovery: keep the metadata/gates/config snapshot fresh
+    // without restarting the engine. The TUI still owns launching processes;
+    // the engine only refreshes what it reads for module_list, credentials,
+    // gates and autostart decisions.
+    spawn_module_rescan_task(
+        config.module_rescan_secs,
+        search_paths,
+        Arc::clone(&discovered_registry),
+        Arc::clone(&config_state),
+        Arc::clone(&ui_state),
+        orchestrator.clone(),
+    );
 
     // Seed persisted stream streaks from the timeline DB so a returning user's
     // streak survives an engine restart.
@@ -2107,7 +2341,7 @@ cockatiel
                     }
                 }
                 let request = ContainerForModule {
-                    version: 2,
+                    version: 3,
                     auth_token: String::new(),
                     module_instance_uuid7: String::new(),
                     payload: Some(ModulePayload::DatabaseQueryResult(
@@ -2239,7 +2473,9 @@ cockatiel
                                     db_warned = false;
                                     log_event_broadcast(
                                         &ui_state,
-                                        format!("timeline DB over target — culled {n} low-severity log rows (backup OK)"),
+                                        format!(
+                                            "timeline DB over target — culled {n} low-severity log rows (backup OK)"
+                                        ),
                                     );
                                 }
                             }
@@ -2411,6 +2647,11 @@ cockatiel
     // the YouTube adapter's quota banner) and relayed to every module.
     let status_notices: SharedStatusNotices = Arc::new(Mutex::new(HashMap::new()));
 
+    // Self-reported module RAM metrics, keyed by the calling module. Modules
+    // may be remote, so only they can measure this; `module_list` exposes the
+    // fresh values as `ram_bytes`.
+    let module_metrics: SharedModuleMetrics = Arc::new(Mutex::new(HashMap::new()));
+
     // Latest stream leaderboard, pushed by the `stream-leaderboard` module and
     // read by the TUI via the `stream_leaderboard` virtual query.
     let leaderboard: queries::SharedLeaderboard = Arc::new(Mutex::new(None));
@@ -2504,6 +2745,7 @@ cockatiel
         let prompt_routes = Arc::clone(&prompt_routes);
         let channel_stats = Arc::clone(&channel_stats);
         let status_notices = Arc::clone(&status_notices);
+        let module_metrics = Arc::clone(&module_metrics);
         let leaderboard = Arc::clone(&leaderboard);
         let stream_schedule = Arc::clone(&stream_schedule);
         let kill_map = Arc::clone(&kill_map);
@@ -2543,6 +2785,7 @@ cockatiel
                         prompt_routes,
                         channel_stats,
                         status_notices,
+                        module_metrics,
                         leaderboard,
                         stream_schedule,
                         kill_map,
@@ -2619,7 +2862,7 @@ cockatiel
         for session in sessions {
             if let Some(tx) = senders.get(&session.module_name) {
                 let container = ContainerForModule {
-                    version: 2,
+                    version: 3,
                     auth_token: session.auth_token.clone(),
                     module_instance_uuid7: session.instance_uuid7.clone(),
                     payload: Some(ModulePayload::Shutdown(cockatiel_protobuf::Shutdown {
@@ -2721,6 +2964,7 @@ async fn handle_connection<S>(
     prompt_routes: SharedPromptRoutes,
     channel_stats: SharedChannelStats,
     status_notices: SharedStatusNotices,
+    module_metrics: SharedModuleMetrics,
     leaderboard: queries::SharedLeaderboard,
     stream_schedule: queries::SharedStreamSchedule,
     kill_map: Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
@@ -2765,6 +3009,18 @@ where
     };
 
     let container = ContainerForEngine::decode(data.as_ref())?;
+    if container.version != cockatiel_proto::PROTOCOL_VERSION {
+        log_event(
+            &ui_state,
+            format!(
+                "Rejected: '{}' speaks protocol {}; this engine requires {}",
+                container.module_name,
+                container.version,
+                cockatiel_proto::PROTOCOL_VERSION
+            ),
+        );
+        return Ok(());
+    }
 
     let Some(EnginePayload::ConnectionRequest(request)) = container.payload.as_ref() else {
         log_event(
@@ -2829,7 +3085,10 @@ where
             &container.auth_token,
             &container.module_name,
         )
-        && is_control_surface(&container.module_name)
+        && is_control_surface(&effective_permissions(
+            &discovered_registry.lock().unwrap(),
+            &container.module_name,
+        ))
         && verify_pin(request.pin, config::get_pin(&config_state));
 
     if !container.auth_token.is_empty() && !stale_control_surface {
@@ -2918,7 +3177,7 @@ where
         // a ConnectionRequestReturn before entering its read loop. Without it,
         // the TUI's handshake never completes and it reconnects forever.
         let response = ContainerForModule {
-            version: 2,
+            version: 3,
             auth_token: container.auth_token.clone(),
             module_instance_uuid7: assigned_uuid.clone(),
             payload: Some(ModulePayload::ConnectionRequestReturn(
@@ -2956,7 +3215,7 @@ where
                 format!("PIN locked out for {} ({})", peer_ip, container.module_name),
             );
             let response = ContainerForModule {
-                version: 2,
+                version: 3,
                 auth_token: String::new(),
                 module_instance_uuid7: String::new(),
                 payload: Some(ModulePayload::ConnectionRequestReturn(
@@ -2985,7 +3244,7 @@ where
             );
             log_to_timeline(&db, "module_reject", &container.module_name, "invalid PIN").await;
             let response = ContainerForModule {
-                version: 2,
+                version: 3,
                 auth_token: String::new(),
                 module_instance_uuid7: String::new(),
                 payload: Some(ModulePayload::ConnectionRequestReturn(
@@ -3030,7 +3289,7 @@ where
             )
             .await;
             let response = ContainerForModule {
-                version: 2,
+                version: 3,
                 auth_token: String::new(),
                 module_instance_uuid7: String::new(),
                 payload: Some(ModulePayload::ConnectionRequestReturn(
@@ -3128,7 +3387,9 @@ where
         // at runtime (e.g. a duplicated module) since the engine booted.
         module_registry.refresh();
         let registry_entry = module_registry.find(&module_name);
-        let auto_approve = if is_always_trusted(&module_name) {
+        let caller_permissions =
+            effective_permissions(&discovered_registry.lock().unwrap(), &module_name);
+        let auto_approve = if is_always_trusted(&caller_permissions) {
             // Control-surface names: only the pinned instance uuid may auto-approve
             // (a PIN-holder must not mint a control-surface identity by name alone),
             // EXCEPT on the very first registration of such a name (fresh-install
@@ -3182,7 +3443,7 @@ where
             );
             log_to_timeline(&db, "module_reject", &module_name, "user denied").await;
             let response = ContainerForModule {
-                version: 2,
+                version: 3,
                 auth_token: String::new(),
                 module_instance_uuid7: String::new(),
                 payload: Some(ModulePayload::ConnectionRequestReturn(
@@ -3305,7 +3566,7 @@ where
         .await;
 
         let response = ContainerForModule {
-            version: 2,
+            version: 3,
             auth_token: auth_token.clone(),
             module_instance_uuid7: assigned_uuid.clone(),
             payload: Some(ModulePayload::ConnectionRequestReturn(
@@ -3433,6 +3694,18 @@ where
                                 break;
                             }
                         };
+                        if container.version != cockatiel_proto::PROTOCOL_VERSION {
+                            log_event_broadcast(
+                                &ui_state,
+                                format!(
+                                    "Severed: protocol {} from '{}' (requires {})",
+                                    container.version,
+                                    container.module_name,
+                                    cockatiel_proto::PROTOCOL_VERSION
+                                ),
+                            );
+                            break;
+                        }
 
                         // Auth check on every message: the token must be valid AND
                         // bound to the name the container claims (name-trust: a valid
@@ -3493,6 +3766,7 @@ where
                                         &cmd_registry,
                                         &orchestrator,
                                         &ui_state,
+                                        &discovered_registry,
                                     )
                                     .await;
                                     // Then enrich the chat message with user data from
@@ -3632,7 +3906,7 @@ where
                                             request_id: query.request_id.clone(),
                                         };
                                         let reply = ContainerForModule {
-                                            version: 2,
+                                            version: 3,
                                             auth_token: container.auth_token.clone(),
                                             module_instance_uuid7: container.module_instance_uuid7.clone(),
                                             payload: Some(ModulePayload::TimelineQueryResult(result)),
@@ -3712,6 +3986,7 @@ where
                                     channel_stats: &channel_stats,
                                     leaderboard: &leaderboard,
                                     stream_schedule: &stream_schedule,
+                                    module_metrics: &module_metrics,
                                     module_name: &module_name,
                                     instance_uuid7: &instance_uuid7,
                                     tx: &tx,
@@ -3767,6 +4042,7 @@ where
                                     channel_stats: &channel_stats,
                                     leaderboard: &leaderboard,
                                     stream_schedule: &stream_schedule,
+                                    module_metrics: &module_metrics,
                                     module_name: &module_name,
                                     instance_uuid7: &instance_uuid7,
                                     tx: &tx,
@@ -3776,7 +4052,7 @@ where
                                 let outcome =
                                     queries::handle_query_request(&ctx, &req).await;
                                 let reply = ContainerForModule {
-                                    version: 2,
+                                    version: 3,
                                     auth_token: container.auth_token.clone(),
                                     module_instance_uuid7: container.module_instance_uuid7.clone(),
                                     payload: Some(ModulePayload::QueryResponse(
@@ -3813,15 +4089,20 @@ where
                                     Ok(resp) => match resp.user {
                                         Some(user) => {
                                             let tier = if user.is_owner {
-                                                3
+                                                crate::pipeline::AUTHORITY_OWNER
                                             } else if user.is_admin {
-                                                2
+                                                crate::pipeline::AUTHORITY_ADMIN
                                             } else if user.is_moderator {
-                                                1
+                                                crate::pipeline::AUTHORITY_MOD
+                                            } else if user.is_sponsor {
+                                                crate::pipeline::AUTHORITY_SPONSOR
                                             } else {
-                                                0
+                                                crate::pipeline::AUTHORITY_USER
                                             };
-                                            (tier >= 1, tier)
+                                            (
+                                                tier >= crate::pipeline::AUTHORITY_MOD,
+                                                tier,
+                                            )
                                         }
                                         None => (false, 0),
                                     },
@@ -3852,27 +4133,24 @@ where
                                     continue;
                                 }
 
-                                // Route an outbound message to the target adapter(s).
-                                // platform: "twitch"|"kick"|"youtube"|"all"
-        let targets: Vec<&str> = match send.platform.as_str() {
-                                    "all" => vec!["twitch-adapter", "kick-adapter", "youtube-adapter", "discord-adapter"],
-                                    "twitch" => vec!["twitch-adapter"],
-                                    "kick" => vec!["kick-adapter"],
-                                    "youtube" => vec!["youtube-adapter"],
-                                    "discord" => vec!["discord-adapter"],
-                                    other => {
-                                        log_event(&ui_state, format!("[SendToPlatforms] unknown platform '{}'", other));
-                                        Vec::new()
-                                    }
+                                // Route an outbound message to every module whose
+                                // CURRENT manifest declares the target permission:
+                                // "all" -> `adapter:send`, otherwise `platform:<name>`.
+                                let targets = {
+                                    let registry = discovered_registry.lock().unwrap();
+                                    platform_send_targets(&registry, &send.platform)
                                 };
+                                if targets.is_empty() {
+                                    log_event(&ui_state, format!("[SendToPlatforms] unknown platform '{}' or no adapter declares the permission", send.platform));
+                                }
                                 let forward = ContainerForModule {
-                                    version: 2,
+                                    version: 3,
                                     auth_token: container.auth_token.clone(),
                                     module_instance_uuid7: container.module_instance_uuid7.clone(),
                                     payload: Some(ModulePayload::SendToPlatforms(send.clone())),
                                 };
                                 for name in targets {
-                                    let sent = crate::pipeline::send_to_module(&orchestrator.module_senders, name, forward.clone(), "SendToPlatforms").await;
+                                    let sent = crate::pipeline::send_to_module(&orchestrator.module_senders, &name, forward.clone(), "SendToPlatforms").await;
                                     if matches!(sent, SendOutcome::Sent) {
                                         log_event_broadcast(&ui_state, format!("[SendToPlatforms] '{}' -> {}", container.module_name, name));
                                     } else if matches!(sent, SendOutcome::Dropped) {
@@ -3942,7 +4220,7 @@ where
                             }; // guard dropped before any await
                             if let Some(owner) = owner {
                                     let forward = ContainerForModule {
-                                        version: 2,
+                                        version: 3,
                                         auth_token: String::new(),
                                         module_instance_uuid7: String::new(),
                                         payload: Some(ModulePayload::MessagePreProcess(
@@ -4008,7 +4286,7 @@ where
                                     PromptSink::Module(module_name.clone(), tx.clone()),
                                 );
                                 let forward = ContainerForModule {
-                                    version: 2,
+                                    version: 3,
                                     auth_token: container.auth_token.clone(),
                                     module_instance_uuid7: container.module_instance_uuid7.clone(),
                                     payload: Some(ModulePayload::Prompt(prompt)),
@@ -4032,15 +4310,19 @@ where
                                 // surface — may do this: a random module spoofing a bar
                                 // would be indistinguishable from a real one, so the
                                 // origin is gated before the forward.
-                                if module_name != "events" && !is_control_surface(&module_name) {
+                                let broadcast_permissions = effective_permissions(
+                                    &discovered_registry.lock().unwrap(),
+                                    &module_name,
+                                );
+                                if !may_broadcast(&broadcast_permissions, "broadcast:prediction") {
                                     log_event_broadcast(
                                         &ui_state,
-                                        format!("[PredictionUpdate] ignored from '{}': only the events module or TUI may broadcast", module_name),
+                                        format!("[PredictionUpdate] ignored from '{}': module lacks the 'broadcast:prediction' permission", module_name),
                                     );
                                 } else {
                                     let update = update.clone();
                                     let forward = ContainerForModule {
-                                        version: 2,
+                                        version: 3,
                                         auth_token: container.auth_token.clone(),
                                         module_instance_uuid7: container.module_instance_uuid7.clone(),
                                         payload: Some(ModulePayload::PredictionUpdate(update)),
@@ -4064,15 +4346,19 @@ where
                                 // every connected module. Origin-gated identically — a
                                 // random module spoofing a poll would be
                                 // indistinguishable from a real one.
-                                if module_name != "events" && !is_control_surface(&module_name) {
+                                let broadcast_permissions = effective_permissions(
+                                    &discovered_registry.lock().unwrap(),
+                                    &module_name,
+                                );
+                                if !may_broadcast(&broadcast_permissions, "broadcast:poll") {
                                     log_event_broadcast(
                                         &ui_state,
-                                        format!("[PollUpdate] ignored from '{}': only the events module or TUI may broadcast", module_name),
+                                        format!("[PollUpdate] ignored from '{}': module lacks the 'broadcast:poll' permission", module_name),
                                     );
                                 } else {
                                     let update = update.clone();
                                     let forward = ContainerForModule {
-                                        version: 2,
+                                        version: 3,
                                         auth_token: container.auth_token.clone(),
                                         module_instance_uuid7: container.module_instance_uuid7.clone(),
                                         payload: Some(ModulePayload::PollUpdate(update)),
@@ -4096,15 +4382,19 @@ where
                                 // every connected module so the events-window can render
                                 // it. Origin-gated identically — a random module
                                 // spoofing a timer would be indistinguishable.
-                                if module_name != "events" && !is_control_surface(&module_name) {
+                                let broadcast_permissions = effective_permissions(
+                                    &discovered_registry.lock().unwrap(),
+                                    &module_name,
+                                );
+                                if !may_broadcast(&broadcast_permissions, "broadcast:timer") {
                                     log_event_broadcast(
                                         &ui_state,
-                                        format!("[TimerUpdate] ignored from '{}': only the events module or TUI may broadcast", module_name),
+                                        format!("[TimerUpdate] ignored from '{}': module lacks the 'broadcast:timer' permission", module_name),
                                     );
                                 } else {
                                     let update = update.clone();
                                     let forward = ContainerForModule {
-                                        version: 2,
+                                        version: 3,
                                         auth_token: container.auth_token.clone(),
                                         module_instance_uuid7: container.module_instance_uuid7.clone(),
                                         payload: Some(ModulePayload::TimerUpdate(update)),
@@ -4139,7 +4429,7 @@ where
                                     }
                                 }
                                 let forward = ContainerForModule {
-                                    version: 2,
+                                    version: 3,
                                     auth_token: container.auth_token.clone(),
                                     module_instance_uuid7: container.module_instance_uuid7.clone(),
                                     payload: Some(ModulePayload::StatusNotice(notice)),
@@ -4163,10 +4453,14 @@ where
                                 // `channel_viewers` virtual query. Origin-gated to the
                                 // platform adapters — a random module spoofing counts
                                 // would poison every consumer.
-                                if !CHANNEL_STATS_ADAPTERS.contains(&module_name.as_str()) {
+                                let may_publish = discovered_registry
+                                    .lock()
+                                    .unwrap()
+                                    .has_permission(&module_name, "adapter:channel-stats");
+                                if !may_publish {
                                     log_event_broadcast(
                                         &ui_state,
-                                        format!("[ChannelStats] ignored from '{}': only the platform adapters may publish viewer counts", module_name),
+                                        format!("[ChannelStats] ignored from '{}': module lacks the 'adapter:channel-stats' permission", module_name),
                                     );
                                 } else {
                                     let stats = stats.clone();
@@ -4201,7 +4495,7 @@ where
                                         }
                                         PromptSink::Module(_origin, sender) => {
                                             let forward = ContainerForModule {
-                                                version: 2,
+                                                version: 3,
                                                 auth_token: container.auth_token.clone(),
                                                 module_instance_uuid7: container.module_instance_uuid7.clone(),
                                                 payload: Some(ModulePayload::PromptResponse(resp)),
@@ -4247,6 +4541,7 @@ where
                                     let audit_db = db.clone();
                                     let audit_udb = user_db_client.clone();
                                     let audit_senders = orchestrator.module_senders.clone();
+                                    let audit_registry = Arc::clone(&discovered_registry);
                                     let audit_routes = prompt_routes.clone();
                                     let audit_ui = ui_state.clone();
                                     tokio::spawn(async move {
@@ -4255,6 +4550,7 @@ where
                                             &audit_udb,
                                             &flag,
                                             &audit_senders,
+                                            &audit_registry,
                                             &audit_routes,
                                             &audit_ui,
                                         )
