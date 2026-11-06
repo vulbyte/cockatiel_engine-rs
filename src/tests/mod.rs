@@ -19,5 +19,6 @@ mod permission_routing_tests;
 mod pin_gate_tests;
 mod pipeline_tests;
 mod prediction_tests;
+mod prompt_tests;
 mod shutdown_tests;
 mod sql_tests;

@@ -10,9 +10,10 @@ pub use cockatiel_proto::proto;
 
 use proto::{
     AddChannelRequest, AddUserRequest, ChannelRef, DeleteUserRequest, GetUserRequest,
-    ListUsersRequest, RatingRequest, RemoveChannelRequest, ScoreRequest, SetRolesRequest,
-    UpdateFlagsRequest, UserDbRequest, UserDbResponse, UserValueDeleteRequest,
-    UserValueListRequest, UserValueRequest, user_db_request,
+    ListUsersRequest, ListUserBansRequest, ListUserTimeoutsRequest, RatingRequest,
+    RemoveChannelRequest, ScoreRequest, SetRolesRequest, UpdateFlagsRequest, UserDbRequest,
+    UserDbResponse, UserValueDeleteRequest, UserValueListRequest, UserValueRequest,
+    user_db_request,
 };
 
 /// TEMPORARY bridge keys for the global-block feature.
@@ -232,6 +233,36 @@ impl UserDbClient {
             ))
             .await?;
         Ok(resp.rating_history)
+    }
+
+    /// A user's ban history (active and lifted), oldest first.
+    pub async fn list_user_bans(
+        &self,
+        uuid7: &str,
+    ) -> Result<Vec<crate::user_db_client::proto::BanRecord>, String> {
+        let resp = self
+            .request(user_db_request::Op::ListUserBans(
+                ListUserBansRequest {
+                    user_uuid7: uuid7.to_string(),
+                },
+            ))
+            .await?;
+        Ok(resp.bans)
+    }
+
+    /// A user's timeout history (active and removed), oldest first.
+    pub async fn list_user_timeouts(
+        &self,
+        uuid7: &str,
+    ) -> Result<Vec<crate::user_db_client::proto::TimeoutRecord>, String> {
+        let resp = self
+            .request(user_db_request::Op::ListUserTimeouts(
+                ListUserTimeoutsRequest {
+                    user_uuid7: uuid7.to_string(),
+                },
+            ))
+            .await?;
+        Ok(resp.timeouts)
     }
 
     /// Commend or reprimand a user (chat-command ratings). The user-db

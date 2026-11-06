@@ -476,6 +476,18 @@ pub(crate) enum QueryRoute {
     /// One-shot timeline aggregates (total messages / users / commands,
     /// platform counts and errors, recent chart buckets). Control surface.
     Stats,
+    /// A single user's activity over a time window (messages, commands, score,
+    /// commendations, reprimands, donations, plus ban/timeout point events).
+    /// Control surface.
+    UserActivity,
+    /// List timeline events with filters + pagination + per-kind counts. Control
+    /// surface.
+    TimelineList,
+    /// Delete non-critical (logs + errors) timeline events older than a date and
+    /// record an immutable `delete_audit` event. Control surface.
+    TimelineCleanup,
+    /// List the immutable delete-audit events. Control surface.
+    TimelineDeleteAudit,
     /// Any query the engine does not name. Denied outright — there is no raw
     /// SQL fallback.
     Unsupported,
@@ -541,6 +553,10 @@ pub(crate) fn classify_query(query_id: &str) -> QueryRoute {
         "set_credentials" => QueryRoute::SetCredentials,
         "test_archive" => QueryRoute::TestArchive,
         "stats" => QueryRoute::Stats,
+        "user_activity" => QueryRoute::UserActivity,
+        "timeline_list" => QueryRoute::TimelineList,
+        "timeline_cleanup" => QueryRoute::TimelineCleanup,
+        "timeline_delete_audit" => QueryRoute::TimelineDeleteAudit,
         // No raw-SQL escape hatch: a module that asks for something the engine
         // does not name is denied, never handed arbitrary SQL. Phase 2 removed
         // the ReadOnlySql fallback.
@@ -634,6 +650,18 @@ pub(crate) fn caller_gate(
         }
         QueryRoute::Stats => {
             (!control_surface).then_some("stats access denied: not the control surface")
+        }
+        QueryRoute::UserActivity => {
+            (!control_surface).then_some("user_activity denied: not the control surface")
+        }
+        QueryRoute::TimelineList => {
+            (!control_surface).then_some("timeline_list denied: not the control surface")
+        }
+        QueryRoute::TimelineCleanup => {
+            (!control_surface).then_some("timeline_cleanup denied: not the control surface")
+        }
+        QueryRoute::TimelineDeleteAudit => {
+            (!control_surface).then_some("timeline_delete_audit denied: not the control surface")
         }
         QueryRoute::StreamLeaderboard => {
             (!control_surface).then_some("stream_leaderboard denied: not the TUI")
@@ -833,6 +861,7 @@ fn discovered_module_entry(
         "connected_at": null,
         "shutdown_at": null,
         "credentials": discovered.manifest.credentials,
+        "setup_url": discovered.manifest.setup_url,
         "directory": discovered.directory.to_string_lossy().to_string(),
         "credential_values": credential_values,
         "config_complete": config_complete,
@@ -852,6 +881,9 @@ fn apply_module_row_defaults(entry: &mut serde_json::Value) {
     }
     if entry.get("color").is_none() {
         entry["color"] = serde_json::json!("");
+    }
+    if entry.get("setup_url").is_none() {
+        entry["setup_url"] = serde_json::json!("");
     }
     if entry.get("ram_bytes").is_none() {
         entry["ram_bytes"] = serde_json::Value::Null;
@@ -1017,6 +1049,12 @@ pub(crate) struct StatsChartParams {
 pub(crate) const STATS_DEFAULT_COLUMNS: u32 = 240;
 pub(crate) const STATS_MIN_COLUMNS: u32 = 1;
 pub(crate) const STATS_MAX_COLUMNS: u32 = 2000;
+
+/// How long the `stats` aggregate counts (`total_messages`, `total_users`, …)
+/// stay cached before the engine re-runs the full-table `COUNT` scans. These
+/// counts only move as messages reach a terminal state, so re-scanning on every
+/// 2s TUI poll is pure waste once the timeline is large.
+pub(crate) const STATS_AGGREGATE_CACHE_TTL_MS: i64 = 30_000;
 
 /// Parse the `stats` payload. Invalid / non-object JSON yields the defaults
 /// (all time, 240 columns) rather than failing the query — the stats surface is
@@ -1535,6 +1573,7 @@ async fn dispatch(
             // status required). The 24h reprimand cooldown is
             // enforced in the user-db rating_history.
             chat_rating_virtual_query(
+                db,
                 user_db_client,
                 query_id,
                 sql,
@@ -1596,6 +1635,7 @@ async fn dispatch(
             // module (no ±1 clamp, no user-db rating cooldown).
             // The TUI control surface may also call it.
             userdb_adjust_score_virtual_query(
+                db,
                 user_db_client,
                 stream_tracker,
                 sql,
@@ -1832,58 +1872,83 @@ async fn dispatch(
                 min_persisted_at_ms,
             );
 
-            let mut out = serde_json::Map::new();
+            // The aggregate counts (total_messages, total_users, …) are the
+            // expensive part: they are full-table scans that only change as
+            // messages reach a terminal state, yet the TUI polls them every 2s.
+            // Cache them for a short window so a long stream doesn't re-scan the
+            // whole (growing) timeline on every poll.
+            let aggregates = {
+                let cached = ui_state
+                    .lock()
+                    .unwrap()
+                    .stats_cache
+                    .clone()
+                    .filter(|(ts, _)| now_ms - ts < STATS_AGGREGATE_CACHE_TTL_MS);
+                if let Some((_, val)) = cached {
+                    val
+                } else {
+                    let mut agg = serde_json::Map::new();
+                    if let Some(v) = db
+                        .execute_query(
+                            "SELECT COUNT(*) AS n FROM timeline_events WHERE pipeline_status != 'audit'",
+                        )
+                        .await
+                        .ok()
+                        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
+                    {
+                        agg.insert("total_messages".into(), v[0]["n"].clone());
+                    }
+                    if let Some(v) = db
+                        .execute_query(
+                            "SELECT COUNT(DISTINCT user_uuid7) AS n FROM timeline_events WHERE user_uuid7 != '' AND user_uuid7 IS NOT NULL AND pipeline_status != 'audit'",
+                        )
+                        .await
+                        .ok()
+                        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
+                    {
+                        agg.insert("total_users".into(), v[0]["n"].clone());
+                    }
+                    if let Some(v) = db
+                        .execute_query(
+                            "SELECT COUNT(*) AS n FROM timeline_events WHERE command != '' AND command IS NOT NULL AND pipeline_status != 'audit'",
+                        )
+                        .await
+                        .ok()
+                        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
+                    {
+                        agg.insert("total_commands".into(), v[0]["n"].clone());
+                    }
+                    if let Some(v) = db
+                        .execute_query(
+                            "SELECT platform, COUNT(*) AS n FROM timeline_events WHERE pipeline_status != 'audit' GROUP BY platform",
+                        )
+                        .await
+                        .ok()
+                        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
+                    {
+                        agg.insert("platform_counts".into(), v);
+                    }
+                    if let Some(v) = db
+                        .execute_query(
+                            "SELECT platform, COUNT(*) AS n FROM timeline_events WHERE pipeline_status = 'failed' GROUP BY platform",
+                        )
+                        .await
+                        .ok()
+                        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
+                    {
+                        agg.insert("platform_errors".into(), v);
+                    }
+                    let val = serde_json::Value::Object(agg);
+                    ui_state.lock().unwrap().stats_cache = Some((now_ms, val.clone()));
+                    val
+                }
+            };
 
-            let total_messages = db
-                .execute_query(
-                    "SELECT COUNT(*) AS n FROM timeline_events WHERE pipeline_status != 'audit'",
-                )
-                .await
-                .ok()
-                .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok());
-            if let Some(v) = total_messages {
-                out.insert("total_messages".into(), v[0]["n"].clone());
-            }
-            let total_users = db
-                .execute_query(
-                    "SELECT COUNT(DISTINCT user_uuid7) AS n FROM timeline_events WHERE user_uuid7 != '' AND user_uuid7 IS NOT NULL AND pipeline_status != 'audit'",
-                )
-                .await
-                .ok()
-                .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok());
-            if let Some(v) = total_users {
-                out.insert("total_users".into(), v[0]["n"].clone());
-            }
-            let total_commands = db
-                .execute_query(
-                    "SELECT COUNT(*) AS n FROM timeline_events WHERE command != '' AND command IS NOT NULL AND pipeline_status != 'audit'",
-                )
-                .await
-                .ok()
-                .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok());
-            if let Some(v) = total_commands {
-                out.insert("total_commands".into(), v[0]["n"].clone());
-            }
-            let platform_counts = db
-                .execute_query(
-                    "SELECT platform, COUNT(*) AS n FROM timeline_events WHERE pipeline_status != 'audit' GROUP BY platform",
-                )
-                .await
-                .ok()
-                .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok());
-            if let Some(v) = platform_counts {
-                out.insert("platform_counts".into(), v);
-            }
-            let platform_errors = db
-                .execute_query(
-                    "SELECT platform, COUNT(*) AS n FROM timeline_events WHERE pipeline_status = 'failed' GROUP BY platform",
-                )
-                .await
-                .ok()
-                .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok());
-            if let Some(v) = platform_errors {
-                out.insert("platform_errors".into(), v);
-            }
+            let mut out = match aggregates {
+                serde_json::Value::Object(map) => map,
+                _ => serde_json::Map::new(),
+            };
+
             let chart_data = db
                 .execute_query(&format!(
                     "SELECT (persisted_at / {bucket}) * {bucket} AS bucket, platform, COUNT(*) AS n FROM timeline_events WHERE persisted_at >= {start} AND persisted_at <= {end} AND pipeline_status != 'audit' GROUP BY bucket, platform ORDER BY bucket ASC",
@@ -1903,11 +1968,298 @@ async fn dispatch(
 
             QueryOutcome::success(serde_json::to_string(&out).unwrap_or_default().into_bytes())
         }
+        QueryRoute::UserActivity => user_activity_virtual_query(db, user_db_client, sql).await.into(),
+        QueryRoute::TimelineList => timeline_list_virtual_query(db, sql).await.into(),
+        QueryRoute::TimelineCleanup => timeline_cleanup_virtual_query(db, sql).await.into(),
+        QueryRoute::TimelineDeleteAudit => timeline_delete_audit_virtual_query(db, sql).await.into(),
         // There is no raw-SQL escape hatch: a query the engine does not name is
         // denied outright (this route is unreachable past the caller_gate, which
         // denies Unsupported, but it exists so the match is exhaustive).
         QueryRoute::Unsupported => QueryOutcome::denied("query denied: no such operation"),
     }
+}
+
+/// The timeline SQL predicate for the "logs" cleanup class: module
+/// connect/disconnect/log lifecycle noise. Kept literal and fixed — never built
+/// from caller input.
+const LOGS_PREDICATE: &str = "(event_type = 5 AND command = 'module_lifecycle' AND (flags LIKE '%\"kind\":\"module_log\"%' OR flags LIKE '%\"kind\":\"module_connect\"%' OR flags LIKE '%\"kind\":\"module_disconnect\"%'))";
+
+/// The timeline SQL predicate for the "errors" cleanup class: module
+/// error/reject rows, rejected messages, and failed pipeline rows.
+const ERRORS_PREDICATE: &str = "(event_type = 5 AND command = 'module_lifecycle' AND (flags LIKE '%\"kind\":\"module_error\"%' OR flags LIKE '%\"kind\":\"module_reject\"%')) OR pipeline_status = 'failed' OR (event_type = 5 AND command = 'chat_rejected')";
+
+/// One user's activity over a window, as `{series, bans, timeouts}` JSON.
+/// Control surface only (gated in [`caller_gate`]).
+async fn user_activity_virtual_query(
+    db: &DatabaseManager,
+    client: &SharedUserDbClient,
+    sql: &str,
+) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or_default();
+    let uuid7 = payload.get("uuid7").and_then(|v| v.as_str()).unwrap_or("");
+    if uuid7.is_empty() {
+        return (false, Vec::new(), "user_activity requires a uuid7".to_string());
+    }
+    let window_secs = payload.get("window_secs").and_then(|v| v.as_u64()).unwrap_or(0);
+    let columns = payload
+        .get("columns")
+        .and_then(|v| v.as_u64())
+        .map(|c| c.clamp(1, 2000) as u32)
+        .unwrap_or(240);
+    let now_ms = now_ms();
+
+    let rows = match db.user_activity_rows(uuid7, 0, now_ms).await {
+        Ok(r) => r,
+        Err(e) => return (false, Vec::new(), format!("user_activity query failed: {e}")),
+    };
+    let earliest = rows.first().map(|r| r.0).unwrap_or(now_ms);
+    let raw_start = if window_secs > 0 {
+        now_ms - (window_secs as i64) * 1000
+    } else {
+        earliest
+    };
+    let start_ms = raw_start.max(earliest);
+    let span_ms = (now_ms - start_ms).max(1);
+    let bucket_ms = (span_ms / columns.max(1) as i64).max(1);
+
+    // (messages, commands, score, commendations, reprimands, donations)
+    type Bucket = (i64, i64, i64, i64, i64, i64);
+    let mut buckets: std::collections::HashMap<i64, Bucket> = std::collections::HashMap::new();
+
+    for (ts, event_type, command, flags) in &rows {
+        if *ts < start_ms {
+            continue;
+        }
+        let key = (ts / bucket_ms) * bucket_ms;
+        let b = buckets.entry(key).or_insert((0, 0, 0, 0, 0, 0));
+        if command == "score" {
+            if let Ok(f) = serde_json::from_str::<serde_json::Value>(flags) {
+                let kind = f.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                let delta = f.get("delta").and_then(|v| v.as_i64()).unwrap_or(0);
+                b.2 += delta;
+                if kind == "donation" {
+                    b.5 += delta;
+                }
+            }
+        } else if *event_type == 1 {
+            b.0 += 1;
+            if !command.is_empty() {
+                b.1 += 1;
+            }
+        }
+    }
+
+    // Commendations / reprimands come from the user-db rating_history, not the
+    // timeline.
+    let history = client
+        .get_rating_history(uuid7, "", 100_000, 0)
+        .await
+        .unwrap_or_default();
+    for entry in &history {
+        if entry.created_at < start_ms {
+            continue;
+        }
+        let key = (entry.created_at / bucket_ms) * bucket_ms;
+        let b = buckets.entry(key).or_insert((0, 0, 0, 0, 0, 0));
+        if entry.kind == "commend" {
+            b.3 += 1;
+        } else {
+            b.4 += 1;
+        }
+    }
+
+    let mut keys: Vec<i64> = buckets.keys().copied().collect();
+    keys.sort_unstable();
+    let series: Vec<serde_json::Value> = keys
+        .into_iter()
+        .map(|k| {
+            let b = buckets[&k];
+            serde_json::json!({
+                "bucket": k,
+                "messages": b.0,
+                "commands": b.1,
+                "score": b.2,
+                "commendations": b.3,
+                "reprimands": b.4,
+                "donations": b.5,
+            })
+        })
+        .collect();
+
+    let bans: Vec<serde_json::Value> = client
+        .list_user_bans(uuid7)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "banned_at": r.banned_at,
+                "unbanned_at": r.unbanned_at,
+                "reason": r.reason,
+                "issuer_uuid7": r.issuer_uuid7,
+            })
+        })
+        .collect();
+
+    let timeouts: Vec<serde_json::Value> = client
+        .list_user_timeouts(uuid7)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|r| {
+            serde_json::json!({
+                "issued_at": r.issued_at,
+                "duration_secs": r.duration_secs,
+                "reason": r.reason,
+                "issuer_uuid7": r.issuer_uuid7,
+            })
+        })
+        .collect();
+
+    let out = serde_json::json!({
+        "uuid7": uuid7,
+        "window_start_ms": start_ms,
+        "window_end_ms": now_ms,
+        "bucket_ms": bucket_ms,
+        "series": series,
+        "bans": bans,
+        "timeouts": timeouts,
+    });
+    (true, out.to_string().into_bytes(), String::new())
+}
+
+/// List timeline events with filters, plus per-class counts for the cleanup
+/// checkboxes. Control surface only.
+async fn timeline_list_virtual_query(db: &DatabaseManager, sql: &str) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or_default();
+    let event_type = payload
+        .get("event_type")
+        .and_then(|v| v.as_i64())
+        .and_then(|v| if v == 0 { None } else { Some(v as i32) });
+    let platform = payload.get("platform").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let status = payload.get("status").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+    let since_ms = payload.get("since_ms").and_then(|v| v.as_i64());
+    let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(100) as i32;
+    let offset = payload.get("offset").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+
+    let events = db
+        .query_timeline(
+            None,
+            event_type,
+            platform,
+            None,
+            None,
+            None,
+            None,
+            since_ms,
+            status,
+            limit,
+            offset,
+        )
+        .await
+        .unwrap_or_else(|e| {
+            serde_json::json!({"error": e}).to_string()
+        });
+
+    // Per-class counts (full-table counts; the viewer is on-demand, not polled).
+    let mut counts = serde_json::Map::new();
+    for (name, pred) in [
+        ("total", None),
+        ("chat", Some("event_type = 1 AND pipeline_status != 'failed'")),
+        ("logs", Some(LOGS_PREDICATE)),
+        ("errors", Some(ERRORS_PREDICATE)),
+        ("score", Some("command = 'score'")),
+        ("audit", Some("command = 'delete_audit'")),
+    ] {
+        let sql = match pred {
+            Some(p) => format!("SELECT COUNT(*) AS n FROM timeline_events WHERE {p}"),
+            None => "SELECT COUNT(*) AS n FROM timeline_events".to_string(),
+        };
+        if let Some(v) = db
+            .execute_query(&sql)
+            .await
+            .ok()
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
+        {
+            counts.insert(name.to_string(), v[0]["n"].clone());
+        }
+    }
+
+    let out = serde_json::json!({
+        "events": serde_json::from_str::<serde_json::Value>(&events).unwrap_or_else(|_| serde_json::json!([])),
+        "counts": serde_json::Value::Object(counts),
+    });
+    (true, out.to_string().into_bytes(), String::new())
+}
+
+/// Delete non-critical timeline rows older than a cutoff, writing an immutable
+/// `delete_audit` event. Control surface only.
+async fn timeline_cleanup_virtual_query(db: &DatabaseManager, sql: &str) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or_default();
+    let cutoff_ms = payload.get("cutoff_ms").and_then(|v| v.as_i64()).unwrap_or(0);
+    let delete_logs = payload.get("logs").and_then(|v| v.as_bool()).unwrap_or(false);
+    let delete_errors = payload.get("errors").and_then(|v| v.as_bool()).unwrap_or(false);
+    let actor = payload.get("actor").and_then(|v| v.as_str()).unwrap_or("operator");
+    if cutoff_ms <= 0 || (!delete_logs && !delete_errors) {
+        return (false, Vec::new(), "timeline_cleanup requires cutoff_ms and at least one class".to_string());
+    }
+
+    // Build the deletable predicate from the selected classes. delete_audit rows
+    // never match (their command is 'delete_audit', not module_lifecycle).
+    let mut classes: Vec<&str> = Vec::new();
+    if delete_logs {
+        classes.push(LOGS_PREDICATE);
+    }
+    if delete_errors {
+        classes.push(ERRORS_PREDICATE);
+    }
+    let pred = classes
+        .iter()
+        .map(|c| format!("({c})"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+
+    let deleted = match db.delete_timeline_before(cutoff_ms, &pred).await {
+        Ok(n) => n,
+        Err(e) => return (false, Vec::new(), format!("timeline_cleanup failed: {e}")),
+    };
+
+    // Write the immutable audit event.
+    let audit_id = uuid::Uuid::now_v7().to_string();
+    let flags = serde_json::json!({
+        "kind": "delete_audit",
+        "audit_id": audit_id,
+        "actor": actor,
+        "cutoff_ms": cutoff_ms,
+        "deleted": deleted,
+        "classes": { "logs": delete_logs, "errors": delete_errors },
+    })
+    .to_string();
+    if let Err(e) = db
+        .insert_archival_event("engine", "delete_audit", "timeline cleanup", &flags)
+        .await
+    {
+        return (false, Vec::new(), format!("timeline_cleanup deleted {deleted} rows but failed to record the audit event: {e}"));
+    }
+
+    let out = serde_json::json!({
+        "deleted": deleted,
+        "cutoff_ms": cutoff_ms,
+        "audit_id": audit_id,
+    });
+    (true, out.to_string().into_bytes(), String::new())
+}
+
+/// List the immutable delete-audit events. Control surface only.
+async fn timeline_delete_audit_virtual_query(db: &DatabaseManager, sql: &str) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or_default();
+    let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(100) as i32;
+    let offset = payload.get("offset").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
+    let events = db
+        .query_timeline(None, None, None, None, None, Some("delete_audit"), None, None, None, limit, offset)
+        .await
+        .unwrap_or_else(|e| serde_json::json!({"error": e}).to_string());
+    (true, events.into_bytes(), String::new())
 }
 
 /// The `engine_shutdown` branch body, split out of [`dispatch`] so the flag
@@ -2872,6 +3224,7 @@ fn use_score_multiplier(payload: &serde_json::Value) -> bool {
 /// Gate: the score-messages module, the predictions module, or the TUI control
 /// surface may call it.
 async fn userdb_adjust_score_virtual_query(
+    db: &DatabaseManager,
     client: &SharedUserDbClient,
     stream_tracker: &SharedStreamTracker,
     sql: &str,
@@ -2966,6 +3319,17 @@ async fn userdb_adjust_score_virtual_query(
 
     match outcome {
         Ok(resp) => {
+            if resp.success {
+                crate::database::archive_score(
+                    db,
+                    &platform,
+                    &uuid7,
+                    "message",
+                    delta,
+                    reason,
+                )
+                .await;
+            }
             log_event(
                 ui_state,
                 format!(
@@ -3412,6 +3776,7 @@ async fn mod_virtual_query(
 /// 24h reprimand cooldown atomically (rating_history); a denial returns
 /// success=false with the cooldown reason.
 async fn chat_rating_virtual_query(
+    db: &DatabaseManager,
     client: &SharedUserDbClient,
     query_id: &str,
     sql: &str,
@@ -3542,6 +3907,15 @@ async fn chat_rating_virtual_query(
     {
         Ok(resp) => {
             if resp.success {
+                crate::database::archive_score(
+                    db,
+                    &platform,
+                    &recipient_uuid7,
+                    if is_commendation { "commend" } else { "reprimand" },
+                    if is_commendation { 1 } else { -1 },
+                    &reason,
+                )
+                .await;
                 log_event(
                     ui_state,
                     format!("[{}] {} applied to '{}'", requester, query_id, handle),
@@ -5535,6 +5909,42 @@ fn discovered_module_entry_exposes_version_and_git_commit() {
     assert_eq!(entry["version"], serde_json::json!("1.2.3"));
     assert_eq!(entry["color"], serde_json::json!("#9146FF"));
     assert_eq!(entry["git_commit"], serde_json::json!("abc1234"));
+    // A manifest without a setup URL reports the empty default.
+    assert_eq!(entry["setup_url"], serde_json::json!(""));
+}
+
+#[test]
+fn discovered_module_entry_exposes_the_manifest_setup_url() {
+    // The TUI credential form shows the same setup link as the approval prompt;
+    // module_list must carry the manifest's `setup_url` for discovered modules.
+    let manifest: crate::module_manager::ModuleManifest = serde_json::from_value(
+        serde_json::json!({
+            "name": "m",
+            "setup_url": "https://example.test/setup"
+        }),
+    )
+    .expect("manifest with setup_url deserializes");
+    let discovered = crate::module_manager::DiscoveredModule {
+        manifest,
+        directory: std::path::PathBuf::from("/nonexistent/cockatiel-module"),
+        git_revision: None,
+    };
+
+    let entry = discovered_module_entry(
+        "m",
+        &discovered,
+        0,
+        0.0,
+        crate::module_manager::default_authority(),
+        None,
+        HashMap::new(),
+        false,
+    );
+
+    assert_eq!(
+        entry["setup_url"],
+        serde_json::json!("https://example.test/setup")
+    );
 }
 
 #[test]
@@ -5573,6 +5983,7 @@ fn non_discovered_module_rows_get_empty_colour_and_defaults() {
     assert_eq!(row["version"], serde_json::json!(""));
     assert!(row["git_commit"].is_null());
     assert_eq!(row["color"], serde_json::json!(""));
+    assert_eq!(row["setup_url"], serde_json::json!(""));
 
     // An existing colour is preserved (discovered rows already carry it).
     let mut with_color = serde_json::json!({ "name": "m", "color": "#9146FF" });

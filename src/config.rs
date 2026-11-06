@@ -93,7 +93,11 @@ pub struct Config {
     #[serde(default = "default_creator_role")]
     pub prediction_creator_role: String,
 
-    /// Seconds between timeline DB backups (full-file snapshot). Defaults to 300.
+    /// Seconds between timeline DB backups (full-file snapshot). Defaults to
+    /// 3600 (hourly): turso has no VACUUM, so the on-disk file only grows and a
+    /// full-file copy is write-amplification — a 5-minute cadence re-copies a
+    /// multi-GB DB 12× more than an hourly one. Compact the file offline with
+    /// `scripts/shrink-timeline-db.sh` rather than backing it up more often.
     #[serde(default = "default_timeline_backup_interval_secs")]
     pub timeline_backup_interval_secs: u32,
 
@@ -225,7 +229,7 @@ fn default_creator_role() -> String {
 }
 
 fn default_timeline_backup_interval_secs() -> u32 {
-    300
+    3600
 }
 
 fn default_timeline_integrity_check_on_open() -> bool {
@@ -233,7 +237,7 @@ fn default_timeline_integrity_check_on_open() -> bool {
 }
 
 fn default_timeline_integrity_check_on_backup() -> bool {
-    true
+    false
 }
 
 fn default_timeline_integrity_check_min_mb() -> u32 {
@@ -663,9 +667,9 @@ const CONFIG_TEMPLATE: &str = r#"{
     "start_paused": true,
     "shutdown_on_request": false,
     "prediction_creator_role": "mod",
-    "timeline_backup_interval_secs": 300,
+    "timeline_backup_interval_secs": 3600,
     "timeline_integrity_check_on_open": true,
-    "timeline_integrity_check_on_backup": true,
+    "timeline_integrity_check_on_backup": false,
     "timeline_integrity_check_min_mb": 5,
     "log_min_severity": 0.3,
     "timeline_keep_noise_rows": 1000,

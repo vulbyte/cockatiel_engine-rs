@@ -51,6 +51,24 @@ fn config_list_key(capabilities: &str) -> &'static str {
     }
 }
 
+/// Map a module manifest `capabilities` string to the numeric
+/// `ProcessPosition` enum value the client SDK expects in its connection
+/// `config.json` (`position` is an i32, not a stage name).
+///
+/// Values match `cockatiel_protobuf.proto`:
+/// preprocess=1, inprocess=2, postprocess=3, connection/input=4. An
+/// unrecognized capability falls back to preprocess, matching
+/// `config_list_key`'s default placement.
+fn process_position_value(capabilities: &str) -> i32 {
+    match capabilities {
+        "input" | "inputs" | "connection" => 4,
+        "preprocess" => 1,
+        "inprocess" => 2,
+        "postprocess" | "output" | "outputs" | "display" => 3,
+        _ => 1,
+    }
+}
+
 /// The ordering-list keys, in pipeline order, used to look for an existing
 /// placement (a module may have been moved by the operator).
 const ORDERING_KEYS: [&str; 4] = [
@@ -256,7 +274,7 @@ fn write_connection_config_at(
         ("port", serde_json::json!(engine_port)),
         ("pin", serde_json::json!(engine_pin)),
         ("module_name", serde_json::json!(name)),
-        ("position", serde_json::json!(capabilities)),
+        ("position", serde_json::json!(process_position_value(capabilities))),
         ("priority", serde_json::json!(100)),
     ]);
 
@@ -266,6 +284,15 @@ fn write_connection_config_at(
                 obj.insert((*key).to_string(), value.clone());
                 changed = true;
             }
+        }
+        // Repair pre-fix data dirs: older auto-config wrote the capability
+        // NAME here, but the client requires the numeric ProcessPosition.
+        if !obj.get("position").is_some_and(serde_json::Value::is_number) {
+            obj.insert(
+                "position".to_string(),
+                serde_json::json!(process_position_value(capabilities)),
+            );
+            changed = true;
         }
     }
 
@@ -317,6 +344,41 @@ mod tests {
     }
 
     #[test]
+    fn capabilities_map_to_numeric_process_positions() {
+        // The client's `position` is an i32 ProcessPosition, not a stage name.
+        assert_eq!(process_position_value("input"), 4);
+        assert_eq!(process_position_value("inputs"), 4);
+        assert_eq!(process_position_value("connection"), 4);
+        assert_eq!(process_position_value("preprocess"), 1);
+        assert_eq!(process_position_value("inprocess"), 2);
+        assert_eq!(process_position_value("postprocess"), 3);
+        assert_eq!(process_position_value("output"), 3);
+        assert_eq!(process_position_value("display"), 3);
+        assert_eq!(process_position_value("something-else"), 1);
+    }
+
+    #[test]
+    fn write_connection_config_repairs_a_string_position() {
+        let root = std::env::temp_dir().join(format!("ckt-acfg-pos-{}", uuid::Uuid::now_v7()));
+        let module_dir = crate::module_paths::module_data_dir_in("m", &root);
+        std::fs::create_dir_all(&module_dir).unwrap();
+        std::fs::write(
+            module_dir.join("config.json"),
+            r#"{"position":"inprocess","module_specific":{"k":"v"}}"#,
+        )
+        .unwrap();
+
+        let _ = write_connection_config_in("m", "inprocess", 9734, 987400, &root);
+        let cfg: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(module_dir.join("config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cfg["position"], serde_json::json!(2));
+        assert_eq!(cfg["module_specific"]["k"], "v");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn write_connection_config_fills_missing_fields_only() {
         let root = std::env::temp_dir().join(format!("ckt-acfg-{}", uuid::Uuid::now_v7()));
         let module_dir = crate::module_paths::module_data_dir_in("m", &root);
@@ -343,7 +405,7 @@ mod tests {
         assert_eq!(root_json["module_specific"]["k"], "v");
         // Missing values are filled in.
         assert_eq!(root_json["pin"], 987400);
-        assert_eq!(root_json["position"], "input");
+        assert_eq!(root_json["position"], 4);
         assert_eq!(root_json["priority"], 100);
         assert_eq!(root_json["module_name"], "m");
 
@@ -409,7 +471,7 @@ mod tests {
         assert_eq!(root_json["port"], 9734);
         assert_eq!(root_json["pin"], 1234);
         assert_eq!(root_json["module_name"], "brand-new");
-        assert_eq!(root_json["position"], "postprocess");
+        assert_eq!(root_json["position"], 3);
 
         // The module install directory (the root that used to receive the
         // config) must not be written.

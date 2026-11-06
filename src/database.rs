@@ -50,6 +50,25 @@ const CREATE_STATUS_USER_COMMAND_INDEX: &str = "
 CREATE INDEX IF NOT EXISTS idx_timeline_status_user_command ON timeline_events(pipeline_status, user_uuid7, command)
 ";
 
+const CREATE_USER_PERSISTED_INDEX: &str = "
+CREATE INDEX IF NOT EXISTS idx_timeline_user_persisted ON timeline_events(user_uuid7, persisted_at)
+";
+
+/// Delete-audit rows are immutable. A `BEFORE DELETE` trigger aborts any direct
+/// deletion of a `delete_audit` row even for a caller with raw DB access, so a
+/// bad actor (or a buggy cleanup) can never erase the audit trail. turso 0.1.5
+/// may not support triggers — it is applied best-effort at startup and the
+/// engine query gate remains the guaranteed layer.
+const CREATE_DELETE_AUDIT_TRIGGER: &str = "
+CREATE TRIGGER IF NOT EXISTS trg_no_delete_audit
+BEFORE DELETE ON timeline_events
+FOR EACH ROW
+WHEN OLD.command = 'delete_audit'
+BEGIN
+  SELECT RAISE(ABORT, 'delete_audit events are immutable');
+END;
+";
+
 /// Persisted per-user stream streaks. The engine owns this schema (it is not
 /// part of any external proto): one row per user, updated when a stream closes.
 const CREATE_STREAM_STREAKS: &str = "
@@ -284,6 +303,28 @@ pub(crate) async fn check_file_integrity(path: &Path) -> IntegrityVerdict {
             );
             turso_integrity_check(path).await
         }
+    }
+}
+
+/// Record a score delta in the timeline so a user's "score earned" can be
+/// charted over time. Best-effort and non-fatal: a failed write is logged and
+/// dropped, never surfaced to the caller (score already applied to the user-db).
+pub async fn archive_score(
+    db: &DatabaseManager,
+    platform: &str,
+    user_uuid7: &str,
+    kind: &str,
+    delta: i32,
+    reason: &str,
+) {
+    if user_uuid7.is_empty() || delta == 0 {
+        return;
+    }
+    if let Err(e) = db
+        .insert_score_event(platform, user_uuid7, kind, delta, reason)
+        .await
+    {
+        eprintln!("[Score] failed to archive {kind} delta for {user_uuid7}: {e}");
     }
 }
 
@@ -803,7 +844,16 @@ impl DatabaseManager {
         conn.execute(CREATE_PERSISTED_INDEX, ()).await?;
         conn.execute(CREATE_PLATFORM_STATUS_INDEX, ()).await?;
         conn.execute(CREATE_STATUS_USER_COMMAND_INDEX, ()).await?;
+        conn.execute(CREATE_USER_PERSISTED_INDEX, ()).await?;
         conn.execute(CREATE_STREAM_STREAKS, ()).await?;
+        // Best-effort: turso 0.1.5 may not support triggers. The engine query
+        // gate is the guaranteed protection; the trigger adds a DB-level layer
+        // when the engine supports it.
+        if let Err(e) = conn.execute(CREATE_DELETE_AUDIT_TRIGGER, ()).await {
+            eprintln!(
+                "[Database] delete-audit immutability trigger NOT applied (turso may not support triggers): {e}"
+            );
+        }
         Ok(conn)
     }
 
@@ -1049,6 +1099,82 @@ impl DatabaseManager {
         ).await?;
 
         Ok(())
+    }
+
+    /// Record a score delta as a lightweight `command='score'` timeline event so
+    /// a user's "score earned" can be bucketed over time. `user_uuid7` and
+    /// `persisted_at` are set (unlike [`Self::insert_archival_event`]) because the
+    /// user-activity chart groups by user and timestamp.
+    pub async fn insert_score_event(
+        &self,
+        platform: &str,
+        user_uuid7: &str,
+        kind: &str,
+        delta: i32,
+        reason: &str,
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let conn = self.locked().await;
+        let conn = conn.as_ref().ok_or("Local database not initialized")?;
+
+        let uuid7 = Uuid::now_v7().as_bytes().to_vec();
+        let now = Self::now_ms();
+        let flags = serde_json::json!({
+            "kind": kind,
+            "delta": delta,
+            "reason": reason,
+        })
+        .to_string();
+
+        conn.execute(
+            "INSERT INTO timeline_events (uuid7, schema_version, event_type, platform, raw_message, command, flags, user_uuid7, pipeline_status, synced_at, persisted_at)
+             VALUES (?1, ?2, 5, ?3, '', 'score', ?4, ?5, 'complete', ?6, ?6)",
+            turso::params![uuid7.as_slice(), SCHEMA_VERSION, platform, flags, user_uuid7, now],
+        )
+        .await?;
+
+        Ok(())
+    }
+
+    /// One user's timeline activity over a time window, as `(persisted_at,
+    /// event_type, command, flags)` rows. Covers chat messages (`event_type=1`)
+    /// and score events (`command='score'`). The caller buckets and classifies
+    /// them. Bound-parameterised so the user uuid is never string-interpolated.
+    pub async fn user_activity_rows(
+        &self,
+        user_uuid7: &str,
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<Vec<(i64, i32, String, String)>, String> {
+        let conn = self.locked().await;
+        let conn = conn.as_ref().ok_or("Local database not initialized")?;
+        let mut rows = conn
+            .query(
+                "SELECT persisted_at, event_type, command, flags FROM timeline_events \
+                 WHERE user_uuid7 = ?1 AND persisted_at >= ?2 AND persisted_at <= ?3 \
+                 AND (event_type = 1 OR command = 'score') \
+                 ORDER BY persisted_at ASC",
+                turso::params![user_uuid7, since_ms, until_ms],
+            )
+            .await
+            .map_err(|e| format!("user_activity query failed: {}", e))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows
+            .next()
+            .await
+            .map_err(|e| format!("user_activity row read failed: {}", e))?
+        {
+            let persisted_at: i64 = row.get(0).unwrap_or(0);
+            let event_type: i32 = row.get(1).unwrap_or(0);
+            let command: Option<String> = row.get(2).ok();
+            let flags: Option<String> = row.get(3).ok();
+            out.push((
+                persisted_at,
+                event_type,
+                command.unwrap_or_default(),
+                flags.unwrap_or_default(),
+            ));
+        }
+        Ok(out)
     }
 
     pub async fn update_stage_completed(
@@ -1426,6 +1552,7 @@ impl DatabaseManager {
         platform: Option<&str>,
         user_uuid7: Option<&str>,
         kind: Option<&str>,
+        command: Option<&str>,
         raw_prefix: Option<&str>,
         since_ms: Option<i64>,
         pipeline_status: Option<&str>,
@@ -1470,6 +1597,10 @@ impl DatabaseManager {
             // JSON-ish text, safe because the pattern is bound, not injected.
             sql.push_str(" AND flags LIKE ?");
             args.push(Value::Text(format!("%{}%", k)));
+        }
+        if let Some(cmd) = command {
+            sql.push_str(" AND command = ?");
+            args.push(Value::Text(cmd.to_string()));
         }
         if let Some(prefix) = raw_prefix {
             sql.push_str(" AND raw_message LIKE ?");
@@ -2026,7 +2157,11 @@ impl DatabaseManager {
             Self::ensure_backup_parent(bp);
             let tmp = format!("{}.tmp", bp);
             let _ = std::fs::remove_file(&tmp);
-            std::fs::copy(&self.config.local_path, &tmp)
+            // Copy the snapshot on the blocking thread pool so a multi-GB local
+            // DB never stalls a tokio worker (and therefore the whole engine)
+            // for the duration of the copy.
+            tokio::fs::copy(&self.config.local_path, &tmp)
+                .await
                 .map_err(|e| Box::<dyn std::error::Error>::from(e.to_string()))?;
             // The timeline holds chat data; keep the snapshot owner-only.
             #[cfg(unix)]
@@ -2178,6 +2313,40 @@ impl DatabaseManager {
             // Best-effort compaction; turso may not support VACUUM, which is fine.
             let _ = conn.execute("VACUUM", ()).await;
             Ok(deleted)
+        })
+        .await
+    }
+
+    /// Delete timeline rows older than `cutoff_ms` that match `predicate`, and
+    /// return the number removed. `predicate` is a fixed engine-built SQL string
+    /// (never caller input); it always excludes `delete_audit` rows. The count is
+    /// `COUNT(*)` before the DELETE — turso's `execute` return value is
+    /// unreliable for DELETE (see [`Self::cull_timeline_noise`]).
+    pub async fn delete_timeline_before(
+        &self,
+        cutoff_ms: i64,
+        predicate: &str,
+    ) -> Result<u64, Box<dyn std::error::Error>> {
+        self.contained(async {
+            let conn = self.locked().await;
+            let conn = conn.as_ref().ok_or("Local database not initialized")?;
+            let count_sql = format!(
+                "SELECT COUNT(*) FROM timeline_events WHERE persisted_at < ?1 AND ({predicate})"
+            );
+            let mut rows = conn.query(&count_sql, turso::params![cutoff_ms]).await?;
+            let before = match rows.next().await? {
+                Some(row) => match row.get_value(0)? {
+                    turso::Value::Integer(n) => n as u64,
+                    _ => 0,
+                },
+                None => 0,
+            };
+            while rows.next().await?.is_some() {}
+            let delete_sql = format!(
+                "DELETE FROM timeline_events WHERE persisted_at < ?1 AND ({predicate})"
+            );
+            conn.execute(&delete_sql, turso::params![cutoff_ms]).await?;
+            Ok(before)
         })
         .await
     }

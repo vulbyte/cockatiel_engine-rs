@@ -1,0 +1,285 @@
+//! Engine-owned module process supervision (increment 1 foundation).
+//!
+//! This is the engine half of the "single-WebSocket control surface" rewrite
+//! (see repo-root `ENGINE_SUPERVISION.md`). Today the TUI owns process launch;
+//! this module gives the engine the building blocks to own it instead: a
+//! per-name [`ProcessTable`] plus a [`build_launch_command`] helper that turns a
+//! module manifest + engine connection settings into the exact `argv` a module
+//! child needs.
+//!
+//! It is intentionally *not yet wired into the query dispatch* — that is a
+//! follow-up step. This lands the logic in a form `cargo test` can cover so the
+//! rest of increment 1 builds on a verified foundation.
+//!
+//! Everything here is `pub` for the follow-up wiring but not yet called from
+//! production code, so dead-code lints are expected until the query surface
+//! lands.
+#![allow(dead_code)]
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+
+use crate::module_manager::ModuleManifest;
+
+/// The engine bind address used in a module's connection args, matching the
+/// TUI supervisor's `--ip 127.0.0.1` (modules connect over loopback).
+pub const DEFAULT_IP: &str = "127.0.0.1";
+
+/// Build the command-line `argv` a module launches with: the manifest's
+/// `launch_command` (split on whitespace), then `command_flags`, then the
+/// engine connection args `--ip <ip> --port <port> --pin <pin> --name <name>`.
+///
+/// Mirrors the TUI supervisor's `build_module_command` + `append_conn_args` so
+/// engine- and TUI-side launches agree byte-for-byte. The `--` separator is
+/// inserted before the connection args when the command contains `run`, `start`
+/// or `exec` (so `cargo run --release -- --ip ...` passes the args to the
+/// module binary, not to cargo).
+pub fn build_launch_command(manifest: &ModuleManifest, ip: &str, port: u16, pin: u32) -> Vec<String> {
+    let mut parts: Vec<String> = manifest
+        .launch_command
+        .split_whitespace()
+        .map(String::from)
+        .collect();
+
+    // A Python module launched from a Rosetta (x86_64-translated) parent would
+    // inherit the translated interpreter while its pip packages were installed
+    // for the native arch (arm64 on Apple Silicon). Prefix `arch -<native>` so
+    // the module always runs under the interpreter that matches its packages.
+    if cfg!(target_os = "macos")
+        && parts
+            .first()
+            .map(String::as_str)
+            .is_some_and(|first| first.starts_with("python"))
+    {
+        let native = if std::env::consts::ARCH == "aarch64" {
+            "arm64"
+        } else {
+            "x86_64"
+        };
+        let mut arch_parts = vec!["arch".to_string(), format!("-{native}")];
+        arch_parts.append(&mut parts);
+        parts = arch_parts;
+    }
+
+    for flag in &manifest.command_flags {
+        parts.push(flag.clone());
+    }
+
+    append_conn_args(&mut parts, ip, port, pin, &manifest.name);
+    parts
+}
+
+/// Append the engine connection args (`--ip --port --pin --name`) to `parts`.
+fn append_conn_args(parts: &mut Vec<String>, ip: &str, port: u16, pin: u32, name: &str) {
+    if parts.iter().any(|s| s == "run" || s == "start" || s == "exec") {
+        parts.push("--".into());
+    }
+    parts.push("--ip".into());
+    parts.push(ip.to_string());
+    parts.push("--port".into());
+    parts.push(port.to_string());
+    parts.push("--pin".into());
+    parts.push(pin.to_string());
+    if !name.trim().is_empty() {
+        parts.push("--name".into());
+        parts.push(name.to_string());
+    }
+}
+
+/// A map of module name → live child process.
+///
+/// One entry per module name (the identity the engine pins on connect), so a
+/// second `start` of the same name stops the previous process first. Each child
+/// is spawned in its own process group so a later group TERM/KILL reaches the
+/// module *and* anything it spawned.
+#[derive(Default)]
+pub struct ProcessTable {
+    children: HashMap<String, Child>,
+}
+
+impl ProcessTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Spawn `cmd` with `args` under `name`, replacing any existing child of the
+    /// same name. `pin`, when `Some`, is delivered via `COCKATIEL_PIN` (never on
+    /// the command line). `cwd`, when `Some`, is the child's working directory.
+    pub fn start(
+        &mut self,
+        name: &str,
+        cmd: &str,
+        args: &[String],
+        pin: Option<u32>,
+        cwd: Option<&Path>,
+    ) -> Result<(), String> {
+        self.stop(name);
+        let child = spawn_child(cmd, args, pin, cwd)?;
+        self.children.insert(name.to_string(), child);
+        Ok(())
+    }
+
+    /// Stop (and reap) the child under `name`, if any. Returns `true` if a child
+    /// was present.
+    pub fn stop(&mut self, name: &str) -> bool {
+        let Some(mut child) = self.children.remove(name) else {
+            return false;
+        };
+        kill_child(&mut child);
+        true
+    }
+
+    /// Stop every supervised child.
+    pub fn stop_all(&mut self) {
+        for (_, mut child) in self.children.drain() {
+            kill_child(&mut child);
+        }
+    }
+
+    /// Whether a child is currently running under `name` (spawned and not yet
+    /// exited). `false` for unknown names.
+    pub fn running(&mut self, name: &str) -> bool {
+        let Some(child) = self.children.get_mut(name) else {
+            return false;
+        };
+        matches!(child.try_wait(), Ok(None))
+    }
+
+    /// Number of supervised children (whether or not they have exited).
+    pub fn len(&self) -> usize {
+        self.children.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.children.is_empty()
+    }
+}
+
+/// Spawn `cmd` with `args`. stdin is null (a module never reads the operator's
+/// TUI keystrokes), stdout/stderr are piped, and on unix the child owns its
+/// process group so a group TERM/KILL later reaches grandchildren too.
+fn spawn_child(
+    cmd: &str,
+    args: &[String],
+    pin: Option<u32>,
+    cwd: Option<&Path>,
+) -> Result<Child, String> {
+    let mut command = Command::new(cmd);
+    command.args(args).stdin(Stdio::null());
+    if let Some(cwd) = cwd {
+        command.current_dir(cwd);
+    }
+    if let Some(pin) = pin {
+        command.env("COCKATIEL_PIN", pin.to_string());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command
+        .spawn()
+        .map_err(|e| format!("failed to launch '{cmd}': {e}"))
+}
+
+/// Terminate a child in its own process group (unix), then wait to reap it.
+fn kill_child(child: &mut Child) {
+    #[cfg(unix)]
+    {
+        let pgid = child.id() as i32;
+        // A child in its own process group is signalled via negative PID.
+        let _ = Command::new("kill")
+            .arg("-TERM")
+            .arg(pgid.to_string())
+            .status();
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest(launch: &str, flags: &[&str], name: &str) -> ModuleManifest {
+        // Deserialize from a minimal JSON manifest so the real `#[serde(default)]`
+        // fallbacks (authority → MOD, empty credentials/permissions, …) apply,
+        // exactly as a manifest on disk would.
+        serde_json::from_value(serde_json::json!({
+            "name": name,
+            "launch_command": launch,
+            "command_flags": flags,
+        }))
+        .expect("minimal manifest deserializes")
+    }
+
+    #[test]
+    fn builds_launch_command_and_connection_args() {
+        let m = manifest("cargo", &["run", "--release"], "twitch-adapter");
+        let parts = build_launch_command(&m, DEFAULT_IP, 9734, 123456);
+        assert_eq!(
+            parts,
+            vec![
+                "cargo", "run", "--release", "--", "--ip", "127.0.0.1", "--port", "9734",
+                "--pin", "123456", "--name", "twitch-adapter",
+            ]
+        );
+    }
+
+    #[test]
+    fn connection_args_are_appended_without_separator_when_no_subcommand() {
+        // `node` deliberately (not `python…`) so the macOS Rosetta arch-prefix
+        // branch is not exercised here; that behaviour is platform-gated.
+        let m = manifest("node", &["main.js"], "tts");
+        let parts = build_launch_command(&m, DEFAULT_IP, 9734, 7);
+        assert_eq!(
+            parts,
+            vec![
+                "node", "main.js", "--ip", "127.0.0.1", "--port", "9734", "--pin", "7",
+                "--name", "tts",
+            ]
+        );
+    }
+
+    #[test]
+    fn empty_name_omits_the_name_argument() {
+        let m = manifest("foo", &[], "");
+        let parts = build_launch_command(&m, DEFAULT_IP, 1, 2);
+        assert!(!parts.iter().any(|s| s == "--name"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_table_starts_stops_and_replaces_children() {
+        let mut table = ProcessTable::new();
+        let sleep = vec!["5".to_string()];
+
+        table
+            .start("a", "/bin/sleep", &sleep, None, None)
+            .expect("spawn");
+        assert!(table.running("a"));
+        assert_eq!(table.len(), 1);
+
+        // A second start of the same name replaces (and stops) the first.
+        table
+            .start("a", "/bin/sleep", &sleep, Some(42), None)
+            .expect("respawn");
+        assert!(table.running("a"));
+
+        assert!(table.stop("a"));
+        assert!(!table.running("a"));
+        assert!(table.is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stop_all_reaps_every_child() {
+        let mut table = ProcessTable::new();
+        let sleep = vec!["5".to_string()];
+        table.start("a", "/bin/sleep", &sleep, None, None).unwrap();
+        table.start("b", "/bin/sleep", &sleep, None, None).unwrap();
+        table.stop_all();
+        assert!(table.is_empty());
+    }
+}

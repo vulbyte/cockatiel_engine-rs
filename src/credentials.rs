@@ -249,6 +249,16 @@ pub fn save_module_credentials_in(
     )
 }
 
+/// List credentials accept one value per line (the TUI/paste form) and commas
+/// (manual single-line entry). Empty entries are dropped.
+fn split_list_value(value: &str) -> Vec<String> {
+    value
+        .split(['\n', ','])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
 fn save_credentials_to_paths(
     env_path: PathBuf,
     config_path: PathBuf,

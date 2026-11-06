@@ -26,6 +26,8 @@ use uuid::Uuid;
 mod module_manager;
 use module_manager::{DiscoveryDelta, ModuleRegistry};
 
+mod supervision;
+
 mod tls;
 
 mod config;
@@ -104,6 +106,11 @@ pub(crate) struct ChannelStatsEntry {
 /// push their latest `ChannelStats` on each poll; other modules read them on
 /// demand via the `channel_viewers` virtual query.
 pub(crate) type SharedChannelStats = Arc<Mutex<HashMap<String, ChannelStatsEntry>>>;
+
+/// A channel whose adapter has not reported in this long is considered gone and
+/// evicted from [`SharedChannelStats`] on the next report, so the map cannot
+/// grow one entry per distinct channel the engine ever saw.
+const CHANNEL_STATS_TTL_MS: i64 = 3_600_000;
 
 /// The engine's in-memory store of the latest non-blocking status notice per
 /// `source` (e.g. the YouTube adapter's quota banner). Modules publish a
@@ -223,6 +230,11 @@ pub struct EngineState {
     pub timeline: Vec<TimelineDisplayEvent>,
     /// Best-effort channel for surfacing engine log lines to connected UIs.
     pub log_broadcast_tx: Option<tokio::sync::mpsc::UnboundedSender<String>>,
+    /// Cached timeline aggregates for the `stats` query (see [`queries::Stats`]).
+    /// `(computed_at_ms, aggregates)` where `aggregates` is a JSON object. The
+    /// counts only change as messages reach a terminal state, so a short TTL
+    /// avoids re-running full-table `COUNT` scans on every 2s TUI poll.
+    pub stats_cache: Option<(i64, serde_json::Value)>,
 }
 
 impl EngineState {
@@ -231,6 +243,7 @@ impl EngineState {
             modules: Vec::new(),
             timeline: Vec::new(),
             log_broadcast_tx: None,
+            stats_cache: None,
         }
     }
 }
@@ -955,6 +968,7 @@ pub fn donation_score_delta(amount_micros: i64) -> i32 {
 /// Credit a donation's score after the user was resolved/enriched. Best-effort:
 /// a failed user-db write never drops the donation message.
 async fn award_donation_score(
+    db: &crate::database::DatabaseManager,
     client: &SharedUserDbClient,
     chat: &mut cockatiel_protobuf::ChatMessage,
     donation: &crate::pipeline::DonationInfo,
@@ -969,6 +983,15 @@ async fn award_donation_score(
         .await
     {
         Ok(resp) if resp.success => {
+            crate::database::archive_score(
+                db,
+                &chat.platform,
+                &chat.user_uuid7,
+                "donation",
+                delta,
+                &reason,
+            )
+            .await;
             if let Some(user) = resp.user {
                 if let Some(styling) = chat.user_data.as_mut().and_then(|u| u.styling.as_mut()) {
                     styling
@@ -1309,6 +1332,22 @@ fn prompt_link_for(registry: &ModuleRegistry, module_name: &str) -> String {
     registry.setup_url(module_name).to_string()
 }
 
+/// Build the container that forwards a module-originated `Prompt` to other
+/// connected modules (the TUI). Forwarding must carry the prompt VERBATIM —
+/// in particular `link` and `instructions`, which the TUI renders for OAuth /
+/// setup flows. Only the envelope fields are taken from the origin container.
+fn forwarded_prompt_container(
+    source: &ContainerForEngine,
+    prompt: Prompt,
+) -> ContainerForModule {
+    ContainerForModule {
+        version: 3,
+        auth_token: source.auth_token.clone(),
+        module_instance_uuid7: source.module_instance_uuid7.clone(),
+        payload: Some(ModulePayload::Prompt(prompt)),
+    }
+}
+
 /// 0.0–1.0 severity for a timeline log kind. Only events at or above the
 /// configured `log_min_severity` are persisted to the timeline; every event
 /// still reaches the TUI and the log file.
@@ -1414,10 +1453,41 @@ async fn broadcast_prompt_and_wait(
     }
 }
 
+/// What happened when the engine asked a UI to approve a module connection.
+/// `TimedOut` is deliberately distinct from `Denied` so the rejection can be
+/// reported accurately, but both still REJECT the module (safety is unchanged).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ApprovalDecision {
+    Approved,
+    Denied,
+    TimedOut,
+    NoUi,
+}
+
+/// The (broadcast line, timeline reason) for a rejected module connection.
+/// A timeout is still a rejection, but it must not be reported as the operator
+/// denying the module.
+fn approval_rejection_report(module_name: &str, timed_out: bool) -> (String, &'static str) {
+    if timed_out {
+        (
+            format!(
+                "Rejected: approval for module '{}' timed out (no response)",
+                module_name
+            ),
+            "approval timed out",
+        )
+    } else {
+        (
+            format!("Rejected: user denied module '{}'", module_name),
+            "user denied",
+        )
+    }
+}
+
 /// Ask the user (via a Prompt broadcast to connected modules, e.g. the TUI)
-/// whether to allow a new module to connect. Returns Some(decision) when a UI
-/// responded; None when no module was connected to ask, so the caller can fall
-/// back to an interactive terminal prompt.
+/// whether to allow a new module to connect. `NoUi` means no module was
+/// connected to ask, so the caller can fall back to an interactive terminal
+/// prompt.
 async fn prompt_user_to_allow(
     module_name: &str,
     uuid7: &str,
@@ -1429,7 +1499,7 @@ async fn prompt_user_to_allow(
     prompt_routes: &SharedPromptRoutes,
     ui_state: &Arc<Mutex<EngineState>>,
     discovered_registry: &Arc<Mutex<ModuleRegistry>>,
-) -> Option<bool> {
+) -> ApprovalDecision {
     // Context for the prompt: the module's own description (from its manifest)
     // when available, plus a link to where the user can configure / learn more.
     let (description, link) = {
@@ -1478,9 +1548,10 @@ async fn prompt_user_to_allow(
     )
     .await
     {
-        PromptOutcome::Decided(decision) => Some(decision),
-        PromptOutcome::TimedOut => Some(false),
-        PromptOutcome::NoUi => None,
+        PromptOutcome::Decided(true) => ApprovalDecision::Approved,
+        PromptOutcome::Decided(false) => ApprovalDecision::Denied,
+        PromptOutcome::TimedOut => ApprovalDecision::TimedOut,
+        PromptOutcome::NoUi => ApprovalDecision::NoUi,
     }
 }
 
@@ -3406,6 +3477,7 @@ where
             // break every module reconnect.
             module_registry.is_known_and_auto_auth(&module_name)
         };
+        let mut approval_timed_out = false;
         let approved = if auto_approve {
             log_event_broadcast(&ui_state, format!("Auto-approving {}", module_name));
             true
@@ -3422,9 +3494,13 @@ where
             )
             .await
             {
-                Some(true) => true,
-                Some(false) => false,
-                None => {
+                ApprovalDecision::Approved => true,
+                ApprovalDecision::Denied => false,
+                ApprovalDecision::TimedOut => {
+                    approval_timed_out = true;
+                    false
+                }
+                ApprovalDecision::NoUi => {
                     let auth_info = prompts::ModuleAuthInfo {
                         name: module_name.clone(),
                         instance_uuid7: assigned_uuid.clone(),
@@ -3437,11 +3513,12 @@ where
         };
 
         if !approved {
-            log_event_broadcast(
-                &ui_state,
-                format!("Rejected: user denied module '{}'", module_name),
-            );
-            log_to_timeline(&db, "module_reject", &module_name, "user denied").await;
+            // A timeout is still a rejection (fail closed), but report it as a
+            // timeout rather than blaming the operator for denying it.
+            let (report, timeline_reason) =
+                approval_rejection_report(&module_name, approval_timed_out);
+            log_event_broadcast(&ui_state, report);
+            log_to_timeline(&db, "module_reject", &module_name, timeline_reason).await;
             let response = ContainerForModule {
                 version: 3,
                 auth_token: String::new(),
@@ -3803,7 +3880,7 @@ where
                                     }
                                     if let Some(ref donation) = donation
                                         && let Err(e) =
-                                            award_donation_score(&user_db_client, chat, donation).await
+                                            award_donation_score(&db, &user_db_client, chat, donation).await
                                     {
                                         log_event_broadcast(
                                             &ui_state,
@@ -3867,6 +3944,7 @@ where
                                         platform,
                                         user,
                                         kind,
+                                        None,
                                         raw_prefix,
                                         since,
                                         pipeline_status,
@@ -4285,12 +4363,7 @@ where
                                     prompt.prompt_id_uuid7.clone(),
                                     PromptSink::Module(module_name.clone(), tx.clone()),
                                 );
-                                let forward = ContainerForModule {
-                                    version: 3,
-                                    auth_token: container.auth_token.clone(),
-                                    module_instance_uuid7: container.module_instance_uuid7.clone(),
-                                    payload: Some(ModulePayload::Prompt(prompt)),
-                                };
+                                let forward = forwarded_prompt_container(&container, prompt);
                                 let senders: Vec<tokio::sync::mpsc::Sender<ContainerForModule>> = {
                                     let senders = orchestrator.module_senders.lock().await;
                                     senders
@@ -4465,6 +4538,16 @@ where
                                 } else {
                                     let stats = stats.clone();
                                     let mut map = channel_stats.lock().unwrap();
+                                    // Drop channels that have not reported recently,
+                                    // so a long-running engine never accumulates an
+                                    // entry per distinct channel it ever saw.
+                                    let now_ms = std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|d| d.as_millis() as i64)
+                                        .unwrap_or(0);
+                                    map.retain(|_, e| {
+                                        e.updated_at <= 0 || now_ms - e.updated_at < CHANNEL_STATS_TTL_MS
+                                    });
                                     map.insert(
                                         format!("{}:{}", stats.platform, stats.channel),
                                         ChannelStatsEntry {

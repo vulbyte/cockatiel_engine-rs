@@ -732,6 +732,7 @@ async fn query_timeline_filters_by_prefix() {
             Some("test"),
             None,
             None,
+            None,
             Some("screening-flood-x"),
             None,
             None,
@@ -1078,4 +1079,57 @@ async fn cull_timeline_noise_with_zero_keep_drops_all_noise() {
         count(&db, "SELECT COUNT(*) AS n FROM timeline_events").await,
         2
     );
+}
+
+/// `insert_score_event` archives a `command='score'` row with a `user_uuid7` and
+/// `persisted_at`, and `user_activity_rows` returns it for that user.
+#[tokio::test]
+async fn score_events_are_archived_and_queried_by_user() {
+    let db = test_db().await;
+    let user = "user-uuid-1234";
+    db.insert_score_event("twitch", user, "message", 25, "scoring")
+        .await
+        .unwrap();
+
+    let rows = db.user_activity_rows(user, 0, i64::MAX).await.unwrap();
+    assert_eq!(rows.len(), 1);
+    let (ts, event_type, command, flags) = &rows[0];
+    assert_eq!(*event_type, 5);
+    assert_eq!(command, "score");
+    let f: serde_json::Value = serde_json::from_str(flags).unwrap();
+    assert_eq!(f["kind"], "message");
+    assert_eq!(f["delta"], 25);
+    assert!(*ts > 0, "score events must carry a persisted_at timestamp");
+
+    // A different user sees nothing.
+    assert!(db.user_activity_rows("someone-else", 0, i64::MAX).await.unwrap().is_empty());
+}
+
+/// `delete_timeline_before` removes only rows matching the predicate older than
+/// the cutoff and returns the count. `delete_audit` rows never match the
+/// deletable predicates (their command is not `module_lifecycle`), so the audit
+/// trail is structurally protected even before the trigger.
+#[tokio::test]
+async fn delete_timeline_before_scopes_to_cutoff_and_spares_audit_rows() {
+    let db = test_db().await;
+    let log_flags = serde_json::json!({ "source": "engine", "kind": "module_log" }).to_string();
+    db.insert_archival_event("engine", "module_lifecycle", "log line", &log_flags)
+        .await
+        .unwrap();
+    let audit_flags = serde_json::json!({ "kind": "delete_audit", "deleted": 1 }).to_string();
+    db.insert_archival_event("engine", "delete_audit", "cleanup", &audit_flags)
+        .await
+        .unwrap();
+
+    let pred = "event_type = 5 AND command = 'module_lifecycle'";
+    let deleted = db.delete_timeline_before(i64::MAX, pred).await.unwrap();
+    assert_eq!(deleted, 1, "the lifecycle row is deleted");
+
+    // The delete_audit row survives.
+    let audits = db
+        .query_timeline(None, None, None, None, None, Some("delete_audit"), None, None, None, 10, 0)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&audits).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 1);
 }

@@ -91,8 +91,8 @@ fn backfill_writes_missing_keys_and_preserves_existing() {
         "a fresh config must verify the timeline DB before opening it"
     );
     assert_eq!(
-        v["timeline_integrity_check_on_backup"], true,
-        "a fresh config must verify a snapshot before promoting it"
+        v["timeline_integrity_check_on_backup"], false,
+        "a fresh config must NOT re-scan every snapshot (deep check runs at startup only)"
     );
     assert_eq!(
         v["timeline_integrity_check_min_mb"], 5,
