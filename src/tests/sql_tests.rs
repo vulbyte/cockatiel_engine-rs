@@ -54,6 +54,18 @@ fn named_ops_still_classify() {
         classify_query("userdb_get_user"),
         QueryRoute::UserdbFamily
     ));
+    assert!(matches!(
+        classify_query("module_start"),
+        QueryRoute::ModuleStart
+    ));
+    assert!(matches!(
+        classify_query("module_stop"),
+        QueryRoute::ModuleStop
+    ));
+    assert!(matches!(
+        classify_query("module_restart"),
+        QueryRoute::ModuleRestart
+    ));
 }
 
 #[test]

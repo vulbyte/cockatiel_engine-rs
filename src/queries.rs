@@ -381,6 +381,9 @@ pub(crate) struct QueryContext<'a> {
     /// Self-reported module RAM metrics, for `module_metrics_report` and the
     /// `ram_bytes` column of `module_list`.
     pub module_metrics: &'a SharedModuleMetrics,
+    /// The engine-owned process table, for `module_start` / `module_stop` /
+    /// `module_restart` (the single-WebSocket control-surface rewrite).
+    pub supervisor: &'a crate::SharedSupervisor,
     /// The calling module — this is what every gate keys off.
     pub module_name: &'a str,
     /// The calling module's instance uuid, echoed on the response.
@@ -450,6 +453,12 @@ pub(crate) enum QueryRoute {
     /// An adapter's report of applying a `stream_control` revision. Restricted
     /// to the platform adapters.
     StreamControlStatus,
+    /// Start a module's child process (`module_start`). Control surface only.
+    ModuleStart,
+    /// Stop a module's child process (`module_stop`). Control surface only.
+    ModuleStop,
+    /// Restart a module's child process (`module_restart`). Control surface only.
+    ModuleRestart,
     /// Global block / unblock (`userdb_block`, `userdb_unblock`). Open to any
     /// authenticated module at the dispatcher; the handler
     /// (`resolve_block_actor_and_target`) enforces that the *actor* named in
@@ -550,6 +559,9 @@ pub(crate) fn classify_query(query_id: &str) -> QueryRoute {
         "stream_control" => QueryRoute::StreamControl,
         "stream_schedule" => QueryRoute::StreamSchedule,
         "stream_control_status" => QueryRoute::StreamControlStatus,
+        "module_start" => QueryRoute::ModuleStart,
+        "module_stop" => QueryRoute::ModuleStop,
+        "module_restart" => QueryRoute::ModuleRestart,
         "set_credentials" => QueryRoute::SetCredentials,
         "test_archive" => QueryRoute::TestArchive,
         "stats" => QueryRoute::Stats,
@@ -675,6 +687,9 @@ pub(crate) fn caller_gate(
         }
         QueryRoute::StreamControlStatus => (!has_stream_control(permissions))
             .then_some("stream_control_status denied: not a platform adapter"),
+        QueryRoute::ModuleStart | QueryRoute::ModuleStop | QueryRoute::ModuleRestart => {
+            (!control_surface).then_some("module lifecycle denied: not the control surface")
+        }
         // There is no raw-SQL escape hatch and no unknown-query path: a query
         // the engine does not name is denied outright.
         QueryRoute::Unsupported => Some("query denied: no such operation"),
@@ -1114,6 +1129,92 @@ pub(crate) fn chart_range(
     }
 }
 
+/// The lifecycle action the control surface may request for a module.
+#[derive(Clone, Copy)]
+enum ModuleAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+/// Extract the target module name from a lifecycle payload. The payload is a
+/// JSON object with a `name` (or legacy `module`) field.
+fn lifecycle_module_name(sql: &str) -> String {
+    serde_json::from_str::<serde_json::Value>(sql)
+        .ok()
+        .and_then(|v| {
+            v.get("name")
+                .or_else(|| v.get("module"))
+                .and_then(|n| n.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default()
+}
+
+/// Execute a module lifecycle action against the engine's process table.
+///
+/// The engine is the process supervisor now (see repo-root
+/// `ENGINE_SUPERVISION.md`): it resolves the module's manifest + connection
+/// settings and spawns/kills the child itself, so the control surface needs no
+/// filesystem or process access of its own. `module_stop` always answers
+/// success with the prior running state; `module_start`/`module_restart` answer
+/// with the spawn outcome.
+fn module_lifecycle(
+    supervisor: &crate::SharedSupervisor,
+    config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
+    discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
+    action: ModuleAction,
+    sql: &str,
+) -> QueryOutcome {
+    let name = lifecycle_module_name(sql);
+    if name.is_empty() {
+        return QueryOutcome::denied("module lifecycle requires a module name");
+    }
+
+    if matches!(action, ModuleAction::Stop) {
+        let stopped = supervisor.lock().unwrap().stop(&name);
+        return QueryOutcome::success(
+            serde_json::json!({ "name": name, "stopped": stopped })
+                .to_string()
+                .into_bytes(),
+        );
+    }
+
+    // Resolve the manifest + install directory (for the child's cwd) and the
+    // engine's own connection settings, all inside short-lived locks.
+    let (manifest, directory) = {
+        let registry = discovered_registry.lock().unwrap();
+        match registry.get(&name) {
+            Some(module) => (module.manifest.clone(), module.directory.clone()),
+            None => return QueryOutcome::denied(format!("unknown module: {name}")),
+        }
+    };
+    if manifest.launch_command.trim().is_empty() {
+        return QueryOutcome::denied(format!("module {name} has no launch_command"));
+    }
+    let (port, pin) = {
+        let state = config_state.lock().unwrap();
+        (state.config.port, state.pin)
+    };
+
+    let argv = crate::supervision::build_launch_command(
+        &manifest,
+        crate::supervision::DEFAULT_IP,
+        port,
+        pin,
+    );
+    let (cmd, args) = argv.split_first().map(|(c, a)| (c.clone(), a.to_vec()))
+        .unwrap_or_else(|| (String::new(), Vec::new()));
+
+    let result = supervisor.lock().unwrap().start(&name, &cmd, &args, Some(pin), Some(&directory));
+    match result {
+        Ok(()) => QueryOutcome::success(
+            serde_json::json!({ "name": name, "started": true }).to_string().into_bytes(),
+        ),
+        Err(e) => QueryOutcome::denied(format!("failed to start module {name}: {e}")),
+    }
+}
+
 /// The body of each branch, reached only once [`caller_gate`] has admitted the
 /// caller. The per-branch comments are the originals, carried over with the
 /// code they describe.
@@ -1139,6 +1240,7 @@ async fn dispatch(
         shutdown,
         peer_loopback,
         module_metrics,
+        supervisor,
         ..
     } = ctx;
     let module_name: &str = module_name;
@@ -1681,6 +1783,22 @@ async fn dispatch(
         QueryRoute::StreamControlStatus => {
             // A platform adapter reports the result of applying a revision.
             stream_control_status_write(ctx.stream_schedule, sql)
+        }
+        QueryRoute::ModuleStart => {
+            // The control surface asks the engine to launch a module child.
+            module_lifecycle(supervisor, config_state, discovered_registry, ModuleAction::Start, sql)
+        }
+        QueryRoute::ModuleStop => {
+            module_lifecycle(supervisor, config_state, discovered_registry, ModuleAction::Stop, sql)
+        }
+        QueryRoute::ModuleRestart => {
+            module_lifecycle(
+                supervisor,
+                config_state,
+                discovered_registry,
+                ModuleAction::Restart,
+                sql,
+            )
         }
         QueryRoute::UserdbBlock => {
             // Global block / unblock. Any authenticated module reaches the
@@ -4587,6 +4705,16 @@ mod tests {
             ("stream_control_status", "stream-manager-stub", true),
             ("stream_control_status", TERM_CHAT, false),
             ("stream_control_status", TUI, false),
+            // ── Module lifecycle: the control surface ONLY. A normal module
+            // must not start/stop/restart other modules (or the engine itself).
+            ("module_start", TUI, true),
+            ("module_start", TUI_CHILD, true),
+            ("module_start", NORMAL, false),
+            ("module_start", TEST_RUNNER, false),
+            ("module_stop", TUI, true),
+            ("module_stop", NORMAL, false),
+            ("module_restart", TUI, true),
+            ("module_restart", NORMAL, false),
             // ── Gated in the handler, not here: the dispatcher admits these and
             // the helper refuses. Asserted so the two layers stay distinct.
             ("mod_commend", NORMAL, true),
@@ -4789,6 +4917,18 @@ mod tests {
             denial("set_credentials", NORMAL),
             Some("set_credentials denied: not the TUI")
         );
+        assert_eq!(
+            denial("module_start", NORMAL),
+            Some("module lifecycle denied: not the control surface")
+        );
+        assert_eq!(
+            denial("module_stop", NORMAL),
+            Some("module lifecycle denied: not the control surface")
+        );
+        assert_eq!(
+            denial("module_restart", NORMAL),
+            Some("module lifecycle denied: not the control surface")
+        );
         // Admitted callers get no denial at all.
         assert_eq!(denial("test_run", TUI), None);
         assert_eq!(denial("test_archive", TEST_RUNNER), None);
@@ -4797,6 +4937,9 @@ mod tests {
         assert_eq!(denial("engine_shutdown", TUI_CHILD), None);
         assert_eq!(denial("prediction_get_score", EVENTS), None);
         assert_eq!(denial("prediction_get_score", TUI), None);
+        assert_eq!(denial("module_start", TUI), None);
+        assert_eq!(denial("module_stop", TUI), None);
+        assert_eq!(denial("module_restart", TUI), None);
     }
 
     #[test]
@@ -4816,6 +4959,9 @@ mod tests {
             "set_credentials",
             "pipeline_set_paused",
             "engine_shutdown",
+            "module_start",
+            "module_stop",
+            "module_restart",
         ] {
             assert_eq!(
                 allows(query_id, TUI),
@@ -4823,6 +4969,14 @@ mod tests {
                 "TUI and TUI child disagree on {query_id:?}"
             );
         }
+    }
+
+    #[test]
+    fn lifecycle_module_name_parses_both_shapes() {
+        assert_eq!(lifecycle_module_name(r#"{"name":"tts-rs"}"#), "tts-rs");
+        assert_eq!(lifecycle_module_name(r#"{"module":"kick-adapter"}"#), "kick-adapter");
+        assert_eq!(lifecycle_module_name("not json"), "");
+        assert_eq!(lifecycle_module_name(r#"{}"#), "");
     }
 
     #[test]

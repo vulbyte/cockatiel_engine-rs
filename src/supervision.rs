@@ -159,14 +159,21 @@ impl ProcessTable {
 /// Spawn `cmd` with `args`. stdin is null (a module never reads the operator's
 /// TUI keystrokes), stdout/stderr are piped, and on unix the child owns its
 /// process group so a group TERM/KILL later reaches grandchildren too.
+///
+/// When a pin is supplied it is moved off the command line (visible in `ps`)
+/// into the `COCKATIEL_PIN` env var, matching the TUI supervisor's behaviour.
 fn spawn_child(
     cmd: &str,
     args: &[String],
     pin: Option<u32>,
     cwd: Option<&Path>,
 ) -> Result<Child, String> {
+    let args: Vec<String> = match pin {
+        Some(_) => strip_pin_from_args(args),
+        None => args.to_vec(),
+    };
     let mut command = Command::new(cmd);
-    command.args(args).stdin(Stdio::null());
+    command.args(&args).stdin(Stdio::null());
     if let Some(cwd) = cwd {
         command.current_dir(cwd);
     }
@@ -181,6 +188,22 @@ fn spawn_child(
     command
         .spawn()
         .map_err(|e| format!("failed to launch '{cmd}': {e}"))
+}
+
+/// Remove any `--pin <value>` pair from `args`, returning the rest. The pin is
+/// delivered out-of-band (via `COCKATIEL_PIN`) instead of on the command line.
+fn strip_pin_from_args(args: &[String]) -> Vec<String> {
+    let mut out = Vec::with_capacity(args.len());
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--pin" && i + 1 < args.len() {
+            i += 2;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    out
 }
 
 /// Terminate a child in its own process group (unix), then wait to reap it.
@@ -247,6 +270,22 @@ mod tests {
         let m = manifest("foo", &[], "");
         let parts = build_launch_command(&m, DEFAULT_IP, 1, 2);
         assert!(!parts.iter().any(|s| s == "--name"));
+    }
+
+    #[test]
+    fn strip_pin_removes_only_the_pin_pair() {
+        let args: Vec<String> = ["--ip", "127.0.0.1", "--pin", "123456", "--name", "tts"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(
+            strip_pin_from_args(&args),
+            vec!["--ip", "127.0.0.1", "--name", "tts"]
+        );
+        // A trailing --pin with no value is left untouched (malformed but not ours
+        // to silently drop).
+        let dangling: Vec<String> = ["--pin"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(strip_pin_from_args(&dangling), vec!["--pin".to_string()]);
     }
 
     #[cfg(unix)]

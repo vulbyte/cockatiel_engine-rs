@@ -107,6 +107,11 @@ pub(crate) struct ChannelStatsEntry {
 /// demand via the `channel_viewers` virtual query.
 pub(crate) type SharedChannelStats = Arc<Mutex<HashMap<String, ChannelStatsEntry>>>;
 
+/// The engine-owned module process table. The control surface starts/stops
+/// module children through `module_start`/`module_stop`/`module_restart`, which
+/// operate on this shared table (see `supervision::ProcessTable`).
+pub(crate) type SharedSupervisor = Arc<Mutex<supervision::ProcessTable>>;
+
 /// A channel whose adapter has not reported in this long is considered gone and
 /// evicted from [`SharedChannelStats`] on the next report, so the map cannot
 /// grow one entry per distinct channel the engine ever saw.
@@ -2734,6 +2739,10 @@ cockatiel
         queries::StreamSchedule::load(std::path::PathBuf::from("stream_schedule.json")),
     ));
 
+    // The engine-owned process supervisor: the control surface drives module
+    // lifecycle through it. Empty until the first `module_start`.
+    let supervisor: SharedSupervisor = Arc::new(Mutex::new(supervision::ProcessTable::new()));
+
     // Control-surface shutdown signal. Parked at Idle until an accepted
     // `engine_shutdown` request moves it to Requested; the accept loop below
     // watches for that and, once the answer has reached the TUI's socket
@@ -2819,6 +2828,7 @@ cockatiel
         let module_metrics = Arc::clone(&module_metrics);
         let leaderboard = Arc::clone(&leaderboard);
         let stream_schedule = Arc::clone(&stream_schedule);
+        let supervisor = Arc::clone(&supervisor);
         let kill_map = Arc::clone(&kill_map);
         let cmd_registry = Arc::clone(&cmd_registry);
         let pin_gate = pin_gate.clone();
@@ -2859,6 +2869,7 @@ cockatiel
                         module_metrics,
                         leaderboard,
                         stream_schedule,
+                        supervisor,
                         kill_map,
                         cmd_registry,
                         shutdown,
@@ -3038,6 +3049,7 @@ async fn handle_connection<S>(
     module_metrics: SharedModuleMetrics,
     leaderboard: queries::SharedLeaderboard,
     stream_schedule: queries::SharedStreamSchedule,
+    supervisor: SharedSupervisor,
     kill_map: Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     cmd_registry: Arc<Mutex<CommandRegistry>>,
     shutdown: SharedShutdown,
@@ -4064,6 +4076,7 @@ where
                                     channel_stats: &channel_stats,
                                     leaderboard: &leaderboard,
                                     stream_schedule: &stream_schedule,
+                                    supervisor: &supervisor,
                                     module_metrics: &module_metrics,
                                     module_name: &module_name,
                                     instance_uuid7: &instance_uuid7,
@@ -4120,6 +4133,7 @@ where
                                     channel_stats: &channel_stats,
                                     leaderboard: &leaderboard,
                                     stream_schedule: &stream_schedule,
+                                    supervisor: &supervisor,
                                     module_metrics: &module_metrics,
                                     module_name: &module_name,
                                     instance_uuid7: &instance_uuid7,
