@@ -106,6 +106,7 @@ impl ProcessTable {
     /// Spawn `cmd` with `args` under `name`, replacing any existing child of the
     /// same name. `pin`, when `Some`, is delivered via `COCKATIEL_PIN` (never on
     /// the command line). `cwd`, when `Some`, is the child's working directory.
+    /// `env` is applied on top of the engine's own inherited environment.
     pub fn start(
         &mut self,
         name: &str,
@@ -113,9 +114,10 @@ impl ProcessTable {
         args: &[String],
         pin: Option<u32>,
         cwd: Option<&Path>,
+        env: &[(String, String)],
     ) -> Result<(), String> {
         self.stop(name);
-        let child = spawn_child(cmd, args, pin, cwd)?;
+        let child = spawn_child(cmd, args, pin, cwd, env)?;
         self.children.insert(name.to_string(), child);
         Ok(())
     }
@@ -167,6 +169,7 @@ fn spawn_child(
     args: &[String],
     pin: Option<u32>,
     cwd: Option<&Path>,
+    env: &[(String, String)],
 ) -> Result<Child, String> {
     let args: Vec<String> = match pin {
         Some(_) => strip_pin_from_args(args),
@@ -179,6 +182,9 @@ fn spawn_child(
     }
     if let Some(pin) = pin {
         command.env("COCKATIEL_PIN", pin.to_string());
+    }
+    for (key, value) in env {
+        command.env(key, value);
     }
     #[cfg(unix)]
     {
@@ -295,14 +301,14 @@ mod tests {
         let sleep = vec!["5".to_string()];
 
         table
-            .start("a", "/bin/sleep", &sleep, None, None)
+            .start("a", "/bin/sleep", &sleep, None, None, &[])
             .expect("spawn");
         assert!(table.running("a"));
         assert_eq!(table.len(), 1);
 
         // A second start of the same name replaces (and stops) the first.
         table
-            .start("a", "/bin/sleep", &sleep, Some(42), None)
+            .start("a", "/bin/sleep", &sleep, Some(42), None, &[])
             .expect("respawn");
         assert!(table.running("a"));
 
@@ -316,8 +322,8 @@ mod tests {
     fn stop_all_reaps_every_child() {
         let mut table = ProcessTable::new();
         let sleep = vec!["5".to_string()];
-        table.start("a", "/bin/sleep", &sleep, None, None).unwrap();
-        table.start("b", "/bin/sleep", &sleep, None, None).unwrap();
+        table.start("a", "/bin/sleep", &sleep, None, None, &[]).unwrap();
+        table.start("b", "/bin/sleep", &sleep, None, None, &[]).unwrap();
         table.stop_all();
         assert!(table.is_empty());
     }

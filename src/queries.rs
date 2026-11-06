@@ -1206,7 +1206,26 @@ fn module_lifecycle(
     let (cmd, args) = argv.split_first().map(|(c, a)| (c.clone(), a.to_vec()))
         .unwrap_or_else(|| (String::new(), Vec::new()));
 
-    let result = supervisor.lock().unwrap().start(&name, &cmd, &args, Some(pin), Some(&directory));
+    // The module must reach this engine over WSS and resolve its own data dir,
+    // so the engine injects the TLS cert and the data-root paths it owns. The
+    // child also inherits the engine's environment (rank chart, module paths).
+    let env: Vec<(String, String)> = vec![
+        (
+            "COCKATIEL_TLS_CERT".to_string(),
+            crate::tls::cert_path().to_string_lossy().to_string(),
+        ),
+        (
+            "COCKATIEL_DATA_DIR".to_string(),
+            crate::module_paths::data_root().to_string_lossy().to_string(),
+        ),
+        (
+            "COCKATIEL_MODULE_DATA_DIR".to_string(),
+            crate::module_paths::module_data_dir(&name).to_string_lossy().to_string(),
+        ),
+    ];
+
+    let result =
+        supervisor.lock().unwrap().start(&name, &cmd, &args, Some(pin), Some(&directory), &env);
     match result {
         Ok(()) => QueryOutcome::success(
             serde_json::json!({ "name": name, "started": true }).to_string().into_bytes(),
