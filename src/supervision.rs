@@ -17,7 +17,7 @@
 #![allow(dead_code)]
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use crate::module_manager::ModuleManifest;
@@ -25,6 +25,65 @@ use crate::module_manager::ModuleManifest;
 /// The engine bind address used in a module's connection args, matching the
 /// TUI supervisor's `--ip 127.0.0.1` (modules connect over loopback).
 pub const DEFAULT_IP: &str = "127.0.0.1";
+
+/// The fully-resolved command, args and working directory for a module launch.
+pub struct ResolvedLaunch {
+    pub cmd: String,
+    pub args: Vec<String>,
+    pub cwd: PathBuf,
+}
+
+/// The current OS key used in a manifest's `binary` map.
+fn os_key() -> &'static str {
+    match std::env::consts::OS {
+        "macos" => "macos",
+        "windows" => "windows",
+        _ => "linux",
+    }
+}
+
+/// The current CPU architecture key used in a manifest's `binary` map.
+fn arch_key() -> &'static str {
+    std::env::consts::ARCH
+}
+
+/// Resolve how to launch a module: prefer a prebuilt binary (when the manifest
+/// carries a route whose file exists on disk), falling back to the
+/// `launch_command`/`command_flags` path (`cargo run --release`).
+///
+/// A compiled module runs from its per-module DATA dir (its install dir may be
+/// read-only); an interpreted / `cargo run` module keeps its install dir so it
+/// still sees its source tree.
+pub fn resolve_launch(
+    manifest: &ModuleManifest,
+    directory: &Path,
+    data_dir: &Path,
+    ip: &str,
+    port: u16,
+    pin: u32,
+) -> ResolvedLaunch {
+    let binary = manifest
+        .binary_route(os_key(), arch_key())
+        .map(|rel| directory.join(rel))
+        .filter(|bin| bin.is_file());
+
+    if let Some(bin) = binary {
+        let mut parts = vec![bin.to_string_lossy().to_string()];
+        append_conn_args(&mut parts, ip, port, pin, &manifest.name);
+        return ResolvedLaunch {
+            cmd: parts.remove(0),
+            args: parts,
+            cwd: data_dir.to_path_buf(),
+        };
+    }
+
+    let mut parts = build_launch_command(manifest, ip, port, pin);
+    ResolvedLaunch {
+        cmd: parts.remove(0),
+        args: parts,
+        cwd: directory.to_path_buf(),
+    }
+}
 
 /// Build the command-line `argv` a module launches with: the manifest's
 /// `launch_command` (split on whitespace), then `command_flags`, then the
@@ -241,6 +300,61 @@ mod tests {
             "command_flags": flags,
         }))
         .expect("minimal manifest deserializes")
+    }
+
+    #[test]
+    fn binary_route_resolves_nested_flat_and_single_entry_shapes() {
+        let m: ModuleManifest = serde_json::from_value(serde_json::json!({
+            "name": "m",
+            "binary": {
+                "linux": { "aarch64": "target/release/a", "x86_64": "target/release/x" },
+                "macos": "target/release/mac",
+                "windows": { "only": "target/release/one.exe" }
+            }
+        }))
+        .unwrap();
+        assert_eq!(m.binary_route("linux", "aarch64").as_deref(), Some("target/release/a"));
+        assert_eq!(m.binary_route("linux", "x86_64").as_deref(), Some("target/release/x"));
+        assert_eq!(m.binary_route("macos", "aarch64").as_deref(), Some("target/release/mac"));
+        assert_eq!(m.binary_route("windows", "x86_64").as_deref(), Some("target/release/one.exe"));
+        assert_eq!(m.binary_route("linux", "arm"), None);
+    }
+
+    #[test]
+    fn resolve_launch_prefers_an_existing_binary_over_cargo_run() {
+        let dir = std::env::temp_dir().join(format!("ckt-launch-{}", uuid::Uuid::now_v7()));
+        let data = dir.join("data");
+        std::fs::create_dir_all(dir.join("target/release")).unwrap();
+        let bin = dir.join("target/release/cockatiel-tts");
+        std::fs::write(&bin, "").unwrap();
+
+        let mut arch_map = serde_json::Map::new();
+        arch_map.insert(arch_key().to_string(), serde_json::json!("target/release/cockatiel-tts"));
+        let mut os_map = serde_json::Map::new();
+        os_map.insert(os_key().to_string(), serde_json::Value::Object(arch_map));
+
+        let m: ModuleManifest = serde_json::from_value(serde_json::json!({
+            "name": "tts",
+            "launch_command": "cargo",
+            "command_flags": ["run", "--release"],
+            "binary": serde_json::Value::Object(os_map),
+        }))
+        .unwrap();
+
+        // The binary exists for this OS/arch → run it directly from the data dir.
+        let launch = resolve_launch(&m, &dir, &data, DEFAULT_IP, 9734, 7);
+        assert_eq!(launch.cmd, bin.to_string_lossy());
+        assert!(!launch.args.iter().any(|a| a == "--"), "no `--` separator for a binary launch");
+        assert_eq!(launch.cwd, data);
+
+        // Delete the binary → fall back to `cargo run --release` from the install dir.
+        std::fs::remove_file(&bin).unwrap();
+        let launch = resolve_launch(&m, &dir, &data, DEFAULT_IP, 9734, 7);
+        assert_eq!(launch.cmd, "cargo");
+        assert!(launch.args.iter().any(|a| a == "--"));
+        assert_eq!(launch.cwd, dir);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

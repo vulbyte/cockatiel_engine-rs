@@ -173,6 +173,12 @@ pub struct Config {
     /// Donation scoring basis: "ppp" (default) or "fx".
     #[serde(default = "default_donation_score_basis")]
     pub donation_score_basis: String,
+
+    /// Seconds between stream-liveness checks for `live_only` module automation.
+    /// The engine starts `live_only` modules when a stream goes live and stops
+    /// them when every stream ends, polling at this cadence. Defaults to 30.
+    #[serde(default = "default_stream_live_check_secs")]
+    pub stream_live_check_secs: u32,
 }
 
 fn default_probe_interval_secs() -> u32 {
@@ -282,6 +288,10 @@ fn default_currency_rates_refresh_secs() -> u32 {
 
 fn default_donation_score_basis() -> String {
     "ppp".to_string()
+}
+
+fn default_stream_live_check_secs() -> u32 {
+    30
 }
 
 /// Should the engine boot with the message pipeline held?

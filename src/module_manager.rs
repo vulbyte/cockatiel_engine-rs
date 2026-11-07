@@ -77,6 +77,30 @@ pub struct ModuleManifest {
     #[serde(default)]
     pub autostart: bool,
 
+    /// Autostart gated on stream liveness: a `live_only` module starts only
+    /// while a stream is live and stops when every stream ends. The engine
+    /// checks the aggregate liveness on a configurable cadence (see
+    /// `stream_live_check_secs`).
+    #[serde(default)]
+    pub live_only: bool,
+
+    /// Prebuilt binary paths per OS + CPU architecture (e.g.
+    /// `{"macos": {"aarch64": "target/release/foo"}}`), or a flat per-OS string
+    /// (`{"macos": "target/release/foo"}`). Relative to the module directory.
+    /// When a route resolves to an existing file the engine runs it directly
+    /// instead of compiling via `launch_command`. Kept as raw JSON so the two
+    /// accepted shapes need no bespoke deserializer.
+    #[serde(default)]
+    pub binary: serde_json::Value,
+
+    /// Explicit build command (e.g. "cargo"). Unused by the engine's own
+    /// launcher yet — retained for manifest parity with the TUI.
+    #[serde(default)]
+    pub build_command: String,
+
+    #[serde(default)]
+    pub build_flags: Vec<String>,
+
     #[serde(default)]
     pub terminal: bool,
 
@@ -133,6 +157,33 @@ pub struct ModuleManifest {
 /// `authority: 0` (user) to stay open.
 pub fn default_authority() -> u32 {
     2
+}
+
+impl ModuleManifest {
+    /// Resolve the prebuilt binary path (relative to the module directory) for
+    /// the given OS key + CPU arch, or `None` when the manifest carries no
+    /// usable route. Accepts the nested shape (`{"macos":{"aarch64":"..."}}`)
+    /// and the legacy flat shape (`{"macos":"..."}`), where a flat route (or a
+    /// single-entry arch map) applies to any arch.
+    pub fn binary_route(&self, os: &str, arch: &str) -> Option<String> {
+        let obj = self.binary.as_object()?;
+        let os_val = obj.get(os)?;
+        if let Some(path) = os_val.as_str() {
+            return Some(path.to_string());
+        }
+        let arch_map = os_val.as_object()?;
+        if let Some(path) = arch_map.get(arch).or_else(|| arch_map.get("*")) {
+            return path.as_str().map(str::to_string);
+        }
+        if arch_map.len() == 1 {
+            return arch_map
+                .values()
+                .next()
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

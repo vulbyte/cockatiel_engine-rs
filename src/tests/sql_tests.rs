@@ -49,6 +49,10 @@ fn named_ops_still_classify() {
         classify_query("channel_viewers"),
         QueryRoute::ChannelViewers
     ));
+    assert!(matches!(
+        classify_query("stream_live"),
+        QueryRoute::StreamLive
+    ));
     assert!(matches!(classify_query("mod_ban"), QueryRoute::ModFamily));
     assert!(matches!(
         classify_query("userdb_get_user"),

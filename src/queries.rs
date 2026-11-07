@@ -437,6 +437,9 @@ pub(crate) enum QueryRoute {
     /// Read the engine's in-memory per-channel viewer/member counts. Open to
     /// every authenticated module — the data is public stream information.
     ChannelViewers,
+    /// Read whether ANY channel is currently live, plus the live platforms.
+    /// Open to every authenticated module (public stream information).
+    StreamLive,
     /// Read the cached stream leaderboard (the `stream-leaderboard` module's
     /// last report). Control surface only.
     StreamLeaderboard,
@@ -554,6 +557,7 @@ pub(crate) fn classify_query(query_id: &str) -> QueryRoute {
         _ if query_id.starts_with("userdb_") => QueryRoute::UserdbFamily,
         "prediction_get_score" => QueryRoute::PredictionGetScore,
         "channel_viewers" => QueryRoute::ChannelViewers,
+        "stream_live" => QueryRoute::StreamLive,
         "stream_leaderboard" => QueryRoute::StreamLeaderboard,
         "leaderboard_report" => QueryRoute::StreamLeaderboardReport,
         "stream_control" => QueryRoute::StreamControl,
@@ -701,7 +705,8 @@ pub(crate) fn caller_gate(
         | QueryRoute::ChatReprimand
         | QueryRoute::ChatVerifyIdentity
         | QueryRoute::StreamSchedule
-        | QueryRoute::ChannelViewers => None,
+        | QueryRoute::ChannelViewers
+        | QueryRoute::StreamLive => None,
     }
 }
 
@@ -1172,7 +1177,7 @@ fn module_lifecycle(
     }
 
     if matches!(action, ModuleAction::Stop) {
-        let stopped = supervisor.lock().unwrap().stop(&name);
+        let stopped = stop_module(supervisor, &name);
         return QueryOutcome::success(
             serde_json::json!({ "name": name, "stopped": stopped })
                 .to_string()
@@ -1180,31 +1185,48 @@ fn module_lifecycle(
         );
     }
 
-    // Resolve the manifest + install directory (for the child's cwd) and the
-    // engine's own connection settings, all inside short-lived locks.
+    match start_module(supervisor, config_state, discovered_registry, &name) {
+        Ok(()) => QueryOutcome::success(
+            serde_json::json!({ "name": name, "started": true }).to_string().into_bytes(),
+        ),
+        Err(e) => QueryOutcome::denied(format!("failed to start module {name}: {e}")),
+    }
+}
+
+/// Launch a module child through the engine's process table, resolving the
+/// launch command (prebuilt binary when available, else `launch_command`) and
+/// injecting the connection env. Shared by the `module_start`/`module_restart`
+/// queries and the engine's autostart + live-only supervision task.
+pub(crate) fn start_module(
+    supervisor: &crate::SharedSupervisor,
+    config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
+    discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
+    name: &str,
+) -> Result<(), String> {
     let (manifest, directory) = {
         let registry = discovered_registry.lock().unwrap();
-        match registry.get(&name) {
+        match registry.get(name) {
             Some(module) => (module.manifest.clone(), module.directory.clone()),
-            None => return QueryOutcome::denied(format!("unknown module: {name}")),
+            None => return Err(format!("unknown module: {name}")),
         }
     };
     if manifest.launch_command.trim().is_empty() {
-        return QueryOutcome::denied(format!("module {name} has no launch_command"));
+        return Err(format!("module {name} has no launch_command"));
     }
     let (port, pin) = {
         let state = config_state.lock().unwrap();
         (state.config.port, state.pin)
     };
 
-    let argv = crate::supervision::build_launch_command(
+    let data_dir = crate::module_paths::module_data_dir(name);
+    let launch = crate::supervision::resolve_launch(
         &manifest,
+        &directory,
+        &data_dir,
         crate::supervision::DEFAULT_IP,
         port,
         pin,
     );
-    let (cmd, args) = argv.split_first().map(|(c, a)| (c.clone(), a.to_vec()))
-        .unwrap_or_else(|| (String::new(), Vec::new()));
 
     // The module must reach this engine over WSS and resolve its own data dir,
     // so the engine injects the TLS cert and the data-root paths it owns. The
@@ -1220,18 +1242,30 @@ fn module_lifecycle(
         ),
         (
             "COCKATIEL_MODULE_DATA_DIR".to_string(),
-            crate::module_paths::module_data_dir(&name).to_string_lossy().to_string(),
+            data_dir.to_string_lossy().to_string(),
         ),
     ];
 
-    let result =
-        supervisor.lock().unwrap().start(&name, &cmd, &args, Some(pin), Some(&directory), &env);
-    match result {
-        Ok(()) => QueryOutcome::success(
-            serde_json::json!({ "name": name, "started": true }).to_string().into_bytes(),
-        ),
-        Err(e) => QueryOutcome::denied(format!("failed to start module {name}: {e}")),
-    }
+    supervisor
+        .lock()
+        .unwrap()
+        .start(name, &launch.cmd, &launch.args, Some(pin), Some(&launch.cwd), &env)
+}
+
+/// Stop (and reap) a module child. Returns `true` when a child was present.
+pub(crate) fn stop_module(supervisor: &crate::SharedSupervisor, name: &str) -> bool {
+    supervisor.lock().unwrap().stop(name)
+}
+
+/// Whether the engine currently has a live child for `name`.
+pub(crate) fn module_running(supervisor: &crate::SharedSupervisor, name: &str) -> bool {
+    supervisor.lock().unwrap().running(name)
+}
+
+/// Whether ANY channel is currently live (`is_live`), per the adapter-pushed
+/// `ChannelStats` the engine caches.
+pub(crate) fn any_stream_live(channel_stats: &crate::SharedChannelStats) -> bool {
+    channel_stats.lock().unwrap().values().any(|e| e.is_live)
 }
 
 /// The body of each branch, reached only once [`caller_gate`] has admitted the
@@ -1779,6 +1813,26 @@ async fn dispatch(
             // Public stream data, so no caller gate — any authenticated module
             // may read it on demand.
             channel_viewers_virtual_query(ctx.channel_stats, sql).into()
+        }
+        QueryRoute::StreamLive => {
+            // Whether ANY channel is live right now, plus which. Public stream
+            // data, ungated, so the TUI / modules can render liveness.
+            let stats = ctx.channel_stats.lock().unwrap();
+            let live_platforms: Vec<String> = {
+                let mut v: Vec<String> = stats
+                    .values()
+                    .filter(|e| e.is_live)
+                    .map(|e| e.platform.clone())
+                    .collect();
+                v.sort();
+                v.dedup();
+                v
+            };
+            QueryOutcome::success(
+                serde_json::json!({ "live": !live_platforms.is_empty(), "platforms": live_platforms })
+                    .to_string()
+                    .into_bytes(),
+            )
         }
         QueryRoute::StreamLeaderboardReport => {
             // The `stream-leaderboard` module pushes its current ranking here.
@@ -4724,6 +4778,11 @@ mod tests {
             ("stream_control_status", "stream-manager-stub", true),
             ("stream_control_status", TERM_CHAT, false),
             ("stream_control_status", TUI, false),
+            // ── stream_live: ungated (public stream information), like
+            // channel_viewers.
+            ("stream_live", NORMAL, true),
+            ("stream_live", TUI, true),
+            ("stream_live", "", true),
             // ── Module lifecycle: the control surface ONLY. A normal module
             // must not start/stop/restart other modules (or the engine itself).
             ("module_start", TUI, true),
@@ -4996,6 +5055,28 @@ mod tests {
         assert_eq!(lifecycle_module_name(r#"{"module":"kick-adapter"}"#), "kick-adapter");
         assert_eq!(lifecycle_module_name("not json"), "");
         assert_eq!(lifecycle_module_name(r#"{}"#), "");
+    }
+
+    #[test]
+    fn any_stream_live_reflects_the_cached_channel_stats() {
+        let stats: crate::SharedChannelStats = Arc::new(Mutex::new(HashMap::new()));
+        assert!(!any_stream_live(&stats), "no channels → not live");
+
+        stats.lock().unwrap().insert(
+            "twitch:chan".to_string(),
+            crate::ChannelStatsEntry {
+                platform: "twitch".into(),
+                channel: "chan".into(),
+                viewers: 0,
+                is_live: true,
+                title: String::new(),
+                updated_at: 0,
+            },
+        );
+        assert!(any_stream_live(&stats), "one live channel → live");
+
+        stats.lock().unwrap().get_mut("twitch:chan").unwrap().is_live = false;
+        assert!(!any_stream_live(&stats), "channel offline → not live");
     }
 
     #[test]
@@ -6018,6 +6099,10 @@ fn current_autostart_reads_the_live_manifest_not_the_discovery_snapshot() {
             launch_command: String::new(),
             command_flags: vec![],
             autostart: false,
+            live_only: false,
+            binary: serde_json::Value::Null,
+            build_command: String::new(),
+            build_flags: vec![],
             terminal: false,
             credentials: vec![],
             permissions: vec![],
@@ -6271,6 +6356,10 @@ fn stale_gate_discovered(dir: &std::path::Path) -> crate::module_manager::Discov
             launch_command: String::new(),
             command_flags: vec![],
             autostart: false,
+            live_only: false,
+            binary: serde_json::Value::Null,
+            build_command: String::new(),
+            build_flags: vec![],
             terminal: false,
             credentials: vec![],
             permissions: vec![],

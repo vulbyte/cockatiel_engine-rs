@@ -2750,6 +2750,65 @@ cockatiel
     // TUI is told "yes" before the process goes away — see `queries::ShutdownSignal`.
     let shutdown = queries::ShutdownSignal::new();
 
+    // ── Autostart + live-only supervision ────────────────────────────────
+    // The engine owns module autostart and stream-gated (live_only) lifecycle,
+    // so the control surface can be remote or headless. A single task boots
+    // autostart modules once, then reconciles live_only modules against stream
+    // liveness on the configured cadence.
+    {
+        let supervisor = Arc::clone(&supervisor);
+        let config_state = Arc::clone(&config_state);
+        let discovered_registry = Arc::clone(&discovered_registry);
+        let channel_stats = Arc::clone(&channel_stats);
+        let ui_state = Arc::clone(&ui_state);
+        let check_secs = config.stream_live_check_secs.max(1);
+        tokio::spawn(async move {
+            // Give the accept loop a moment to bind before launching anything.
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+
+            // Boot autostart: modules marked autostart (and NOT live_only) start
+            // once, unconditionally. live_only modules are reconciled below.
+            let boot: Vec<(String, bool, bool)> = {
+                let reg = discovered_registry.lock().unwrap();
+                reg.iter()
+                    .map(|(n, m)| (n.clone(), m.manifest.autostart, m.manifest.live_only))
+                    .collect()
+            };
+            for (name, autostart, live_only) in boot {
+                if autostart && !live_only {
+                    match queries::start_module(&supervisor, &config_state, &discovered_registry, &name) {
+                        Ok(()) => log_event_broadcast(&ui_state, format!("[supervision] autostarted {name}")),
+                        Err(e) => log_event_broadcast(&ui_state, format!("[supervision] autostart {name} failed: {e}")),
+                    }
+                }
+            }
+
+            loop {
+                let any_live = queries::any_stream_live(&channel_stats);
+                let live_only: Vec<String> = {
+                    let reg = discovered_registry.lock().unwrap();
+                    reg.iter()
+                        .filter(|(_, m)| m.manifest.live_only)
+                        .map(|(n, _)| n.clone())
+                        .collect()
+                };
+                for name in live_only {
+                    let running = queries::module_running(&supervisor, &name);
+                    if any_live && !running {
+                        match queries::start_module(&supervisor, &config_state, &discovered_registry, &name) {
+                            Ok(()) => log_event_broadcast(&ui_state, format!("[supervision] stream live → started {name}")),
+                            Err(e) => log_event_broadcast(&ui_state, format!("[supervision] start {name} failed: {e}")),
+                        }
+                    } else if !any_live && running {
+                        queries::stop_module(&supervisor, &name);
+                        log_event_broadcast(&ui_state, format!("[supervision] stream ended → stopped {name}"));
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(check_secs as u64)).await;
+            }
+        });
+    }
+
     // Per-IP failed-PIN throttle (5 strikes -> 60s lockout).
     let pin_gate = PinGate::default();
 
