@@ -53,6 +53,10 @@ fn named_ops_still_classify() {
         classify_query("stream_live"),
         QueryRoute::StreamLive
     ));
+    assert!(matches!(
+        classify_query("stream_set_live"),
+        QueryRoute::StreamSetLive
+    ));
     assert!(matches!(classify_query("mod_ban"), QueryRoute::ModFamily));
     assert!(matches!(
         classify_query("userdb_get_user"),

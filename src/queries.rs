@@ -384,6 +384,8 @@ pub(crate) struct QueryContext<'a> {
     /// The engine-owned process table, for `module_start` / `module_stop` /
     /// `module_restart` (the single-WebSocket control-surface rewrite).
     pub supervisor: &'a crate::SharedSupervisor,
+    /// Manual stream-liveness override, for `stream_set_live` / `stream_live`.
+    pub stream_override: &'a crate::SharedStreamOverride,
     /// The calling module — this is what every gate keys off.
     pub module_name: &'a str,
     /// The calling module's instance uuid, echoed on the response.
@@ -440,6 +442,9 @@ pub(crate) enum QueryRoute {
     /// Read whether ANY channel is currently live, plus the live platforms.
     /// Open to every authenticated module (public stream information).
     StreamLive,
+    /// Manually force (or clear) the stream-liveness override, for testing and
+    /// manual control. Control surface only. Payload `{"live": true|false|null}`.
+    StreamSetLive,
     /// Read the cached stream leaderboard (the `stream-leaderboard` module's
     /// last report). Control surface only.
     StreamLeaderboard,
@@ -558,6 +563,7 @@ pub(crate) fn classify_query(query_id: &str) -> QueryRoute {
         "prediction_get_score" => QueryRoute::PredictionGetScore,
         "channel_viewers" => QueryRoute::ChannelViewers,
         "stream_live" => QueryRoute::StreamLive,
+        "stream_set_live" => QueryRoute::StreamSetLive,
         "stream_leaderboard" => QueryRoute::StreamLeaderboard,
         "leaderboard_report" => QueryRoute::StreamLeaderboardReport,
         "stream_control" => QueryRoute::StreamControl,
@@ -688,6 +694,9 @@ pub(crate) fn caller_gate(
         }
         QueryRoute::StreamControl => {
             (!control_surface).then_some("stream_control denied: not the TUI")
+        }
+        QueryRoute::StreamSetLive => {
+            (!control_surface).then_some("stream_set_live denied: not the control surface")
         }
         QueryRoute::StreamControlStatus => (!has_stream_control(permissions))
             .then_some("stream_control_status denied: not a platform adapter"),
@@ -1274,9 +1283,16 @@ pub(crate) fn module_running(supervisor: &crate::SharedSupervisor, name: &str) -
     supervisor.lock().unwrap().running(name)
 }
 
-/// Whether ANY channel is currently live (`is_live`), per the adapter-pushed
-/// `ChannelStats` the engine caches.
-pub(crate) fn any_stream_live(channel_stats: &crate::SharedChannelStats) -> bool {
+/// Whether ANY channel is currently live. A manual override (set by
+/// `stream_set_live`) wins over the adapter-pushed `ChannelStats`; with no
+/// override, any adapter-pushed `is_live` makes it live.
+pub(crate) fn any_stream_live(
+    channel_stats: &crate::SharedChannelStats,
+    stream_override: &crate::SharedStreamOverride,
+) -> bool {
+    if let Some(forced) = *stream_override.lock().unwrap() {
+        return forced;
+    }
     channel_stats.lock().unwrap().values().any(|e| e.is_live)
 }
 
@@ -1827,8 +1843,10 @@ async fn dispatch(
             channel_viewers_virtual_query(ctx.channel_stats, sql).into()
         }
         QueryRoute::StreamLive => {
-            // Whether ANY channel is live right now, plus which. Public stream
-            // data, ungated, so the TUI / modules can render liveness.
+            // Whether ANY channel is live right now, plus which, plus the manual
+            // override. Public stream data, ungated, so the TUI / modules can
+            // render liveness.
+            let override_val = *ctx.stream_override.lock().unwrap();
             let stats = ctx.channel_stats.lock().unwrap();
             let live_platforms: Vec<String> = {
                 let mut v: Vec<String> = stats
@@ -1841,9 +1859,39 @@ async fn dispatch(
                 v
             };
             QueryOutcome::success(
-                serde_json::json!({ "live": !live_platforms.is_empty(), "platforms": live_platforms })
-                    .to_string()
-                    .into_bytes(),
+                serde_json::json!({
+                    "live": any_stream_live(ctx.channel_stats, ctx.stream_override),
+                    "manual_override": override_val,
+                    "platforms": live_platforms,
+                })
+                .to_string()
+                .into_bytes(),
+            )
+        }
+        QueryRoute::StreamSetLive => {
+            // Manually force (true/false) or clear (null) the stream liveness
+            // override, so an operator can test live-only automation without an
+            // actual stream.
+            let value: serde_json::Value = match serde_json::from_str(sql) {
+                Ok(v) => v,
+                Err(_) => return QueryOutcome::denied("stream_set_live requires valid JSON"),
+            };
+            let Some(live) = value.get("live") else {
+                return QueryOutcome::denied("stream_set_live requires {\"live\": true|false|null}");
+            };
+            let new_override: Option<bool> = if live.is_null() {
+                None
+            } else {
+                match live.as_bool() {
+                    Some(b) => Some(b),
+                    None => {
+                        return QueryOutcome::denied("stream_set_live: \"live\" must be a boolean");
+                    }
+                }
+            };
+            *ctx.stream_override.lock().unwrap() = new_override;
+            QueryOutcome::success(
+                serde_json::json!({ "manual_override": new_override }).to_string().into_bytes(),
             )
         }
         QueryRoute::StreamLeaderboardReport => {
@@ -4795,6 +4843,11 @@ mod tests {
             ("stream_live", NORMAL, true),
             ("stream_live", TUI, true),
             ("stream_live", "", true),
+            // ── stream_set_live: control surface only (it forces the stream
+            // state, so only the operator may do it).
+            ("stream_set_live", TUI, true),
+            ("stream_set_live", TUI_CHILD, true),
+            ("stream_set_live", NORMAL, false),
             // ── Module lifecycle: the control surface ONLY. A normal module
             // must not start/stop/restart other modules (or the engine itself).
             ("module_start", TUI, true),
@@ -5019,6 +5072,10 @@ mod tests {
             denial("module_restart", NORMAL),
             Some("module lifecycle denied: not the control surface")
         );
+        assert_eq!(
+            denial("stream_set_live", NORMAL),
+            Some("stream_set_live denied: not the control surface")
+        );
         // Admitted callers get no denial at all.
         assert_eq!(denial("test_run", TUI), None);
         assert_eq!(denial("test_archive", TEST_RUNNER), None);
@@ -5070,9 +5127,10 @@ mod tests {
     }
 
     #[test]
-    fn any_stream_live_reflects_the_cached_channel_stats() {
+    fn any_stream_live_reflects_the_cached_channel_stats_and_override() {
         let stats: crate::SharedChannelStats = Arc::new(Mutex::new(HashMap::new()));
-        assert!(!any_stream_live(&stats), "no channels → not live");
+        let ovr: crate::SharedStreamOverride = Arc::new(Mutex::new(None));
+        assert!(!any_stream_live(&stats, &ovr), "no channels → not live");
 
         stats.lock().unwrap().insert(
             "twitch:chan".to_string(),
@@ -5085,10 +5143,17 @@ mod tests {
                 updated_at: 0,
             },
         );
-        assert!(any_stream_live(&stats), "one live channel → live");
+        assert!(any_stream_live(&stats, &ovr), "one live channel → live");
 
-        stats.lock().unwrap().get_mut("twitch:chan").unwrap().is_live = false;
-        assert!(!any_stream_live(&stats), "channel offline → not live");
+        // A manual override wins over the adapter-pushed state, both ways.
+        *ovr.lock().unwrap() = Some(false);
+        assert!(!any_stream_live(&stats, &ovr), "forced offline wins");
+        *ovr.lock().unwrap() = Some(true);
+        assert!(any_stream_live(&stats, &ovr), "forced live wins");
+
+        // Clearing the override falls back to the adapter state.
+        *ovr.lock().unwrap() = None;
+        assert!(any_stream_live(&stats, &ovr), "auto → adapter says live");
     }
 
     #[test]

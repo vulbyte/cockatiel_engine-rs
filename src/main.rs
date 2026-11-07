@@ -112,6 +112,12 @@ pub(crate) type SharedChannelStats = Arc<Mutex<HashMap<String, ChannelStatsEntry
 /// operate on this shared table (see `supervision::ProcessTable`).
 pub(crate) type SharedSupervisor = Arc<Mutex<supervision::ProcessTable>>;
 
+/// Manual stream-liveness override: `None` = auto-detect from adapter
+/// `ChannelStats`, `Some(true)`/`Some(false)` = force live/offline. Set by the
+/// control surface via `stream_set_live`, read by `stream_live` and the
+/// live-only supervision task.
+pub(crate) type SharedStreamOverride = Arc<Mutex<Option<bool>>>;
+
 /// A channel whose adapter has not reported in this long is considered gone and
 /// evicted from [`SharedChannelStats`] on the next report, so the map cannot
 /// grow one entry per distinct channel the engine ever saw.
@@ -2743,6 +2749,10 @@ cockatiel
     // lifecycle through it. Empty until the first `module_start`.
     let supervisor: SharedSupervisor = Arc::new(Mutex::new(supervision::ProcessTable::new()));
 
+    // Manual stream-liveness override (None = auto), for testing live-only
+    // automation without a real stream.
+    let stream_override: SharedStreamOverride = Arc::new(Mutex::new(None));
+
     // Control-surface shutdown signal. Parked at Idle until an accepted
     // `engine_shutdown` request moves it to Requested; the accept loop below
     // watches for that and, once the answer has reached the TUI's socket
@@ -2760,6 +2770,7 @@ cockatiel
         let config_state = Arc::clone(&config_state);
         let discovered_registry = Arc::clone(&discovered_registry);
         let channel_stats = Arc::clone(&channel_stats);
+        let stream_override = Arc::clone(&stream_override);
         let ui_state = Arc::clone(&ui_state);
         let check_secs = config.stream_live_check_secs.max(1);
         tokio::spawn(async move {
@@ -2784,7 +2795,7 @@ cockatiel
             }
 
             loop {
-                let any_live = queries::any_stream_live(&channel_stats);
+                let any_live = queries::any_stream_live(&channel_stats, &stream_override);
                 let live_only: Vec<String> = {
                     let reg = discovered_registry.lock().unwrap();
                     reg.iter()
@@ -2883,6 +2894,7 @@ cockatiel
         let user_db_client = Arc::clone(&user_db_client);
         let prompt_routes = Arc::clone(&prompt_routes);
         let channel_stats = Arc::clone(&channel_stats);
+        let stream_override = Arc::clone(&stream_override);
         let status_notices = Arc::clone(&status_notices);
         let module_metrics = Arc::clone(&module_metrics);
         let leaderboard = Arc::clone(&leaderboard);
@@ -2924,6 +2936,7 @@ cockatiel
                         user_db_client,
                         prompt_routes,
                         channel_stats,
+                        stream_override,
                         status_notices,
                         module_metrics,
                         leaderboard,
@@ -3104,6 +3117,7 @@ async fn handle_connection<S>(
     user_db_client: SharedUserDbClient,
     prompt_routes: SharedPromptRoutes,
     channel_stats: SharedChannelStats,
+    stream_override: SharedStreamOverride,
     status_notices: SharedStatusNotices,
     module_metrics: SharedModuleMetrics,
     leaderboard: queries::SharedLeaderboard,
@@ -4136,6 +4150,7 @@ where
                                     leaderboard: &leaderboard,
                                     stream_schedule: &stream_schedule,
                                     supervisor: &supervisor,
+                                    stream_override: &stream_override,
                                     module_metrics: &module_metrics,
                                     module_name: &module_name,
                                     instance_uuid7: &instance_uuid7,
@@ -4193,6 +4208,7 @@ where
                                     leaderboard: &leaderboard,
                                     stream_schedule: &stream_schedule,
                                     supervisor: &supervisor,
+                                    stream_override: &stream_override,
                                     module_metrics: &module_metrics,
                                     module_name: &module_name,
                                     instance_uuid7: &instance_uuid7,
