@@ -71,24 +71,108 @@ pub fn resolve_launch(
         .map(|rel| directory.join(rel))
         .filter(|bin| bin.is_file());
 
-    if let Some(bin) = binary {
+    let (cmd, args, cwd, building) = if let Some(bin) = binary {
         let mut parts = vec![bin.to_string_lossy().to_string()];
         append_conn_args(&mut parts, ip, port, pin, &manifest.name);
+        (
+            parts.remove(0),
+            parts,
+            data_dir.to_path_buf(),
+            false,
+        )
+    } else {
+        let mut parts = build_launch_command(manifest, ip, port, pin);
+        (
+            parts.remove(0),
+            parts,
+            directory.to_path_buf(),
+            true,
+        )
+    };
+
+    // A `terminal: true` module (a TUI such as term-chat) needs a real TTY, so
+    // it is launched inside a terminal window instead of as a headless child.
+    if manifest.terminal
+        && let Some((tcmd, targs)) = terminal_launch(&manifest.name, &cmd, &args, &cwd)
+    {
         return ResolvedLaunch {
-            cmd: parts.remove(0),
-            args: parts,
-            cwd: data_dir.to_path_buf(),
-            building: false,
+            cmd: tcmd,
+            args: targs,
+            cwd,
+            building,
         };
+        // No supported terminal: fall back to a plain launch (headless).
     }
 
-    let mut parts = build_launch_command(manifest, ip, port, pin);
     ResolvedLaunch {
-        cmd: parts.remove(0),
-        args: parts,
-        cwd: directory.to_path_buf(),
-        building: true,
+        cmd,
+        args,
+        cwd,
+        building,
     }
+}
+
+/// Wrap `cmd args...` in a terminal window so a `terminal: true` module gets a
+/// real TTY. Returns the replacement `(cmd, args)`, or `None` when the platform
+/// has no supported default terminal.
+fn terminal_launch(
+    name: &str,
+    cmd: &str,
+    args: &[String],
+    cwd: &Path,
+) -> Option<(String, Vec<String>)> {
+    #[cfg(target_os = "macos")]
+    {
+        // Write a `.command` script and `open` it: Terminal.app runs the script
+        // (and the module inside it) with a real TTY. A file avoids the shell
+        // quoting that embedding the command in an AppleScript string would need.
+        let mut script = format!("cd {}\nexec {}", shell_quote(&cwd.to_string_lossy()), shell_quote(cmd));
+        for a in args {
+            script.push(' ');
+            script.push_str(&shell_quote(a));
+        }
+        script.push('\n');
+        let path = std::env::temp_dir().join(format!(
+            "cockatiel-{}-{}.command",
+            name,
+            std::process::id()
+        ));
+        if std::fs::write(&path, &script).is_ok() {
+            let _ = Command::new("chmod").args(["+x"]).arg(&path).status();
+            return Some(("open".to_string(), vec![path.to_string_lossy().to_string()]));
+        }
+        return None;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut script = format!("cd {} && exec {}", shell_quote(&cwd.to_string_lossy()), shell_quote(cmd));
+        for a in args {
+            script.push(' ');
+            script.push_str(&shell_quote(a));
+        }
+        return Some(("x-terminal-emulator".to_string(), vec!["-e".to_string(), script]));
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut line = cmd.to_string();
+        for a in args {
+            line.push(' ');
+            line.push_str(a);
+        }
+        return Some((
+            "cmd".to_string(),
+            vec!["/c".to_string(), "start".to_string(), String::new(), line],
+        ));
+    }
+    #[allow(unreachable_code)]
+    None
+}
+
+/// POSIX single-quote shell escaping: the value sits between literal single
+/// quotes, so an embedded `'` is emitted as `'\''` and nothing else needs
+/// escaping.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
 }
 
 /// Build the command-line `argv` a module launches with: the manifest's
@@ -221,6 +305,14 @@ impl ProcessTable {
     pub fn is_empty(&self) -> bool {
         self.children.is_empty()
     }
+
+    /// The live child PID for every supervised module name.
+    pub fn pids(&self) -> HashMap<String, u32> {
+        self.children
+            .iter()
+            .map(|(name, child)| (name.clone(), child.id()))
+            .collect()
+    }
 }
 
 /// Spawn `cmd` with `args`. stdin is null (a module never reads the operator's
@@ -290,6 +382,86 @@ fn kill_child(child: &mut Child) {
     }
     let _ = child.kill();
     let _ = child.wait();
+}
+
+/// Resident memory (bytes) per module, sampled from one `ps` invocation over the
+/// engine's supervised process groups. A child leads its own process group (see
+/// [`spawn_child`]), so the whole group's RSS — the module plus any descendants
+/// it spawned — is attributed to that module. Empty on non-unix or when `ps`
+/// cannot be run/parsed.
+#[cfg(unix)]
+pub fn sample_process_rss(pids: &HashMap<String, u32>) -> HashMap<String, u64> {
+    let output = match Command::new("ps")
+        .args(["-axo", "pid=,pgid=,rss="])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+    {
+        Ok(output) if output.status.success() => output,
+        _ => return HashMap::new(),
+    };
+    let tables = parse_ps_rss(&String::from_utf8_lossy(&output.stdout));
+
+    let mut result = HashMap::new();
+    for (name, pid) in pids {
+        if let Some(bytes) = rss_for_pid(&tables, *pid) {
+            result.insert(name.clone(), bytes);
+        }
+    }
+    result
+}
+
+/// Non-unix stub: there is no `ps` RSS table to sample.
+#[cfg(not(unix))]
+pub fn sample_process_rss(_pids: &HashMap<String, u32>) -> HashMap<String, u64> {
+    HashMap::new()
+}
+
+/// Parsed `ps -axo pid=,pgid=,rss=` output: per-pid RSS and per-group summed RSS.
+#[cfg(unix)]
+#[derive(Default)]
+struct PsRssTables {
+    pid_rss: HashMap<u32, u64>,
+    pid_pgid: HashMap<u32, u32>,
+    pgid_rss: HashMap<u32, u64>,
+}
+
+/// Parse `ps -axo pid=,pgid=,rss=` output into pid→bytes and pgid→summed-bytes.
+/// RSS is reported in KiB, so values are scaled to bytes here. Blank/malformed
+/// lines are skipped.
+#[cfg(unix)]
+fn parse_ps_rss(output: &str) -> PsRssTables {
+    let mut tables = PsRssTables::default();
+    for line in output.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(pid), Some(pgid), Some(rss_kb)) = (fields.next(), fields.next(), fields.next())
+        else {
+            continue;
+        };
+        let (Ok(pid), Ok(pgid), Ok(rss_kb)) =
+            (pid.parse::<u32>(), pgid.parse::<u32>(), rss_kb.parse::<u64>())
+        else {
+            continue;
+        };
+        let rss = rss_kb.saturating_mul(1024);
+        tables.pid_rss.insert(pid, rss);
+        tables.pid_pgid.insert(pid, pgid);
+        *tables.pgid_rss.entry(pgid).or_insert(0) += rss;
+    }
+    tables
+}
+
+/// The resident bytes for `pid`: the whole process group's total when `pid` is
+/// that group's leader, otherwise its own RSS. Falls back to the pid's own RSS
+/// when the group table has no entry.
+#[cfg(unix)]
+fn rss_for_pid(tables: &PsRssTables, pid: u32) -> Option<u64> {
+    if tables.pid_pgid.get(&pid) == Some(&pid)
+        && let Some(group) = tables.pgid_rss.get(&pid)
+    {
+        return Some(*group);
+    }
+    tables.pid_rss.get(&pid).copied()
 }
 
 #[cfg(test)]
@@ -396,6 +568,35 @@ mod tests {
         let m = manifest("foo", &[], "");
         let parts = build_launch_command(&m, DEFAULT_IP, 1, 2);
         assert!(!parts.iter().any(|s| s == "--name"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ps_rss_sums_a_process_group_and_falls_back_to_own_rss() {
+        // pid 100 leads its own group (pgid 100) with a child (pid 101); pid 200
+        // is not a group leader. RSS is reported in KiB by `ps`.
+        let tables = parse_ps_rss("100 100 10\n101 100 5\n200 999 7\n");
+        // The leader gets its whole group summed: (10 + 5) KiB -> bytes.
+        assert_eq!(rss_for_pid(&tables, 100), Some(15 * 1024));
+        // A non-leader falls back to its own RSS.
+        assert_eq!(rss_for_pid(&tables, 200), Some(7 * 1024));
+        // An unknown pid is None.
+        assert_eq!(rss_for_pid(&tables, 999), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ps_rss_skips_malformed_lines() {
+        let tables = parse_ps_rss("not a valid line\n100 100 3\n\n101 100 x\n");
+        assert_eq!(rss_for_pid(&tables, 100), Some(3 * 1024));
+        assert_eq!(rss_for_pid(&tables, 101), None);
+    }
+
+    #[test]
+    fn shell_quote_wraps_and_escapes_single_quotes() {
+        assert_eq!(shell_quote("foo"), "'foo'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
+        assert_eq!(shell_quote("a b"), "'a b'");
     }
 
     #[test]

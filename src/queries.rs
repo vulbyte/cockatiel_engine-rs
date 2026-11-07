@@ -1549,15 +1549,25 @@ async fn dispatch(
             // every row; the TUI reads them from the first.
             // Self-reported RAM is judged once, against a single instant, and
             // only reports fresher than the TTL are exposed; a stale (or
-            // never-heard-from) module gets null.
+            // never-heard-from) module gets null. The engine also measures each
+            // supervised process group's RSS so a module that never self-reports
+            // still shows a figure — the self-report wins, the measurement fills
+            // the gap (mirroring the TUI's old local `ps` sample).
             let ram_now_ms = now_ms();
             let fresh_ram = fresh_module_ram_metrics(module_metrics, ram_now_ms);
+            let measured_ram = {
+                let pids = supervisor.lock().unwrap().pids();
+                crate::supervision::sample_process_rss(&pids)
+            };
             for (name, entry) in entries.iter_mut() {
                 // Rows that only ever came from modules.json / live sessions
                 // still carry the TUI's SEMVER + GIT + COLOUR columns, empty.
                 apply_module_row_defaults(entry);
-                entry["ram_bytes"] = fresh_ram
+                let ram_bytes = fresh_ram
                     .get(name)
+                    .copied()
+                    .or_else(|| measured_ram.get(name).copied());
+                entry["ram_bytes"] = ram_bytes
                     .map(|bytes| serde_json::json!(bytes))
                     .unwrap_or(serde_json::Value::Null);
                 entry["modules_configured"] = serde_json::json!(modules_configured);
