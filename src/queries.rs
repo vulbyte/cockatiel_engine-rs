@@ -1602,10 +1602,6 @@ async fn dispatch(
 
             let mut list: Vec<serde_json::Value> = entries.into_values().collect();
             sort_module_list(&config, &mut list);
-            log_event_broadcast(
-                ui_state,
-                format!("[debug] module_list returning {} module(s)", list.len()),
-            );
             let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
             QueryOutcome::success(json.into_bytes())
         }
