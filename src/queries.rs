@@ -1592,6 +1592,10 @@ async fn dispatch(
 
             let mut list: Vec<serde_json::Value> = entries.into_values().collect();
             sort_module_list(&config, &mut list);
+            log_event_broadcast(
+                ui_state,
+                format!("[debug] module_list returning {} module(s)", list.len()),
+            );
             let json = serde_json::to_string(&list).unwrap_or_else(|_| "[]".to_string());
             QueryOutcome::success(json.into_bytes())
         }
@@ -1878,9 +1882,12 @@ async fn dispatch(
             // Whether ANY channel is live right now, plus which, plus the manual
             // override. Public stream data, ungated, so the TUI / modules can
             // render liveness.
+            //
+            // Lock `channel_stats` exactly once: `any_stream_live` also locks it,
+            // so calling it while the guard here is still alive would deadlock.
             let override_val = *ctx.stream_override.lock().unwrap();
-            let stats = ctx.channel_stats.lock().unwrap();
-            let live_platforms: Vec<String> = {
+            let (live, live_platforms) = {
+                let stats = ctx.channel_stats.lock().unwrap();
                 let mut v: Vec<String> = stats
                     .values()
                     .filter(|e| e.is_live)
@@ -1888,11 +1895,12 @@ async fn dispatch(
                     .collect();
                 v.sort();
                 v.dedup();
-                v
+                let live = override_val.unwrap_or(!v.is_empty());
+                (live, v)
             };
             QueryOutcome::success(
                 serde_json::json!({
-                    "live": any_stream_live(ctx.channel_stats, ctx.stream_override),
+                    "live": live,
                     "manual_override": override_val,
                     "platforms": live_platforms,
                 })
