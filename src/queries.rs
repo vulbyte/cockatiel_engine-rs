@@ -849,6 +849,17 @@ fn current_autostart(discovered: &crate::module_manager::DiscoveredModule) -> bo
         .unwrap_or(discovered.manifest.autostart)
 }
 
+/// The module's CURRENT `live_only` flag, re-read from disk exactly like
+/// [`current_autostart`] so a TUI toggle is reflected on the next poll.
+fn current_live_only(discovered: &crate::module_manager::DiscoveredModule) -> bool {
+    let path = discovered.directory.join("cockatiel_module_info.json");
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|data| serde_json::from_str::<serde_json::Value>(&data).ok())
+        .and_then(|m| m.get("live_only").and_then(|v| v.as_bool()))
+        .unwrap_or(discovered.manifest.live_only)
+}
+
 /// Build the `module_list` JSON row for a module found on disk.
 ///
 /// Kept as a pure helper so the manifest `version` and cached `git_commit`
@@ -874,6 +885,7 @@ fn discovered_module_entry(
         "position": "unknown",
         "priority": null,
         "autostart": current_autostart(discovered),
+        "live_only": current_live_only(discovered),
         "price": price,
         "min_rank": min_rank,
         "authority": authority,
