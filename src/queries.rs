@@ -1266,10 +1266,17 @@ pub(crate) fn start_module(
     // The module must reach this engine over WSS and resolve its own data dir,
     // so the engine injects the TLS cert and the data-root paths it owns. The
     // child also inherits the engine's environment (rank chart, module paths).
+    //
+    // The cert path MUST be absolute: `cert_path()` is relative to the engine's
+    // cwd, and the module runs from its own data dir where that relative path
+    // does not exist.
+    let tls_cert = crate::tls::cert_path()
+        .canonicalize()
+        .unwrap_or_else(|_| crate::tls::cert_path());
     let env: Vec<(String, String)> = vec![
         (
             "COCKATIEL_TLS_CERT".to_string(),
-            crate::tls::cert_path().to_string_lossy().to_string(),
+            tls_cert.to_string_lossy().to_string(),
         ),
         (
             "COCKATIEL_DATA_DIR".to_string(),
