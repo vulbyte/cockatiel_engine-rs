@@ -1189,6 +1189,7 @@ fn module_lifecycle(
     supervisor: &crate::SharedSupervisor,
     config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
     discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
+    ui_state: &std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
     action: ModuleAction,
     sql: &str,
 ) -> QueryOutcome {
@@ -1206,9 +1207,11 @@ fn module_lifecycle(
         );
     }
 
-    match start_module(supervisor, config_state, discovered_registry, &name) {
-        Ok(()) => QueryOutcome::success(
-            serde_json::json!({ "name": name, "started": true }).to_string().into_bytes(),
+    match start_module(supervisor, config_state, discovered_registry, ui_state, &name) {
+        Ok(building) => QueryOutcome::success(
+            serde_json::json!({ "name": name, "started": true, "building": building })
+                .to_string()
+                .into_bytes(),
         ),
         Err(e) => QueryOutcome::denied(format!("failed to start module {name}: {e}")),
     }
@@ -1222,8 +1225,9 @@ pub(crate) fn start_module(
     supervisor: &crate::SharedSupervisor,
     config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
     discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
+    ui_state: &std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
     name: &str,
-) -> Result<(), String> {
+) -> Result<bool, String> {
     let (manifest, directory) = {
         let registry = discovered_registry.lock().unwrap();
         match registry.get(name) {
@@ -1249,6 +1253,16 @@ pub(crate) fn start_module(
         pin,
     );
 
+    // Tell the operator what is happening: a from-source launch compiles (a
+    // `cargo run`) and can take minutes, so a module stuck on "building" is
+    // working, not broken.
+    if launch.building {
+        log_event_broadcast(
+            ui_state,
+            format!("[supervision] building {name} from source — this can take a while"),
+        );
+    }
+
     // The module must reach this engine over WSS and resolve its own data dir,
     // so the engine injects the TLS cert and the data-root paths it owns. The
     // child also inherits the engine's environment (rank chart, module paths).
@@ -1270,7 +1284,8 @@ pub(crate) fn start_module(
     supervisor
         .lock()
         .unwrap()
-        .start(name, &launch.cmd, &launch.args, Some(pin), Some(&launch.cwd), &env)
+        .start(name, &launch.cmd, &launch.args, Some(pin), Some(&launch.cwd), &env)?;
+    Ok(launch.building)
 }
 
 /// Stop (and reap) a module child. Returns `true` when a child was present.
@@ -1395,6 +1410,16 @@ async fn dispatch(
             // registered (persisted modules.json) + live sessions.
             let mut entries: HashMap<String, serde_json::Value> = HashMap::new();
 
+            // Which modules have a LIVE connection right now. A module whose
+            // child the engine spawned but which has not connected yet is
+            // "building" (a `cargo run` compile) — surfaced so the TUI does not
+            // show it as plain "offline" while it is mid-build.
+            let live_names: std::collections::HashSet<String> = sessions
+                .iter()
+                .filter(|s| s.shutdown_at.is_none())
+                .map(|s| s.module_name.clone())
+                .collect();
+
             // 1. Discovered modules — what the engine can find on disk
             // `credential_values` contains `.env` secrets; only the
             // TUI control surface and term-chat (OAuth login) may see
@@ -1410,19 +1435,19 @@ async fn dispatch(
                 } else {
                     std::collections::HashMap::new()
                 };
-                entries.insert(
-                    name.clone(),
-                    discovered_module_entry(
-                        name,
-                        discovered,
-                        price,
-                        min_rank,
-                        authority,
-                        module_timings.get(name.as_str()).copied(),
-                        exposed_values,
-                        config_complete,
-                    ),
+                let mut entry = discovered_module_entry(
+                    name,
+                    discovered,
+                    price,
+                    min_rank,
+                    authority,
+                    module_timings.get(name.as_str()).copied(),
+                    exposed_values,
+                    config_complete,
                 );
+                entry["building"] =
+                    serde_json::json!(module_running(supervisor, name) && !live_names.contains(name));
+                entries.insert(name.clone(), entry);
             }
 
             // 2. Registered modules — persisted knowledge from modules.json
@@ -1919,16 +1944,17 @@ async fn dispatch(
         }
         QueryRoute::ModuleStart => {
             // The control surface asks the engine to launch a module child.
-            module_lifecycle(supervisor, config_state, discovered_registry, ModuleAction::Start, sql)
+            module_lifecycle(supervisor, config_state, discovered_registry, ui_state, ModuleAction::Start, sql)
         }
         QueryRoute::ModuleStop => {
-            module_lifecycle(supervisor, config_state, discovered_registry, ModuleAction::Stop, sql)
+            module_lifecycle(supervisor, config_state, discovered_registry, ui_state, ModuleAction::Stop, sql)
         }
         QueryRoute::ModuleRestart => {
             module_lifecycle(
                 supervisor,
                 config_state,
                 discovered_registry,
+                ui_state,
                 ModuleAction::Restart,
                 sql,
             )

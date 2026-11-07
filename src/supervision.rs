@@ -31,6 +31,10 @@ pub struct ResolvedLaunch {
     pub cmd: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
+    /// True when the launch compiles from source (`cargo run --release`) rather
+    /// than running a prebuilt binary — i.e. the module will take a while to
+    /// connect. Surfaced to the TUI as "building".
+    pub building: bool,
 }
 
 /// The current OS key used in a manifest's `binary` map.
@@ -74,6 +78,7 @@ pub fn resolve_launch(
             cmd: parts.remove(0),
             args: parts,
             cwd: data_dir.to_path_buf(),
+            building: false,
         };
     }
 
@@ -82,6 +87,7 @@ pub fn resolve_launch(
         cmd: parts.remove(0),
         args: parts,
         cwd: directory.to_path_buf(),
+        building: true,
     }
 }
 

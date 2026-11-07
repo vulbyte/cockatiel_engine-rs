@@ -2787,8 +2787,8 @@ cockatiel
             };
             for (name, autostart, live_only) in boot {
                 if autostart && !live_only {
-                    match queries::start_module(&supervisor, &config_state, &discovered_registry, &name) {
-                        Ok(()) => log_event_broadcast(&ui_state, format!("[supervision] autostarted {name}")),
+                    match queries::start_module(&supervisor, &config_state, &discovered_registry, &ui_state, &name) {
+                        Ok(_) => log_event_broadcast(&ui_state, format!("[supervision] autostarted {name}")),
                         Err(e) => log_event_broadcast(&ui_state, format!("[supervision] autostart {name} failed: {e}")),
                     }
                 }
@@ -2806,8 +2806,8 @@ cockatiel
                 for name in live_only {
                     let running = queries::module_running(&supervisor, &name);
                     if any_live && !running {
-                        match queries::start_module(&supervisor, &config_state, &discovered_registry, &name) {
-                            Ok(()) => log_event_broadcast(&ui_state, format!("[supervision] stream live → started {name}")),
+                        match queries::start_module(&supervisor, &config_state, &discovered_registry, &ui_state, &name) {
+                            Ok(_) => log_event_broadcast(&ui_state, format!("[supervision] stream live → started {name}")),
                             Err(e) => log_event_broadcast(&ui_state, format!("[supervision] start {name} failed: {e}")),
                         }
                     } else if !any_live && running {
