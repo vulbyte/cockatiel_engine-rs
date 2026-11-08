@@ -65,6 +65,7 @@ pub fn resolve_launch(
     ip: &str,
     port: u16,
     pin: u32,
+    global_emulator: Option<&str>,
 ) -> ResolvedLaunch {
     let binary = manifest
         .binary_route(os_key(), arch_key())
@@ -93,7 +94,15 @@ pub fn resolve_launch(
     // A `terminal: true` module (a TUI such as term-chat) needs a real TTY, so
     // it is launched inside a terminal window instead of as a headless child.
     if manifest.terminal
-        && let Some((tcmd, targs)) = terminal_launch(&manifest.name, &cmd, &args, &cwd)
+        && let Some((tcmd, targs)) = terminal_launch(
+            &manifest.name,
+            &cmd,
+            &args,
+            &cwd,
+            read_terminal_emulator_from(data_dir)
+                .as_deref()
+                .or(global_emulator),
+        )
     {
         return ResolvedLaunch {
             cmd: tcmd,
@@ -112,20 +121,38 @@ pub fn resolve_launch(
     }
 }
 
+/// A terminal module's own `terminal_emulator` setting, read from its data-dir
+/// `config.json` under `module_specific`. `None` when absent/empty, so the
+/// caller falls back to the OS default terminal.
+fn read_terminal_emulator_from(data_dir: &Path) -> Option<String> {
+    let content = std::fs::read_to_string(data_dir.join("config.json")).ok()?;
+    let config: serde_json::Value = serde_json::from_str(&content).ok()?;
+    config
+        .get("module_specific")
+        .and_then(|v| v.get("terminal_emulator"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
 /// Wrap `cmd args...` in a terminal window so a `terminal: true` module gets a
-/// real TTY. Returns the replacement `(cmd, args)`, or `None` when the platform
-/// has no supported default terminal.
+/// real TTY, using the configured emulator (or the OS default). Returns the
+/// replacement `(cmd, args)`, or `None` when the platform has no terminal.
 fn terminal_launch(
     name: &str,
     cmd: &str,
     args: &[String],
     cwd: &Path,
+    emulator: Option<&str>,
 ) -> Option<(String, Vec<String>)> {
     #[cfg(target_os = "macos")]
     {
-        // Write a `.command` script and `open` it: Terminal.app runs the script
-        // (and the module inside it) with a real TTY. A file avoids the shell
-        // quoting that embedding the command in an AppleScript string would need.
+        // Write a `.command` script and `open -a <emulator>` it: the emulator
+        // runs the script (and the module inside it) with a real TTY. A file
+        // avoids the shell quoting that embedding the command in an AppleScript
+        // string would need.
+        let emu = emulator.filter(|s| !s.trim().is_empty()).unwrap_or("Terminal");
         let mut script = format!("cd {}\nexec {}", shell_quote(&cwd.to_string_lossy()), shell_quote(cmd));
         for a in args {
             script.push(' ');
@@ -139,7 +166,14 @@ fn terminal_launch(
         ));
         if std::fs::write(&path, &script).is_ok() {
             let _ = Command::new("chmod").args(["+x"]).arg(&path).status();
-            return Some(("open".to_string(), vec![path.to_string_lossy().to_string()]));
+            return Some((
+                "open".to_string(),
+                vec![
+                    "-a".to_string(),
+                    emu.to_string(),
+                    path.to_string_lossy().to_string(),
+                ],
+            ));
         }
         return None;
     }
@@ -150,7 +184,18 @@ fn terminal_launch(
             script.push(' ');
             script.push_str(&shell_quote(a));
         }
-        return Some(("x-terminal-emulator".to_string(), vec!["-e".to_string(), script]));
+        // A configured emulator (an executable name) uses its own arg
+        // convention; otherwise fall back to the freedesktop default.
+        if let Some(emu) = emulator.filter(|s| !s.trim().is_empty()) {
+            let (bin, args_conv) = linux_emulator_invocation(emu);
+            let mut argv: Vec<String> = args_conv.iter().map(|s| s.to_string()).collect();
+            argv.push(script);
+            return Some((bin.to_string(), argv));
+        }
+        return Some((
+            "x-terminal-emulator".to_string(),
+            vec!["-e".to_string(), script],
+        ));
     }
     #[cfg(target_os = "windows")]
     {
@@ -166,6 +211,21 @@ fn terminal_launch(
     }
     #[allow(unreachable_code)]
     None
+}
+
+/// The executable + argument convention a named Linux terminal emulator uses to
+/// run a command line in a new window. Falls back to `-e sh -c` for anything not
+/// listed.
+#[cfg(target_os = "linux")]
+fn linux_emulator_invocation(emu: &str) -> (&str, &'static [&'static str]) {
+    match emu {
+        "gnome-terminal" => ("gnome-terminal", &["--", "sh", "-c"]),
+        "wezterm" => ("wezterm", &["start", "--", "sh", "-c"]),
+        "kitty" => ("kitty", &["sh", "-c"]),
+        "foot" => ("foot", &["sh", "-c"]),
+        "st" => ("st", &["-e", "sh", "-c"]),
+        _ => (emu, &["-e", "sh", "-c"]),
+    }
 }
 
 /// POSIX single-quote shell escaping: the value sits between literal single
@@ -520,14 +580,14 @@ mod tests {
         .unwrap();
 
         // The binary exists for this OS/arch → run it directly from the data dir.
-        let launch = resolve_launch(&m, &dir, &data, DEFAULT_IP, 9734, 7);
+        let launch = resolve_launch(&m, &dir, &data, DEFAULT_IP, 9734, 7, None);
         assert_eq!(launch.cmd, bin.to_string_lossy());
         assert!(!launch.args.iter().any(|a| a == "--"), "no `--` separator for a binary launch");
         assert_eq!(launch.cwd, data);
 
         // Delete the binary → fall back to `cargo run --release` from the install dir.
         std::fs::remove_file(&bin).unwrap();
-        let launch = resolve_launch(&m, &dir, &data, DEFAULT_IP, 9734, 7);
+        let launch = resolve_launch(&m, &dir, &data, DEFAULT_IP, 9734, 7, None);
         assert_eq!(launch.cmd, "cargo");
         assert!(launch.args.iter().any(|a| a == "--"));
         assert_eq!(launch.cwd, dir);

@@ -1207,7 +1207,17 @@ fn module_lifecycle(
         );
     }
 
-    match start_module(supervisor, config_state, discovered_registry, ui_state, &name) {
+    // A control surface may pass a preferred terminal emulator for
+    // `terminal: true` modules; the module's own config still wins.
+    let terminal_emulator = lifecycle_terminal_emulator(sql);
+    match start_module(
+        supervisor,
+        config_state,
+        discovered_registry,
+        ui_state,
+        &name,
+        terminal_emulator.as_deref(),
+    ) {
         Ok(building) => QueryOutcome::success(
             serde_json::json!({ "name": name, "started": true, "building": building })
                 .to_string()
@@ -1215,6 +1225,15 @@ fn module_lifecycle(
         ),
         Err(e) => QueryOutcome::denied(format!("failed to start module {name}: {e}")),
     }
+}
+
+/// Extract an optional `terminal_emulator` from a lifecycle payload.
+fn lifecycle_terminal_emulator(sql: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(sql)
+        .ok()
+        .and_then(|v| v.get("terminal_emulator").cloned())
+        .and_then(|v| v.as_str().map(str::trim).map(str::to_string))
+        .filter(|s| !s.is_empty())
 }
 
 /// Launch a module child through the engine's process table, resolving the
@@ -1227,6 +1246,7 @@ pub(crate) fn start_module(
     discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
     ui_state: &std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
     name: &str,
+    terminal_emulator: Option<&str>,
 ) -> Result<bool, String> {
     let (manifest, directory) = {
         let registry = discovered_registry.lock().unwrap();
@@ -1251,6 +1271,7 @@ pub(crate) fn start_module(
         crate::supervision::DEFAULT_IP,
         port,
         pin,
+        terminal_emulator,
     );
 
     // Tell the operator what is happening: a from-source launch compiles (a
