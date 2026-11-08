@@ -99,6 +99,8 @@ pub fn resolve_launch(
             &cmd,
             &args,
             &cwd,
+            data_dir,
+            pin,
             read_terminal_emulator_from(data_dir)
                 .as_deref()
                 .or(global_emulator),
@@ -144,21 +146,21 @@ fn terminal_launch(
     cmd: &str,
     args: &[String],
     cwd: &Path,
+    data_dir: &Path,
+    pin: u32,
     emulator: Option<&str>,
 ) -> Option<(String, Vec<String>)> {
     #[cfg(target_os = "macos")]
     {
         // Write a `.command` script and `open -a <emulator>` it: the emulator
-        // runs the script (and the module inside it) with a real TTY. A file
-        // avoids the shell quoting that embedding the command in an AppleScript
-        // string would need.
+        // runs the script (and the module inside it) with a real TTY.
+        //
+        // `open` launches the emulator through LaunchServices, which does NOT
+        // inherit the engine's environment — so the module's connection env
+        // (TLS cert, data dir, PIN) is exported inside the script instead, or
+        // the module would dial the WSS engine over plain ws:// and fail.
         let emu = emulator.filter(|s| !s.trim().is_empty()).unwrap_or("Terminal");
-        let mut script = format!("cd {}\nexec {}", shell_quote(&cwd.to_string_lossy()), shell_quote(cmd));
-        for a in args {
-            script.push(' ');
-            script.push_str(&shell_quote(a));
-        }
-        script.push('\n');
+        let script = terminal_script(cmd, args, cwd, data_dir, pin);
         let path = std::env::temp_dir().join(format!(
             "cockatiel-{}-{}.command",
             name,
@@ -179,6 +181,8 @@ fn terminal_launch(
     }
     #[cfg(target_os = "linux")]
     {
+        // A Linux emulator is spawned directly (not through a service), so the
+        // engine's environment is inherited; only the command line is needed.
         let mut script = format!("cd {} && exec {}", shell_quote(&cwd.to_string_lossy()), shell_quote(cmd));
         for a in args {
             script.push(' ');
@@ -211,6 +215,40 @@ fn terminal_launch(
     }
     #[allow(unreachable_code)]
     None
+}
+
+/// Build the shell script a macOS terminal runs: a shebang, the module's
+/// connection environment (exported, since `open` does not inherit the engine's
+/// env), then `cd` into the module and `exec` the resolved command.
+#[cfg(target_os = "macos")]
+fn terminal_script(cmd: &str, args: &[String], cwd: &Path, data_dir: &Path, pin: u32) -> String {
+    // The cert must be ABSOLUTE: the module runs from its own cwd, where the
+    // engine's relative `tls/cockatiel-cert.pem` does not exist.
+    let cert = crate::tls::cert_path()
+        .canonicalize()
+        .unwrap_or_else(|_| crate::tls::cert_path());
+    let mut script = String::from("#!/bin/bash\n");
+    script.push_str(&format!(
+        "export COCKATIEL_TLS_CERT={}\n",
+        shell_quote(&cert.to_string_lossy())
+    ));
+    script.push_str(&format!(
+        "export COCKATIEL_DATA_DIR={}\n",
+        shell_quote(&crate::module_paths::data_root().to_string_lossy())
+    ));
+    script.push_str(&format!(
+        "export COCKATIEL_MODULE_DATA_DIR={}\n",
+        shell_quote(&data_dir.to_string_lossy())
+    ));
+    script.push_str(&format!("export COCKATIEL_PIN={}\n", pin));
+    script.push_str(&format!("cd {}\n", shell_quote(&cwd.to_string_lossy())));
+    script.push_str(&format!("exec {}", shell_quote(cmd)));
+    for a in args {
+        script.push(' ');
+        script.push_str(&shell_quote(a));
+    }
+    script.push('\n');
+    script
 }
 
 /// The executable + argument convention a named Linux terminal emulator uses to
@@ -657,6 +695,25 @@ mod tests {
         assert_eq!(shell_quote("foo"), "'foo'");
         assert_eq!(shell_quote("it's"), "'it'\\''s'");
         assert_eq!(shell_quote("a b"), "'a b'");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn terminal_script_exports_the_connection_env() {
+        let script = terminal_script(
+            "foo",
+            &["--bar".to_string()],
+            std::path::Path::new("/tmp"),
+            std::path::Path::new("/tmp/mod"),
+            42,
+        );
+        assert!(script.starts_with("#!/bin/bash\n"), "{script}");
+        assert!(script.contains("export COCKATIEL_TLS_CERT="), "{script}");
+        assert!(script.contains("export COCKATIEL_DATA_DIR="), "{script}");
+        assert!(script.contains("export COCKATIEL_MODULE_DATA_DIR="), "{script}");
+        assert!(script.contains("export COCKATIEL_PIN=42\n"), "{script}");
+        assert!(script.contains("cd '/tmp'\n"), "{script}");
+        assert!(script.contains("exec 'foo' '--bar'\n"), "{script}");
     }
 
     #[test]
