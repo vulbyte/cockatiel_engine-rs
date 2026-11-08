@@ -123,19 +123,36 @@ pub fn resolve_launch(
     }
 }
 
-/// A terminal module's own `terminal_emulator` setting, read from its data-dir
-/// `config.json` under `module_specific`. `None` when absent/empty, so the
-/// caller falls back to the OS default terminal.
+/// A terminal module's configured emulator, read from its data-dir `config.json`.
+/// Resolution: the `module_specific.terminal_emulator` string wins; when empty,
+/// the first ENABLED name in `module_specific.terminal_emulators` is used (so a
+/// toggle map like `{cool-retro-term: true, Terminal: false}` still resolves).
+/// `None` when nothing is set/enabled, so the caller falls back to the global
+/// or OS default.
 fn read_terminal_emulator_from(data_dir: &Path) -> Option<String> {
     let content = std::fs::read_to_string(data_dir.join("config.json")).ok()?;
     let config: serde_json::Value = serde_json::from_str(&content).ok()?;
-    config
-        .get("module_specific")
+    let module_specific = config.get("module_specific");
+
+    if let Some(s) = module_specific
         .and_then(|v| v.get("terminal_emulator"))
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    {
+        return Some(s.to_string());
+    }
+
+    let toggles = module_specific
+        .and_then(|v| v.get("terminal_emulators"))
+        .and_then(|v| v.as_object())?;
+    let mut enabled: Vec<String> = toggles
+        .iter()
+        .filter(|(_, v)| v.as_bool() == Some(true))
+        .map(|(k, _)| k.clone())
+        .collect();
+    enabled.sort();
+    enabled.first().cloned()
 }
 
 /// Wrap `cmd args...` in a terminal window so a `terminal: true` module gets a
@@ -152,15 +169,26 @@ fn terminal_launch(
 ) -> Option<(String, Vec<String>)> {
     #[cfg(target_os = "macos")]
     {
-        // Write a `.command` script and `open -a <emulator>` it: the emulator
-        // runs the script (and the module inside it) with a real TTY.
-        //
         // `open` launches the emulator through LaunchServices, which does NOT
         // inherit the engine's environment — so the module's connection env
-        // (TLS cert, data dir, PIN) is exported inside the script instead, or
-        // the module would dial the WSS engine over plain ws:// and fail.
+        // (TLS cert, data dir, PIN) is exported inside the command line.
         let emu = emulator.filter(|s| !s.trim().is_empty()).unwrap_or("Terminal");
-        let script = terminal_script(cmd, args, cwd, data_dir, pin);
+        let command_line = terminal_command_line(cmd, args, cwd, data_dir, pin);
+
+        // Terminal.app runs a `.command` file; every other emulator is launched
+        // by its own binary (`open -a <emu> <script>` does not reliably run the
+        // script in cool-retro-term / WezTerm / kitty).
+        if !is_terminal_app(emu)
+            && let Some(binary) = macos_resolve_binary(emu)
+        {
+            let mut argv = macos_launch_args(emu);
+            argv.push(command_line);
+            return Some((binary, argv));
+        }
+
+        // Terminal.app, or an emulator we could not resolve to a binary: write
+        // the command to a `.command` file and `open` it.
+        let script = format!("#!/bin/bash\n{}\n", command_line);
         let path = std::env::temp_dir().join(format!(
             "cockatiel-{}-{}.command",
             name,
@@ -217,38 +245,126 @@ fn terminal_launch(
     None
 }
 
-/// Build the shell script a macOS terminal runs: a shebang, the module's
-/// connection environment (exported, since `open` does not inherit the engine's
-/// env), then `cd` into the module and `exec` the resolved command.
+/// Build a single-line shell command that exports the module's connection env
+/// (`open` does not inherit the engine's env), then `cd`s into the module and
+/// `exec`s the resolved command. Used both by Terminal.app (wrapped in a
+/// `.command` file) and by a directly-launched emulator binary (`-e sh -c`).
 #[cfg(target_os = "macos")]
-fn terminal_script(cmd: &str, args: &[String], cwd: &Path, data_dir: &Path, pin: u32) -> String {
+fn terminal_command_line(cmd: &str, args: &[String], cwd: &Path, data_dir: &Path, pin: u32) -> String {
     // The cert must be ABSOLUTE: the module runs from its own cwd, where the
     // engine's relative `tls/cockatiel-cert.pem` does not exist.
     let cert = crate::tls::cert_path()
         .canonicalize()
         .unwrap_or_else(|_| crate::tls::cert_path());
-    let mut script = String::from("#!/bin/bash\n");
-    script.push_str(&format!(
-        "export COCKATIEL_TLS_CERT={}\n",
+    let mut line = String::new();
+    line.push_str(&format!(
+        "export COCKATIEL_TLS_CERT={};",
         shell_quote(&cert.to_string_lossy())
     ));
-    script.push_str(&format!(
-        "export COCKATIEL_DATA_DIR={}\n",
+    line.push_str(&format!(
+        "export COCKATIEL_DATA_DIR={};",
         shell_quote(&crate::module_paths::data_root().to_string_lossy())
     ));
-    script.push_str(&format!(
-        "export COCKATIEL_MODULE_DATA_DIR={}\n",
+    line.push_str(&format!(
+        "export COCKATIEL_MODULE_DATA_DIR={};",
         shell_quote(&data_dir.to_string_lossy())
     ));
-    script.push_str(&format!("export COCKATIEL_PIN={}\n", pin));
-    script.push_str(&format!("cd {}\n", shell_quote(&cwd.to_string_lossy())));
-    script.push_str(&format!("exec {}", shell_quote(cmd)));
+    line.push_str(&format!("export COCKATIEL_PIN={};", pin));
+    line.push_str(&format!("cd {} && exec {}", shell_quote(&cwd.to_string_lossy()), shell_quote(cmd)));
     for a in args {
-        script.push(' ');
-        script.push_str(&shell_quote(a));
+        line.push(' ');
+        line.push_str(&shell_quote(a));
     }
-    script.push('\n');
-    script
+    line
+}
+
+/// True when `emu` names the macOS default Terminal.app (whose bundle id is
+/// `com.apple.Terminal`). Terminal is the one emulator launched via `open` +
+/// `.command`; everything else is launched by its own binary.
+#[cfg(target_os = "macos")]
+fn is_terminal_app(emu: &str) -> bool {
+    let e = emu.trim().to_ascii_lowercase();
+    e == "terminal" || e == "terminal.app" || e == "com.apple.terminal"
+}
+
+/// Resolve a configured emulator name to the executable inside its `.app`
+/// bundle, searching the user and system Applications dirs. The name may be an
+/// app stem ("cool-retro-term"), a bundle name ("cool-retro-term.app"), or a
+/// fuzzy partial. Returns the binary path, or `None` when nothing matches.
+#[cfg(target_os = "macos")]
+fn macos_resolve_binary(emu: &str) -> Option<String> {
+    let query = emu
+        .trim()
+        .strip_suffix(".app")
+        .or_else(|| emu.trim().strip_suffix(".APP"))
+        .unwrap_or(emu.trim())
+        .to_ascii_lowercase();
+    if query.is_empty() {
+        return None;
+    }
+
+    let mut dirs = Vec::new();
+    if let Ok(home) = std::env::var("HOME") {
+        dirs.push(std::path::PathBuf::from(home).join("Applications"));
+    }
+    dirs.push(std::path::PathBuf::from("/Applications"));
+    dirs.push(std::path::PathBuf::from("/System/Applications"));
+    dirs.push(std::path::PathBuf::from("/System/Applications/Utilities"));
+
+    let mut best: Option<(usize, std::path::PathBuf)> = None;
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else { continue };
+            if !name.to_ascii_lowercase().ends_with(".app") {
+                continue;
+            }
+            let stem = name
+                .strip_suffix(".app")
+                .or_else(|| name.strip_suffix(".APP"))
+                .unwrap_or(name)
+                .to_ascii_lowercase();
+            // Exact stem beats a substring; a substring beats no match.
+            let score = if stem == query {
+                2
+            } else if stem.contains(&query) || query.contains(&stem) {
+                1
+            } else {
+                0
+            };
+            if score == 0 {
+                continue;
+            }
+            if best.as_ref().map(|(s, _)| score > *s).unwrap_or(true) {
+                best = Some((score, path));
+            }
+        }
+    }
+
+    let bundle = best?.1;
+    let macos = bundle.join("Contents").join("MacOS");
+    for entry in std::fs::read_dir(&macos).ok()?.flatten() {
+        if entry.path().is_file() {
+            return Some(entry.path().to_string_lossy().to_string());
+        }
+    }
+    None
+}
+
+/// The CLI argument convention a macOS emulator binary uses to run a command
+/// line in a new window. WezTerm and kitty have their own; everything else
+/// (cool-retro-term and most xterm-style emulators) uses `-e sh -c`.
+#[cfg(target_os = "macos")]
+fn macos_launch_args(emu: &str) -> Vec<String> {
+    let e = emu.to_ascii_lowercase();
+    if e.contains("wezterm") {
+        vec!["start".into(), "--".into(), "sh".into(), "-c".into()]
+    } else if e.contains("kitty") {
+        vec!["--hold".into(), "sh".into(), "-c".into()]
+    } else {
+        vec!["-e".into(), "sh".into(), "-c".into()]
+    }
 }
 
 /// The executable + argument convention a named Linux terminal emulator uses to
@@ -699,21 +815,19 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
-    fn terminal_script_exports_the_connection_env() {
-        let script = terminal_script(
+    fn terminal_command_line_exports_the_connection_env() {
+        let line = terminal_command_line(
             "foo",
             &["--bar".to_string()],
             std::path::Path::new("/tmp"),
             std::path::Path::new("/tmp/mod"),
             42,
         );
-        assert!(script.starts_with("#!/bin/bash\n"), "{script}");
-        assert!(script.contains("export COCKATIEL_TLS_CERT="), "{script}");
-        assert!(script.contains("export COCKATIEL_DATA_DIR="), "{script}");
-        assert!(script.contains("export COCKATIEL_MODULE_DATA_DIR="), "{script}");
-        assert!(script.contains("export COCKATIEL_PIN=42\n"), "{script}");
-        assert!(script.contains("cd '/tmp'\n"), "{script}");
-        assert!(script.contains("exec 'foo' '--bar'\n"), "{script}");
+        assert!(line.contains("export COCKATIEL_TLS_CERT="), "{line}");
+        assert!(line.contains("export COCKATIEL_DATA_DIR="), "{line}");
+        assert!(line.contains("export COCKATIEL_MODULE_DATA_DIR="), "{line}");
+        assert!(line.contains("export COCKATIEL_PIN=42;"), "{line}");
+        assert!(line.contains("cd '/tmp' && exec 'foo' '--bar'"), "{line}");
     }
 
     #[test]
