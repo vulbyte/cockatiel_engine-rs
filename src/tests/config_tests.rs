@@ -4,7 +4,7 @@
 
 use crate::config::{
     Config, ConfigState, add_module_to_config, backfill_config_defaults, get_config,
-    resolve_start_paused, start_paused, update_config,
+    normalize_command_token, resolve_start_paused, start_paused, update_config,
 };
 use std::sync::{Arc, Mutex};
 
@@ -21,6 +21,7 @@ fn temp_state(
     let state = Arc::new(Mutex::new(ConfigState {
         path: path.clone(),
         last_size: content.len() as u32,
+        last_modified: None,
         config,
         pin: 0,
         jwt_secret: String::new(),
@@ -144,6 +145,90 @@ fn backfill_is_a_noop_when_all_keys_present() {
         v["prediction_creator_role"], "owner",
         "an explicit choice is never overwritten by a default"
     );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn backfill_migrates_the_old_backup_cadence_defaults() {
+    // A config written before the write-amplification fix still carries the old
+    // defaults: a 300s interval and a per-snapshot quick_check. Both must be
+    // upgraded — the interval to hourly, and the per-snapshot check off — so a
+    // grown timeline DB stops being re-copied + page-walked every five minutes.
+    let dir = std::env::temp_dir().join(format!("cockatiel-backup-migrate-{}", uuid::Uuid::new_v4()));
+    let original = r#"{
+        "timeline_database_location": "./test.db",
+        "timeline_database_backup_location": "./test-backup.db",
+        "port": 9734,
+        "timeline_backup_interval_secs": 300,
+        "timeline_integrity_check_on_backup": true
+    }"#;
+    let (state, path) = temp_state(&dir, original);
+
+    backfill_config_defaults(&state);
+
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(v["timeline_backup_interval_secs"], 3600);
+    assert_eq!(v["timeline_integrity_check_on_backup"], false);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn backfill_leaves_explicit_backup_settings_alone() {
+    // An operator who set a non-default interval, or who already opted out of
+    // the per-snapshot check, is left exactly as they were — the migration must
+    // never overwrite a deliberate choice.
+    let dir = std::env::temp_dir().join(format!("cockatiel-backup-keep-{}", uuid::Uuid::new_v4()));
+    let original = r#"{
+        "timeline_database_location": "./test.db",
+        "timeline_database_backup_location": "./test-backup.db",
+        "port": 9734,
+        "timeline_backup_interval_secs": 600,
+        "timeline_integrity_check_on_backup": false
+    }"#;
+    let (state, path) = temp_state(&dir, original);
+
+    backfill_config_defaults(&state);
+
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(v["timeline_backup_interval_secs"], 600);
+    assert_eq!(v["timeline_integrity_check_on_backup"], false);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn backup_migration_helpers_are_pinned() {
+    use crate::config::{migrated_backup_interval, migrated_backup_integrity_check};
+    // The old defaults migrate…
+    assert_eq!(migrated_backup_interval(Some(300)), Some(3600));
+    assert!(migrated_backup_integrity_check(Some(true)));
+    // …and nothing else does.
+    assert_eq!(migrated_backup_interval(Some(3600)), None);
+    assert_eq!(migrated_backup_interval(Some(600)), None);
+    assert_eq!(migrated_backup_interval(None), None);
+    assert!(!migrated_backup_integrity_check(Some(false)));
+    assert!(!migrated_backup_integrity_check(None));
+}
+
+#[test]
+fn backfill_writes_the_archive_defaults() {
+    let dir = std::env::temp_dir().join(format!("cockatiel-archive-{}", uuid::Uuid::new_v4()));
+    let (state, path) = temp_state(&dir, MINIMAL);
+
+    backfill_config_defaults(&state);
+
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(v["timeline_database_max_mb"], 100);
+    assert_eq!(v["timeline_archive_location"], "./archive/cockatiel_archive.db");
+    assert_eq!(v["timeline_archive_interval_hours"], 24);
+
+    // The in-memory Config resolves them to the same defaults.
+    let c: Config = serde_json::from_str(MINIMAL).unwrap();
+    assert_eq!(c.timeline_database_max_mb, 100);
+    assert_eq!(c.timeline_archive_location, "./archive/cockatiel_archive.db");
+    assert_eq!(c.timeline_archive_interval_hours, 24);
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -325,34 +410,29 @@ fn the_prediction_creator_role_defaults_to_mod_and_round_trips() {
     );
 }
 #[test]
-fn refresh_config_picks_up_a_same_size_rewrite_the_size_gate_would_miss() {
-    // The size gate skips a rewrite that lands on the SAME byte length — which
-    // is exactly what a TUI stage move can produce (swap two names of equal
-    // length). refresh_config must force the re-read regardless.
+fn get_config_picks_up_a_same_size_rewrite_by_mtime() {
+    // The old size gate skipped a rewrite landing on the SAME byte length — a
+    // TUI stage move can swap two names of equal length. The mtime alongside
+    // the size now catches it without an explicit refresh.
     let dir = std::env::temp_dir().join(format!("cockatiel-refresh-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.json");
-    // "aaa" vs "bbb": both length-3, so swapping them keeps the file size.
-    // The two timeline fields are required (no serde default), so include them.
     let original = r#"{"timeline_database_location":"./t.db","timeline_database_backup_location":"./t-backup.db","port":9734,"preprocessModules":[{"name":"aaa","priority":100}],"inprocessModules":[{"name":"bbb","priority":100}]}"#;
     std::fs::write(&path, original).unwrap();
-    // Build the state by hand: `temp_state` also requires `port`; this manual
-    // construction only needs what get_config touches (the ordering lists).
     let config: Config = serde_json::from_str(original).unwrap();
     let state = Arc::new(Mutex::new(ConfigState {
         path: path.clone(),
         last_size: original.len() as u32,
+        last_modified: None,
         config,
         pin: 0,
         jwt_secret: String::new(),
     }));
 
     use crate::config::get_config;
-    // First read caches size + content.
     let c1 = get_config(&state);
     assert_eq!(c1.preprocess_modules[0].name, "aaa");
 
-    // Rewrite the SAME SIZE file, swapping the two names.
     let swapped = r#"{"timeline_database_location":"./t.db","timeline_database_backup_location":"./t-backup.db","port":9734,"preprocessModules":[{"name":"bbb","priority":100}],"inprocessModules":[{"name":"aaa","priority":100}]}"#;
     assert_eq!(
         original.len(),
@@ -360,20 +440,23 @@ fn refresh_config_picks_up_a_same_size_rewrite_the_size_gate_would_miss() {
         "the swap must not change file size"
     );
     std::fs::write(&path, swapped).unwrap();
+    // Pin a distinct mtime so the test is deterministic even on a filesystem
+    // with coarse timestamp resolution.
+    let f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+    f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(2))
+        .unwrap();
 
-    // Without refresh, the size gate hides the change.
     let c2 = get_config(&state);
     assert_eq!(
-        c2.preprocess_modules[0].name, "aaa",
-        "the size gate must skip a same-size rewrite"
+        c2.preprocess_modules[0].name, "bbb",
+        "a same-size rewrite must be noticed via mtime"
     );
 
-    // With refresh, the new order is read.
+    // refresh_config still forces a re-read even when metadata is unchanged.
     crate::config::refresh_config(&state);
-    let c3 = get_config(&state);
     assert_eq!(
-        c3.preprocess_modules[0].name, "bbb",
-        "refresh_config must force the re-read"
+        get_config(&state).preprocess_modules[0].name,
+        "bbb"
     );
 
     let _ = std::fs::remove_dir_all(&dir);
@@ -564,4 +647,123 @@ fn backfill_writes_module_rescan_secs_default() {
     assert_eq!(v["module_rescan_secs"], 5);
 
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn restart_timeout_config_defaults_and_backfill() {
+    let absent: Config = serde_json::from_str(MINIMAL).unwrap();
+    assert_eq!(absent.restart_grace_ms, 200);
+    assert_eq!(absent.restart_shutdown_timeout_secs, 2);
+    assert_eq!(absent.restart_child_settle_secs, 1);
+    assert_eq!(absent.restart_early_fail_settle_secs, 2);
+    assert_eq!(absent.restart_direct_timeout_secs, 60);
+    assert_eq!(absent.restart_build_timeout_secs, 600);
+    assert_eq!(absent.restart_confirm_timeout_secs, 60);
+    assert_eq!(absent.restart_hold_secs, 120);
+
+    let dir = std::env::temp_dir().join(format!("cockatiel-restart-cfg-{}", uuid::Uuid::new_v4()));
+    let (state, path) = temp_state(&dir, MINIMAL);
+    backfill_config_defaults(&state);
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(v["restart_grace_ms"], 200);
+    assert_eq!(v["restart_shutdown_timeout_secs"], 2);
+    assert_eq!(v["restart_child_settle_secs"], 1);
+    assert_eq!(v["restart_early_fail_settle_secs"], 2);
+    assert_eq!(v["restart_direct_timeout_secs"], 60);
+    assert_eq!(v["restart_build_timeout_secs"], 600);
+    assert_eq!(v["restart_confirm_timeout_secs"], 60);
+    assert_eq!(v["restart_hold_secs"], 120);
+
+    // Explicit operator values survive backfill untouched.
+    let dir2 = std::env::temp_dir().join(format!("cockatiel-restart-cfg2-{}", uuid::Uuid::new_v4()));
+    let custom = r#"{
+        "timeline_database_location": "./test.db",
+        "timeline_database_backup_location": "./test-backup.db",
+        "port": 9734,
+        "restart_grace_ms": 0,
+        "restart_confirm_timeout_secs": 15
+    }"#;
+    let (state2, path2) = temp_state(&dir2, custom);
+    backfill_config_defaults(&state2);
+    let v2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path2).unwrap()).unwrap();
+    assert_eq!(v2["restart_grace_ms"], 0);
+    assert_eq!(v2["restart_confirm_timeout_secs"], 15);
+
+    let template = include_str!("../config.rs");
+    assert!(template.contains("\"restart_confirm_timeout_secs\": 60"));
+
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&dir2).ok();
+}
+
+
+// ── Global command token ───────────────────────────────────────────────
+
+#[test]
+fn command_token_defaults_to_bang_and_round_trips() {
+    let absent: Config = serde_json::from_str(MINIMAL).unwrap();
+    assert_eq!(absent.command_token, "!", "a missing key must default to `!`");
+
+    let custom: Config =
+        serde_json::from_str(&MINIMAL.replace('}', ",\"command_token\": \"?\"}")).unwrap();
+    assert_eq!(custom.command_token, "?");
+    let json = serde_json::to_string(&custom).unwrap();
+    assert!(json.contains("\"command_token\":\"?\""));
+    let back: Config = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.command_token, "?");
+
+    let template = include_str!("../config.rs");
+    assert!(
+        template.contains("\"command_token\": \"!\""),
+        "the generated config.json must include the global command token"
+    );
+    let default_json: Config =
+        serde_json::from_str(include_str!("../../default-config.json")).unwrap();
+    assert_eq!(default_json.command_token, "!");
+}
+
+#[test]
+fn command_token_backfills_and_preserves_explicit_value() {
+    let dir = std::env::temp_dir().join(format!("cockatiel-token-{}", uuid::Uuid::new_v4()));
+    let (state, path) = temp_state(&dir, MINIMAL);
+    backfill_config_defaults(&state);
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(v["command_token"], "!");
+
+    let dir2 = std::env::temp_dir().join(format!("cockatiel-token2-{}", uuid::Uuid::new_v4()));
+    let custom = r#"{
+        "timeline_database_location": "./test.db",
+        "timeline_database_backup_location": "./test-backup.db",
+        "port": 9734,
+        "command_token": "bot"
+    }"#;
+    let (state2, path2) = temp_state(&dir2, custom);
+    backfill_config_defaults(&state2);
+    let v2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path2).unwrap()).unwrap();
+    assert_eq!(v2["command_token"], "bot");
+
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&dir2).ok();
+}
+
+#[test]
+fn normalize_command_token_rejects_whitespace_control_and_empty() {
+    assert_eq!(normalize_command_token("!"), "!");
+    assert_eq!(normalize_command_token("?"), "?");
+    assert_eq!(normalize_command_token("bot"), "bot");
+    assert_eq!(normalize_command_token("bot!"), "bot!");
+    // Non-ASCII is accepted (unofficial support).
+    assert_eq!(normalize_command_token("§"), "§");
+    // Empty, whitespace (including surrounding), and control chars fall back.
+    for invalid in ["", " ", "! ", " !", "a b", "a\tb", "a\nb", "\u{0007}"] {
+        assert_eq!(
+            normalize_command_token(invalid),
+            "!",
+            "{invalid:?} must fall back to `!`"
+        );
+    }
 }

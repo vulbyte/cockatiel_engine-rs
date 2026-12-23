@@ -9,11 +9,13 @@ use tokio_tungstenite::{connect_async, tungstenite::protocol::Message as WsMessa
 pub use cockatiel_proto::proto;
 
 use proto::{
-    AddChannelRequest, AddUserRequest, ChannelRef, DeleteUserRequest, GetUserRequest,
-    ListUsersRequest, ListUserBansRequest, ListUserTimeoutsRequest, RatingRequest,
-    RemoveChannelRequest, ScoreRequest, SetRolesRequest, UpdateFlagsRequest, UserDbRequest,
-    UserDbResponse, UserValueDeleteRequest, UserValueListRequest, UserValueRequest,
-    user_db_request,
+    AddChannelRequest, AddUserRequest, BanUserRequest, ChannelRef, DeleteUserRequest,
+    GetAchievementStateRequest, GetUserRequest, GrantRewardsRequest, ListBannedUsersRequest,
+    ListTimeoutsRequest, ListUserBansRequest, ListUserTimeoutsRequest, ListUsersRequest,
+    RatingRequest, RecordDonationRequest, RecordStreamAttendanceRequest, RemoveChannelRequest,
+    RemoveTimeoutRequest, ScoreRequest, SetEquippedRequest, SetRolesRequest, TimeoutRecord,
+    TimeoutUserRequest, UnbanUserRequest, UpdateFlagsRequest, UserDbRequest, UserDbResponse,
+    UserValueDeleteRequest, UserValueListRequest, UserValueRequest, user_db_request,
 };
 
 /// TEMPORARY bridge keys for the global-block feature.
@@ -26,6 +28,12 @@ use proto::{
 /// user-db module's `src/main.rs`.
 pub const BLOCK_RESERVED_KEY: &str = "\u{0}__cockatiel_block__";
 pub const UNBLOCK_RESERVED_KEY: &str = "\u{0}__cockatiel_unblock__";
+
+/// Write bridge key for per-user module config. A write under this key
+/// deep-merges the JSON patch into the user's `"user_config"` object; it is
+/// never stored as a user value. MUST stay byte-identical to the constant in
+/// the user-db module's `src/main.rs` and in `src/queries.rs`.
+pub const USER_CONFIG_RESERVED_KEY: &str = "\u{0}__cockatiel_user_config__";
 
 /// Convenience result for a module-price deduction: the user's updated record,
 /// or an "insufficient funds / user missing" marker.
@@ -167,7 +175,7 @@ impl UserDbClient {
     }
 
     /// Score-only adjustment: changes `score` by `delta` WITHOUT incrementing
-    /// the commendations/reprimands counters and WITHOUT the rating cooldown.
+    /// the merits/demerits counters and WITHOUT the rating cooldown.
     /// Used by the automated scorer so real configured deltas apply without
     /// corrupting the human-rating counters.
     pub async fn adjust_score_only(
@@ -213,7 +221,7 @@ impl UserDbClient {
         .await
     }
 
-    /// A user's rating history (commendations + reprimands with giver, date and
+    /// A user's rating history (merits + demerits with giver, date and
     /// reason). Returns everything on record.
     pub async fn get_rating_history(
         &self,
@@ -265,14 +273,118 @@ impl UserDbClient {
         Ok(resp.timeouts)
     }
 
-    /// Commend or reprimand a user (chat-command ratings). The user-db
-    /// enforces the 24h reprimand cooldown atomically; a denial comes back
+    /// Ban a user (canonical `user_bans` record).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn ban_user(
+        &self,
+        uuid7: &str,
+        issuer_uuid7: &str,
+        reason: &str,
+        platform: &str,
+        channel_id: &str,
+        handle: &str,
+        source: &str,
+        timeline_event_id: &str,
+        correlation_id: &str,
+    ) -> Result<UserDbResponse, String> {
+        self.request(user_db_request::Op::BanUser(BanUserRequest {
+            user_uuid7: uuid7.to_string(),
+            issuer_uuid7: issuer_uuid7.to_string(),
+            reason: reason.to_string(),
+            platform: platform.to_string(),
+            channel_id: channel_id.to_string(),
+            handle: handle.to_string(),
+            source: source.to_string(),
+            timeline_event_id: timeline_event_id.to_string(),
+            correlation_id: correlation_id.to_string(),
+        }))
+        .await
+    }
+
+    /// Lift a ban (or all active bans when `ban_id` is empty).
+    pub async fn unban_user(
+        &self,
+        uuid7: &str,
+        issuer_uuid7: &str,
+        ban_id: &str,
+    ) -> Result<UserDbResponse, String> {
+        self.request(user_db_request::Op::UnbanUser(UnbanUserRequest {
+            user_uuid7: uuid7.to_string(),
+            issuer_uuid7: issuer_uuid7.to_string(),
+            ban_id: ban_id.to_string(),
+        }))
+        .await
+    }
+
+    /// Timeout a user (canonical `user_timeouts` record).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn timeout_user(
+        &self,
+        uuid7: &str,
+        issuer_uuid7: &str,
+        reason: &str,
+        platform: &str,
+        channel_id: &str,
+        handle: &str,
+        source: &str,
+        timeline_event_id: &str,
+        correlation_id: &str,
+        duration_secs: i32,
+    ) -> Result<UserDbResponse, String> {
+        self.request(user_db_request::Op::TimeoutUser(TimeoutUserRequest {
+            user_uuid7: uuid7.to_string(),
+            issuer_uuid7: issuer_uuid7.to_string(),
+            reason: reason.to_string(),
+            platform: platform.to_string(),
+            channel_id: channel_id.to_string(),
+            handle: handle.to_string(),
+            source: source.to_string(),
+            timeline_event_id: timeline_event_id.to_string(),
+            correlation_id: correlation_id.to_string(),
+            duration_secs,
+        }))
+        .await
+    }
+
+    /// Remove a timeout early (or all active timeouts when `timeout_id` is empty).
+    pub async fn remove_timeout(
+        &self,
+        uuid7: &str,
+        issuer_uuid7: &str,
+        timeout_id: &str,
+    ) -> Result<UserDbResponse, String> {
+        self.request(user_db_request::Op::RemoveTimeout(RemoveTimeoutRequest {
+            user_uuid7: uuid7.to_string(),
+            issuer_uuid7: issuer_uuid7.to_string(),
+            timeout_id: timeout_id.to_string(),
+        }))
+        .await
+    }
+
+    /// Every currently-banned user's canonical uuid7.
+    pub async fn list_banned_users(&self) -> Result<Vec<String>, String> {
+        let resp = self
+            .request(user_db_request::Op::ListBannedUsers(ListBannedUsersRequest {}))
+            .await?;
+        Ok(resp.banned_user_uuids)
+    }
+
+    /// Every currently-active timeout record.
+    pub async fn list_timeouts(&self) -> Result<Vec<TimeoutRecord>, String> {
+        let resp = self
+            .request(user_db_request::Op::ListTimeouts(ListTimeoutsRequest {}))
+            .await?;
+        Ok(resp.timeouts)
+    }
+
+    /// Merit or demerit a user (chat-command ratings). The user-db
+    /// enforces the 24h demerit cooldown atomically; a denial comes back
     /// with success=false + the cooldown reason.
     pub async fn rate_user(
         &self,
         giver_uuid7: &str,
         recipient_uuid7: &str,
-        is_commendation: bool,
+        is_merit: bool,
         platform: &str,
         handle: &str,
         reason: &str,
@@ -280,7 +392,7 @@ impl UserDbClient {
         self.request(user_db_request::Op::RateUser(RatingRequest {
             giver_uuid7: giver_uuid7.to_string(),
             recipient_uuid7: recipient_uuid7.to_string(),
-            is_commendation,
+            is_merit,
             platform: platform.to_string(),
             handle: handle.to_string(),
             reason: reason.to_string(),
@@ -355,6 +467,44 @@ impl UserDbClient {
     /// Reserved WriteUserValue key for the temporary username-rename bridge.
     /// Must stay byte-identical to the user-db module's constant.
     pub const SET_USERNAME_RESERVED_KEY: &'static str = "\u{0}__cockatiel_set_username__";
+
+    /// Reserved WriteUserValue key for the temporary avatar bridge.
+    pub const SET_AVATAR_RESERVED_KEY: &'static str = "\u{0}__cockatiel_set_avatar__";
+
+    /// Reserved WriteUserValue key for the temporary accent-color bridge.
+    pub const SET_ACCENT_RESERVED_KEY: &'static str = "\u{0}__cockatiel_set_accent__";
+
+    /// Reserved WriteUserValue key for the temporary primary/head-background
+    /// color bridge.
+    pub const SET_HEAD_BACKGROUND_RESERVED_KEY: &'static str =
+        "\u{0}__cockatiel_set_head_background__";
+
+    /// Set a user's avatar URL (tunnelled through `write_user_value`).
+    pub async fn set_avatar(&self, uuid7: &str, url: &str) -> Result<UserDbResponse, String> {
+        self.write_user_value(uuid7, Self::SET_AVATAR_RESERVED_KEY, url)
+            .await
+    }
+
+    /// Set a user's accent color (tunnelled through `write_user_value`).
+    pub async fn set_accent_color(
+        &self,
+        uuid7: &str,
+        color: &str,
+    ) -> Result<UserDbResponse, String> {
+        self.write_user_value(uuid7, Self::SET_ACCENT_RESERVED_KEY, color)
+            .await
+    }
+
+    /// Set a user's primary/head-background color (the `!user set color`
+    /// user-info colour; tunnelled through `write_user_value`).
+    pub async fn set_head_background_color(
+        &self,
+        uuid7: &str,
+        color: &str,
+    ) -> Result<UserDbResponse, String> {
+        self.write_user_value(uuid7, Self::SET_HEAD_BACKGROUND_RESERVED_KEY, color)
+            .await
+    }
 
     /// Rename a user (tunnelled through `write_user_value` under the reserved
     /// key until a proto `SetUsername` op exists).
@@ -435,6 +585,38 @@ impl UserDbClient {
         .await
     }
 
+    /// Read a user's per-module config object. Missing/malformed values yield
+    /// an empty object so callers can treat absent config uniformly.
+    pub async fn get_user_config(&self, uuid7: &str) -> Result<serde_json::Value, String> {
+        let resp = self.read_user_value(uuid7, "user_config").await?;
+        if !resp.success {
+            return Ok(serde_json::json!({}));
+        }
+        let raw = resp
+            .value
+            .map(|v| v.value)
+            .unwrap_or_default();
+        if raw.trim().is_empty() {
+            return Ok(serde_json::json!({}));
+        }
+        Ok(match serde_json::from_str::<serde_json::Value>(&raw) {
+            Ok(v) if v.is_object() => v,
+            _ => serde_json::json!({}),
+        })
+    }
+
+    /// Deep-merge a JSON patch into the user's per-module config through the
+    /// reserved write bridge. The response carries the merged config as
+    /// `value.value` (key `"user_config"`).
+    pub async fn update_user_config(
+        &self,
+        uuid7: &str,
+        patch_json: &str,
+    ) -> Result<UserDbResponse, String> {
+        self.write_user_value(uuid7, USER_CONFIG_RESERVED_KEY, patch_json)
+            .await
+    }
+
     pub async fn delete_user_value(
         &self,
         uuid7: &str,
@@ -455,66 +637,188 @@ impl UserDbClient {
         }))
         .await
     }
+
+    /// Atomically grant permanent achievements/unlocks (idempotent; already
+    /// granted IDs are ignored). The response carries the newly granted IDs.
+    pub async fn grant_rewards(
+        &self,
+        uuid7: &str,
+        achievement_ids: &[String],
+        unlock_ids: &[String],
+        source: &str,
+    ) -> Result<UserDbResponse, String> {
+        self.grant_rewards_with_grants(uuid7, achievement_ids, unlock_ids, &[], source)
+            .await
+    }
+
+    pub async fn grant_rewards_with_grants(
+        &self,
+        uuid7: &str,
+        achievement_ids: &[String],
+        unlock_ids: &[String],
+        unlock_grants: &[proto::UserUnlockGrant],
+        source: &str,
+    ) -> Result<UserDbResponse, String> {
+        self.request(user_db_request::Op::GrantRewards(GrantRewardsRequest {
+            uuid7: uuid7.to_string(),
+            achievement_ids: achievement_ids.to_vec(),
+            unlock_ids: unlock_ids.to_vec(),
+            unlock_grants: unlock_grants.to_vec(),
+            source: source.to_string(),
+        }))
+        .await
+    }
+
+    /// Add a donation amount already normalized to PPP spending power.
+    pub async fn record_donation_ppp(
+        &self,
+        uuid7: &str,
+        ppp_micros: i64,
+    ) -> Result<UserDbResponse, String> {
+        self.request(user_db_request::Op::RecordDonation(RecordDonationRequest {
+            uuid7: uuid7.to_string(),
+            ppp_micros,
+        }))
+        .await
+    }
+
+    /// Record that a user attended a stream (idempotent per user + stream).
+    pub async fn record_stream_attendance(
+        &self,
+        uuid7: &str,
+        stream_uuid7: &str,
+    ) -> Result<UserDbResponse, String> {
+        self.request(user_db_request::Op::RecordStreamAttendance(
+            RecordStreamAttendanceRequest {
+                uuid7: uuid7.to_string(),
+                stream_uuid7: stream_uuid7.to_string(),
+            },
+        ))
+        .await
+    }
+
+    /// Equip an unlock in a slot; an empty unlock_id clears the slot.
+    pub async fn set_equipped(
+        &self,
+        uuid7: &str,
+        slot: &str,
+        unlock_id: &str,
+    ) -> Result<UserDbResponse, String> {
+        self.request(user_db_request::Op::SetEquipped(SetEquippedRequest {
+            uuid7: uuid7.to_string(),
+            slot: slot.to_string(),
+            unlock_id: unlock_id.to_string(),
+        }))
+        .await
+    }
+
+    /// Read a user's achievements, permanent unlocks and equipped slots.
+    pub async fn get_achievement_state(
+        &self,
+        uuid7: &str,
+    ) -> Result<UserDbResponse, String> {
+        self.request(user_db_request::Op::GetAchievementState(
+            GetAchievementStateRequest {
+                uuid7: uuid7.to_string(),
+            },
+        ))
+        .await
+    }
+
+    /// Candidate users for achievements: the full user list with no platform
+    /// filter, paginated by limit/offset.
+    pub async fn list_achievement_candidates(
+        &self,
+        limit: i32,
+        offset: i32,
+    ) -> Result<UserDbResponse, String> {
+        self.list_users("", limit, offset).await
+    }
+}
+
+/// Serialize one `User` record to JSON for module queries.
+pub fn user_to_json(u: &proto::User) -> serde_json::Value {
+    serde_json::json!({
+        "uuid7": u.uuid7,
+        "username": u.username,
+        "is_sponsor": u.is_sponsor,
+        "is_moderator": u.is_moderator,
+        "is_admin": u.is_admin,
+        "is_owner": u.is_owner,
+        "score": u.score,
+        "merits": u.merits,
+        "demerits": u.demerits,
+        "channels": u.channels.iter().map(|c| {
+            serde_json::json!({
+                "platform": c.platform,
+                "channel_id": c.channel_id,
+                "handle": c.handle,
+            })
+        }).collect::<Vec<_>>(),
+        "flags": u.flags,
+        "created_at": u.created_at,
+        "updated_at": u.updated_at,
+        "total_score": u.total_score,
+        "messages_sent": u.messages_sent,
+        "rank": u.rank,
+        "head_background_color": u.head_background_color,
+        "accent_color": u.accent_color,
+        "message_animation": u.message_animation,
+        "avatar_url": u.avatar_url,
+        "donation_total_ppp_micros": u.donation_total_ppp_micros,
+        "streams_attended": u.streams_attended,
+        "achievement_count": u.achievement_count,
+        "badge_count": u.badge_count,
+        "badge_shelf": u.badge_shelf.iter().map(user_badge_to_json).collect::<Vec<_>>(),
+    })
+}
+
+/// Serialize one equipped badge-shelf entry to JSON.
+pub fn user_badge_to_json(b: &proto::UserBadge) -> serde_json::Value {
+    serde_json::json!({
+        "slot": b.slot,
+        "unlock_id": b.unlock_id,
+        "name": b.name,
+    })
+}
+
+/// Serialize one achievement grant to JSON.
+pub fn user_achievement_to_json(a: &proto::UserAchievement) -> serde_json::Value {
+    serde_json::json!({
+        "achievement_id": a.achievement_id,
+        "awarded_at": a.awarded_at,
+        "source": a.source,
+    })
+}
+
+/// Serialize one unlock to JSON.
+pub fn user_unlock_to_json(u: &proto::UserUnlock) -> serde_json::Value {
+    serde_json::json!({
+        "unlock_id": u.unlock_id,
+        "unlocked_at": u.unlocked_at,
+        "source": u.source,
+        "slot": u.slot,
+        "name": u.name,
+    })
+}
+
+/// Serialize one equipped slot to JSON.
+pub fn user_equipped_to_json(e: &proto::UserEquipped) -> serde_json::Value {
+    serde_json::json!({
+        "slot": e.slot,
+        "unlock_id": e.unlock_id,
+        "updated_at": e.updated_at,
+    })
 }
 
 /// Serialize a UserDbResponse to JSON for returning to the TUI.
 pub fn userdb_response_to_json(resp: &UserDbResponse) -> String {
-    let user = resp.user.as_ref().map(|u| {
-        serde_json::json!({
-            "uuid7": u.uuid7,
-            "username": u.username,
-            "is_sponsor": u.is_sponsor,
-            "is_moderator": u.is_moderator,
-            "is_admin": u.is_admin,
-            "is_owner": u.is_owner,
-            "score": u.score,
-            "commendations": u.commendations,
-            "reprimands": u.reprimands,
-            "channels": u.channels.iter().map(|c| {
-                serde_json::json!({
-                    "platform": c.platform,
-                    "channel_id": c.channel_id,
-                    "handle": c.handle,
-                })
-            }).collect::<Vec<_>>(),
-            "flags": u.flags,
-            "created_at": u.created_at,
-            "updated_at": u.updated_at,
-            "total_score": u.total_score,
-            "messages_sent": u.messages_sent,
-            "rank": u.rank,
-        })
-    });
+    let user = resp.user.as_ref().map(user_to_json);
     serde_json::json!({
         "success": resp.success,
         "error": resp.error,
         "user": user,
-        "users": resp.users.iter().map(|u| {
-            serde_json::json!({
-                "uuid7": u.uuid7,
-                "username": u.username,
-                "is_sponsor": u.is_sponsor,
-                "is_moderator": u.is_moderator,
-                "is_admin": u.is_admin,
-                "is_owner": u.is_owner,
-                "score": u.score,
-                "commendations": u.commendations,
-                "reprimands": u.reprimands,
-                "channels": u.channels.iter().map(|c| {
-                    serde_json::json!({
-                        "platform": c.platform,
-                        "channel_id": c.channel_id,
-                        "handle": c.handle,
-                    })
-                }).collect::<Vec<_>>(),
-                "flags": u.flags,
-                "created_at": u.created_at,
-                "updated_at": u.updated_at,
-                "total_score": u.total_score,
-                "messages_sent": u.messages_sent,
-                "rank": u.rank,
-            })
-        }).collect::<Vec<_>>(),
+        "users": resp.users.iter().map(user_to_json).collect::<Vec<_>>(),
         "message": resp.message,
         "value": resp.value.as_ref().map(|v| serde_json::json!({
             "key": v.key,
@@ -533,6 +837,24 @@ pub fn userdb_response_to_json(resp: &UserDbResponse) -> String {
             "reason": e.reason,
             "created_at": e.created_at,
         })).collect::<Vec<_>>(),
+        "achievements": resp
+            .achievements
+            .iter()
+            .map(user_achievement_to_json)
+            .collect::<Vec<_>>(),
+        "unlocks": resp
+            .unlocks
+            .iter()
+            .map(user_unlock_to_json)
+            .collect::<Vec<_>>(),
+        "equipped": resp
+            .equipped
+            .iter()
+            .map(user_equipped_to_json)
+            .collect::<Vec<_>>(),
+        "newly_granted_achievements": resp.newly_granted_achievements,
+        "newly_granted_unlocks": resp.newly_granted_unlocks,
+        "newly_recorded": resp.newly_recorded,
     })
     .to_string()
 }

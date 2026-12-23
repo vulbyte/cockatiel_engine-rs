@@ -87,7 +87,7 @@ fn every_wire_op_maps_or_is_explicitly_refused() {
         QueryOp::EngineInfo,
         QueryOp::Stats,
         QueryOp::AuditList,
-        QueryOp::ChatCommend,
+        QueryOp::ChatMerit,
         QueryOp::ChannelViewers,
         QueryOp::UserdbAdjustScore,
         QueryOp::ModBan,

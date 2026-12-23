@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::{Mutex, mpsc, oneshot};
 
 use crate::cockatiel_protobuf;
 use crate::cockatiel_protobuf::{
@@ -36,6 +37,15 @@ pub(crate) fn command_recipients(
     registry: &CommandRegistry,
     stage_modules: &[String],
 ) -> Option<Vec<String>> {
+    command_recipients_ext(parsed_command, registry, stage_modules, &[])
+}
+
+fn command_recipients_ext(
+    parsed_command: Option<&Command>,
+    registry: &CommandRegistry,
+    stage_modules: &[String],
+    extra_command_owners: &[String],
+) -> Option<Vec<String>> {
     let Some(cmd) = parsed_command else {
         // No command: every stage module that is NOT command-scoped, PLUS any
         // command-scoped module that opted to keep seeing chat
@@ -51,12 +61,22 @@ pub(crate) fn command_recipients(
         );
     };
     let mut targets: Vec<String> = Vec::new();
-    if let Some(owner) = registry.owner(&cmd.command_flag, &cmd.command_name) {
-        targets.push(owner);
+    for owner in registry.owners(&cmd.command_flag, &cmd.command_name) {
+        if stage_modules.iter().any(|m| m == &owner)
+            || extra_command_owners.iter().any(|m| m == &owner)
+        {
+            targets.push(owner);
+        }
     }
     targets.extend(registry.catch_alls());
-    // Keep only targets actually in this stage's configured list.
-    targets.retain(|name| stage_modules.iter().any(|m| m == name));
+    // Keep only targets actually in this stage's configured list (or an
+    // explicitly-allowed command-owner module such as a platform adapter).
+    targets.retain(|name| {
+        stage_modules.iter().any(|m| m == name)
+            || extra_command_owners.iter().any(|m| m == name)
+    });
+    targets.sort();
+    targets.dedup();
     Some(targets)
 }
 
@@ -142,6 +162,132 @@ pub(crate) async fn send_to_module(
         module_name, label
     );
     SendOutcome::Dropped
+}
+/// How long a caller waits for the connection writer to confirm it has
+/// written a flushed frame to the module's socket.
+pub const OUTBOUND_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
+
+/// Internal marker prefix used to carry a flush barrier through the module's
+/// existing FIFO outbound channel without changing its item type. The writer
+/// task intercepts these frames before encoding and never writes them.
+pub(crate) const FLUSH_SENTINEL_PREFIX: &str = "__cockatiel_flush__:";
+
+/// Build an internal flush sentinel. It is never serialized to a module socket.
+pub(crate) fn flush_sentinel(id: u64) -> ContainerForModule {
+    ContainerForModule {
+        version: 3,
+        auth_token: String::new(),
+        module_instance_uuid7: format!("{FLUSH_SENTINEL_PREFIX}{id}"),
+        payload: None,
+    }
+}
+
+/// Extract the flush id from a sentinel container, or `None` for a real frame.
+pub(crate) fn flush_sentinel_id(container: &ContainerForModule) -> Option<u64> {
+    if container.version != 3
+        || !container.auth_token.is_empty()
+        || container.payload.is_some()
+    {
+        return None;
+    }
+    container
+        .module_instance_uuid7
+        .strip_prefix(FLUSH_SENTINEL_PREFIX)?
+        .parse::<u64>()
+        .ok()
+}
+
+/// Complete a pending flush barrier: remove its oneshot and notify the waiter.
+pub(crate) fn complete_flush(
+    flushes: &Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    id: u64,
+) {
+    let waiter = flushes.lock().unwrap().remove(&id);
+    if let Some(waiter) = waiter {
+        let _ = waiter.send(());
+    }
+}
+
+async fn enqueue_flush_frame(
+    sender: &mpsc::Sender<ContainerForModule>,
+    container: ContainerForModule,
+    module_name: &str,
+    label: &str,
+) -> SendOutcome {
+    if sender.is_closed() {
+        return SendOutcome::NotConnected;
+    }
+    if sender.try_send(container.clone()).is_ok() {
+        return SendOutcome::Sent;
+    }
+    match tokio::time::timeout(Duration::from_millis(1000), sender.send(container)).await {
+        Ok(Ok(())) => SendOutcome::Sent,
+        Ok(Err(_)) => SendOutcome::NotConnected,
+        Err(_) => {
+            eprintln!(
+                "[engine] dropped send to '{}' ({}) — channel full >1s",
+                module_name, label
+            );
+            SendOutcome::Dropped
+        }
+    }
+}
+
+/// Send a container and wait until the module's connection writer has written
+/// it (and everything queued before it) to the socket. Uses an internal
+/// sentinel on the same FIFO channel as the flush barrier.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn send_to_module_and_flush(
+    senders: &Arc<Mutex<HashMap<String, mpsc::Sender<ContainerForModule>>>>,
+    flushes: &Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    seq: &Arc<AtomicU64>,
+    module_name: &str,
+    container: ContainerForModule,
+    label: &str,
+    timeout: Duration,
+) -> SendOutcome {
+    let sender = {
+        let senders = senders.lock().await;
+        senders.get(module_name).cloned()
+    };
+    let Some(sender) = sender else {
+        return SendOutcome::NotConnected;
+    };
+
+    let id = seq.fetch_add(1, Ordering::Relaxed);
+    let (done_tx, done_rx) = oneshot::channel();
+    flushes.lock().unwrap().insert(id, done_tx);
+
+    let outcome = enqueue_flush_frame(&sender, container, module_name, label).await;
+    if outcome != SendOutcome::Sent {
+        flushes.lock().unwrap().remove(&id);
+        return outcome;
+    }
+    let outcome = enqueue_flush_frame(&sender, flush_sentinel(id), module_name, label).await;
+    if outcome != SendOutcome::Sent {
+        flushes.lock().unwrap().remove(&id);
+        return outcome;
+    }
+
+    match tokio::time::timeout(timeout, done_rx).await {
+        Ok(Ok(())) => SendOutcome::Sent,
+        Ok(Err(_)) => {
+            flushes.lock().unwrap().remove(&id);
+            eprintln!(
+                "[engine] flush closed before write for '{}' ({})",
+                module_name, label
+            );
+            SendOutcome::NotConnected
+        }
+        Err(_) => {
+            flushes.lock().unwrap().remove(&id);
+            eprintln!(
+                "[engine] flush timed out for '{}' ({}) after {:?}",
+                module_name, label, timeout
+            );
+            SendOutcome::Dropped
+        }
+    }
 }
 
 fn uuid7_string() -> Option<String> {
@@ -643,6 +789,10 @@ pub struct PipelineConfig {
     pub pre_process_modules: Vec<String>,
     pub in_process_modules: Vec<String>,
     pub post_process_modules: Vec<String>,
+    /// Input/adapter modules are not pipeline stages, but commands they own
+    /// (e.g. `!ban` routed back to the adapter that produced the chat) are
+    /// delivered to them in the pre-process stage.
+    pub input_modules: Vec<String>,
     pub ack_timeout_ms: u32,
     pub critical_modules: Vec<String>,
 }
@@ -653,6 +803,7 @@ impl Default for PipelineConfig {
             pre_process_modules: Vec::new(),
             in_process_modules: Vec::new(),
             post_process_modules: Vec::new(),
+            input_modules: Vec::new(),
             ack_timeout_ms: DEFAULT_ACK_TIMEOUT_MS,
             critical_modules: Vec::new(),
         }
@@ -673,9 +824,9 @@ impl PipelineStage {
     pub fn as_str(&self) -> &'static str {
         match self {
             Self::Inserted => "queued",
-            Self::PreProcessing => "processing",
-            Self::InProcessing => "processing",
-            Self::PostProcessing => "processing",
+            Self::PreProcessing => "pre_process",
+            Self::InProcessing => "in_process",
+            Self::PostProcessing => "post_process",
             Self::Complete => "complete",
             Self::Failed => "failed",
         }
@@ -761,6 +912,11 @@ pub struct PipelineOrchestrator {
     pub pipeline_states: Arc<Mutex<HashMap<String, PipelineState>>>,
     pub config: Arc<Mutex<PipelineConfig>>,
     pub module_senders: Arc<Mutex<HashMap<String, mpsc::Sender<ContainerForModule>>>>,
+    /// Pending flush barriers keyed by id, completed by each connection writer
+    /// when it reaches the matching internal sentinel frame.
+    pub outbound_flushes: Arc<std::sync::Mutex<HashMap<u64, oneshot::Sender<()>>>>,
+    /// Monotonic id source for outbound flush sentinels.
+    pub outbound_flush_seq: Arc<AtomicU64>,
     /// Records which instance owns the name-keyed routing slot (`module_senders`)
     /// so a duplicate/shadow disconnect can't evict the live module's sender.
     /// Invariant: an entry is present only while `module_senders` holds a slot
@@ -807,6 +963,12 @@ pub struct PipelineOrchestrator {
     /// The effective gate is global OR any module (see
     /// [`is_identifier_blocked`](Self::is_identifier_blocked)).
     pub module_bans: Arc<std::sync::Mutex<HashMap<String, HashSet<String>>>>,
+    /// Cached identities of canonical (user-DB) banned users: uuid7 plus each
+    /// platform handle/channel alias, keyed like `blocked_users`.
+    pub banned_users: Arc<std::sync::Mutex<HashSet<String>>>,
+    /// Cached active timeouts: identity key -> epoch-ms expiry. Entries are
+    /// pruned lazily whenever the gate is checked.
+    pub timed_out_users: Arc<std::sync::Mutex<HashMap<String, i64>>>,
 }
 
 impl PipelineOrchestrator {
@@ -822,6 +984,8 @@ impl PipelineOrchestrator {
             pipeline_states: Arc::new(Mutex::new(HashMap::new())),
             config: Arc::new(Mutex::new(config)),
             module_senders,
+            outbound_flushes: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            outbound_flush_seq: Arc::new(AtomicU64::new(0)),
             slot_owner: Arc::new(Mutex::new(HashMap::new())),
             command_registry,
             pause_state: Arc::new(Mutex::new(PauseState::default())),
@@ -831,7 +995,29 @@ impl PipelineOrchestrator {
             stream_tracker: Arc::new(std::sync::Mutex::new(StreamTracker::new())),
             blocked_users: Arc::new(std::sync::Mutex::new(HashSet::new())),
             module_bans: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            banned_users: Arc::new(std::sync::Mutex::new(HashSet::new())),
+            timed_out_users: Arc::new(std::sync::Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Send a container and wait until the connection writer has written it to
+    /// the module socket, using [`OUTBOUND_FLUSH_TIMEOUT`].
+    pub(crate) async fn send_to_module_and_flush(
+        &self,
+        module_name: &str,
+        container: ContainerForModule,
+        label: &str,
+    ) -> SendOutcome {
+        send_to_module_and_flush(
+            &self.module_senders,
+            &self.outbound_flushes,
+            &self.outbound_flush_seq,
+            module_name,
+            container,
+            label,
+            OUTBOUND_FLUSH_TIMEOUT,
+        )
+        .await
     }
 
     /// Set the per-module gates (authority / rank / price) from the discovered
@@ -909,6 +1095,103 @@ impl PipelineOrchestrator {
         self.blocked_users.lock().unwrap().len()
     }
 
+    /// Add a canonically-banned user's uuid7 and platform aliases to the ban
+    /// cache.
+    pub fn mark_user_banned(&self, uuid7: &str, channels: &[cockatiel_protobuf::ChannelRef]) {
+        if uuid7.trim().is_empty() {
+            return;
+        }
+        let mut cache = self.banned_users.lock().unwrap();
+        cache.insert(uuid7.to_string());
+        for ch in channels {
+            if !ch.channel_id.trim().is_empty() {
+                cache.insert(Self::blocked_alias_key(&ch.platform, &ch.channel_id));
+            }
+            if !ch.handle.trim().is_empty() {
+                cache.insert(Self::blocked_alias_key(&ch.platform, &ch.handle));
+            }
+        }
+    }
+
+    /// Remove a user's uuid7 and platform aliases from the ban cache.
+    pub fn mark_user_unbanned(&self, uuid7: &str, channels: &[cockatiel_protobuf::ChannelRef]) {
+        let mut cache = self.banned_users.lock().unwrap();
+        cache.remove(uuid7);
+        for ch in channels {
+            cache.remove(&Self::blocked_alias_key(&ch.platform, &ch.channel_id));
+            cache.remove(&Self::blocked_alias_key(&ch.platform, &ch.handle));
+        }
+    }
+
+    /// Atomically replace the canonical ban cache, leaving `blocked_users` and
+    /// `module_bans` untouched.
+    pub fn replace_banned_users(&self, entries: HashSet<String>) {
+        *self.banned_users.lock().unwrap() = entries;
+    }
+
+    /// Whether the identifier matches a cached canonical ban.
+    pub fn is_identifier_banned(&self, platform: &str, identifier: &str) -> bool {
+        let id = identifier.trim();
+        if id.is_empty() {
+            return false;
+        }
+        let cache = self.banned_users.lock().unwrap();
+        cache.contains(id) || cache.contains(&Self::blocked_alias_key(platform, id))
+    }
+
+    /// Cache an active timeout for a user and their platform aliases.
+    pub fn mark_user_timed_out(
+        &self,
+        uuid7: &str,
+        channels: &[cockatiel_protobuf::ChannelRef],
+        expires_at_ms: i64,
+    ) {
+        if uuid7.trim().is_empty() {
+            return;
+        }
+        let mut cache = self.timed_out_users.lock().unwrap();
+        cache.insert(uuid7.to_string(), expires_at_ms);
+        for ch in channels {
+            if !ch.channel_id.trim().is_empty() {
+                cache.insert(Self::blocked_alias_key(&ch.platform, &ch.channel_id), expires_at_ms);
+            }
+            if !ch.handle.trim().is_empty() {
+                cache.insert(Self::blocked_alias_key(&ch.platform, &ch.handle), expires_at_ms);
+            }
+        }
+    }
+
+    /// Remove a user's uuid7 and platform aliases from the timeout cache.
+    pub fn mark_user_untimed_out(
+        &self,
+        uuid7: &str,
+        channels: &[cockatiel_protobuf::ChannelRef],
+    ) {
+        let mut cache = self.timed_out_users.lock().unwrap();
+        cache.remove(uuid7);
+        for ch in channels {
+            cache.remove(&Self::blocked_alias_key(&ch.platform, &ch.channel_id));
+            cache.remove(&Self::blocked_alias_key(&ch.platform, &ch.handle));
+        }
+    }
+
+    /// Atomically replace the canonical timeout cache, leaving `blocked_users`
+    /// and `module_bans` untouched.
+    pub fn replace_timed_out_users(&self, entries: HashMap<String, i64>) {
+        *self.timed_out_users.lock().unwrap() = entries;
+    }
+
+    /// Whether the identifier is currently timed out (prunes expired entries).
+    pub fn is_identifier_timed_out(&self, platform: &str, identifier: &str, now_ms: i64) -> bool {
+        let mut cache = self.timed_out_users.lock().unwrap();
+        cache.retain(|_, expires_at| *expires_at > now_ms);
+        let id = identifier.trim();
+        if id.is_empty() {
+            return false;
+        }
+        cache.contains_key(id) || cache.contains_key(&Self::blocked_alias_key(platform, id))
+    }
+
     /// Replace one module's ban set with the identities from its latest report.
     /// An empty set removes the module's entry entirely, so a module that has
     /// cleared its `bans.json` stops contributing to the aggregate. Called by
@@ -964,6 +1247,18 @@ impl PipelineOrchestrator {
         self.module_bans.lock().unwrap().len()
     }
 
+    /// Whether a module currently has a live sender slot. A disconnected module
+    /// must never be charged a price gate: before this check, an unconnected
+    /// but configured module (e.g. a command module absent from the active
+    /// profile) was charged its price on every plain message even though the
+    /// send would no-op.
+    pub async fn is_module_connected(&self, module_name: &str) -> bool {
+        let senders = self.module_senders.lock().await;
+        senders
+            .get(module_name)
+            .is_some_and(|sender| !sender.is_closed())
+    }
+
     /// Whether `module_name` is permitted to receive a message for `user_uuid7`
     /// (the user who sent it), given the module's authority / rank / price gates.
     ///
@@ -985,6 +1280,11 @@ impl PipelineOrchestrator {
             return true;
         }
         if user_uuid7.trim().is_empty() {
+            return true;
+        }
+        // Never charge (or gate) a module that isn't connected: the caller is
+        // about to no-op the send anyway.
+        if !self.is_module_connected(module_name).await {
             return true;
         }
         let Some(user_db) = &self.user_db else {
@@ -1261,10 +1561,6 @@ impl PipelineOrchestrator {
             )
             .await?;
 
-        if let Some(ref cmd) = msg.command {
-            self.db.set_command(&uuid7_bytes, cmd).await?;
-        }
-
         let state = PipelineState {
             uuid7: msg.uuid7.clone(),
             stage: PipelineStage::PreProcessing,
@@ -1476,10 +1772,11 @@ impl PipelineOrchestrator {
         let cfg = self.config_snapshot().await;
         let targets = {
             let registry = self.command_registry.lock().unwrap();
-            command_recipients(
+            command_recipients_ext(
                 state.parsed_command.as_ref(),
                 &registry,
                 &cfg.pre_process_modules,
+                &cfg.input_modules,
             )
         };
 
@@ -1491,6 +1788,12 @@ impl PipelineOrchestrator {
 
         let mut sent_any = false;
         for module_name in &recipients {
+            // An unconnected module can't receive (or pay for) the message.
+            // Skip before the cost gate so a configured-but-not-running module
+            // is never charged.
+            if !self.is_module_connected(module_name).await {
+                continue;
+            }
             // Cost gate: skip THIS module if the user can't afford its price or
             // doesn't meet its min_rank. The rest of the fanout + message are
             // unaffected (skip-that-module semantics).
@@ -1634,10 +1937,15 @@ impl PipelineOrchestrator {
             return Ok(());
         }
 
+        // An unconnected module is skipped directly (no cost-gate charge or
+        // misleading "lacks score/rank" log).
+        //
         // Cost gate: a user who can't afford the module's price / meet its min_rank
         // skips to the NEXT in-process module (same as an unconnected module),
         // so the message continues through the chain.
-        let sent = if self.permit_module(&state.user_uuid7, module_name).await {
+        let sent = if !self.is_module_connected(module_name).await {
+            SendOutcome::NotConnected
+        } else if self.permit_module(&state.user_uuid7, module_name).await {
             send_to_module(&self.module_senders, module_name, container, "in_process").await
         } else {
             eprintln!(
@@ -1771,6 +2079,9 @@ impl PipelineOrchestrator {
 
         let mut sent_any = false;
         for module_name in &recipients {
+            if !self.is_module_connected(module_name).await {
+                continue;
+            }
             // Cost gate: skip THIS post-process module if the user can't afford
             // its price / meet its min_rank (skip-that-module semantics).
             if !self.permit_module(&state.user_uuid7, module_name).await {
@@ -2020,7 +2331,7 @@ impl PipelineOrchestrator {
             raw_data,
             ..Default::default()
         };
-        crate::enrich_chat_user(client, &self.stream_tracker, self, &mut chat).await;
+        let _ = crate::enrich_chat_user(client, &self.stream_tracker, self, &mut chat).await;
         if chat.user_data.is_some() {
             let mut states = self.pipeline_states.lock().await;
             if let Some(state) = states.get_mut(uuid7) {
@@ -2386,10 +2697,38 @@ impl PipelineOrchestrator {
                         // Record presence for the streak/activity multiplier.
                         // Keyed on the user uuid the adapter (or the ingest-time
                         // enrich) supplied; a message with no user is ignored.
-                        self.stream_tracker
-                            .lock()
-                            .unwrap()
-                            .note_attendance(&chat.user_uuid7, now_ms());
+                        let attendance = {
+                            let mut tracker = self.stream_tracker.lock().unwrap();
+                            let first = tracker.note_attendance(&chat.user_uuid7, now_ms());
+                            let stream_uuid = tracker.current_stream_uuid.clone();
+                            (first, stream_uuid)
+                        };
+                        // First attendance in an open stream: mirror it to the
+                        // user DB (idempotent per user + stream). Best-effort and
+                        // fire-and-forget so a slow/unreachable user DB never
+                        // blocks ingest, and only for a canonical uuid7.
+                        if let (true, Some(stream_uuid)) = attendance
+                            && let Some(client) = self.user_db.clone()
+                            && uuid::Uuid::parse_str(&chat.user_uuid7).is_ok()
+                        {
+                            let user_uuid7 = chat.user_uuid7.clone();
+                            tokio::spawn(async move {
+                                match client
+                                    .record_stream_attendance(&user_uuid7, &stream_uuid)
+                                    .await
+                                {
+                                    Ok(resp) if !resp.success => eprintln!(
+                                        "[attendance] record_stream_attendance failed for {}: {}",
+                                        user_uuid7, resp.error
+                                    ),
+                                    Err(e) => eprintln!(
+                                        "[attendance] record_stream_attendance failed for {}: {}",
+                                        user_uuid7, e
+                                    ),
+                                    _ => {}
+                                }
+                            });
+                        }
                         // Detect an adapter donation once, here at ingest: the
                         // donation's facts land on the row's `flags` column and
                         // the raw bytes are carried forward to every stage.
@@ -2421,7 +2760,14 @@ impl PipelineOrchestrator {
                             .unwrap_or(false);
                         let cached_block =
                             self.is_identifier_blocked(&chat.platform, &chat.user_uuid7);
-                        if (has_active_ban || cached_block) && !is_appeal {
+                        let cached_ban =
+                            self.is_identifier_banned(&chat.platform, &chat.user_uuid7);
+                        let timed_out = self.is_identifier_timed_out(
+                            &chat.platform,
+                            &chat.user_uuid7,
+                            now_ms(),
+                        );
+                        if (has_active_ban || cached_block || cached_ban || timed_out) && !is_appeal {
                             return Ok(true);
                         }
                         let msg_in = PipelineMessage {
@@ -2709,9 +3055,9 @@ mod timeout_wiring_tests {
             src.contains("crate::pipeline::TIMEOUT_SWEEP_INTERVAL"),
             "the sweep task must use the tight interval, not a literal"
         );
-        // And the 15s DB-sync loop must NOT be doing the sweeping any more.
+        // And the DB sync/rotation loop must NOT be doing the sweeping any more.
         let sync_start = src
-            .find("let mut interval = tokio::time::interval(sync_interval);")
+            .find("const ROTATION_CHECK_SECS: u64 = 60;")
             .expect("sync loop not found");
         let sweep_start = src
             .find("crate::pipeline::TIMEOUT_SWEEP_INTERVAL")

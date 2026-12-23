@@ -47,6 +47,7 @@ fn adapter_ingest_command(raw: &str, name: &str) -> ContainerForEngine {
                     command_flag: "!".into(),
                     command_description: String::new(),
                     command_flags: vec![],
+                    raw_args: String::new(),
                 }),
                 channel_id: "chan-1".into(),
                 user_data: None,
@@ -60,7 +61,7 @@ fn adapter_ingest_command(raw: &str, name: &str) -> ContainerForEngine {
 /// A full stack: 2 pre, 2 in-process, 2 post. Every one of the six modules is a
 /// catch-all (see `wired_orchestrator`), so a plain chat message must reach each.
 const PRE: [&str; 2] = ["lang", "banned"];
-const IN: [&str; 2] = ["score", "commend"];
+const IN: [&str; 2] = ["score", "merit"];
 const POST: [&str; 2] = ["term", "tts"];
 
 fn all_modules() -> impl Iterator<Item = &'static str> {
@@ -114,7 +115,7 @@ async fn an_adapter_message_reaches_every_module_in_every_stage_and_completes_cl
     let to_score = take_broadcast(rx.get_mut("score").unwrap());
     assert_eq!(to_score, uuid7);
     assert!(
-        nothing_left(rx.get_mut("commend").unwrap()),
+        nothing_left(rx.get_mut("merit").unwrap()),
         "the second in-process module must wait for the first to answer"
     );
     orchestrator
@@ -123,10 +124,10 @@ async fn an_adapter_message_reaches_every_module_in_every_stage_and_completes_cl
         .unwrap();
 
     // Now the chain hands off to the second in-process module.
-    let to_commend = take_broadcast(rx.get_mut("commend").unwrap());
-    assert_eq!(to_commend, uuid7);
+    let to_merit = take_broadcast(rx.get_mut("merit").unwrap());
+    assert_eq!(to_merit, uuid7);
     orchestrator
-        .handle_message_from_module(&in_reply("commend", &uuid7, "hello world!", false))
+        .handle_message_from_module(&in_reply("merit", &uuid7, "hello world!", false))
         .await
         .unwrap();
 
@@ -207,10 +208,10 @@ async fn a_burst_reaches_every_module_once_per_message_and_all_complete() {
             .await
             .unwrap();
 
-        let c = take_broadcast(rx.get_mut("commend").unwrap());
+        let c = take_broadcast(rx.get_mut("merit").unwrap());
         assert_eq!(&c, uuid7);
         orchestrator
-            .handle_message_from_module(&in_reply("commend", uuid7, &format!("{}!", text), false))
+            .handle_message_from_module(&in_reply("merit", uuid7, &format!("{}!", text), false))
             .await
             .unwrap();
 
@@ -267,6 +268,7 @@ async fn a_command_reaches_its_owner_and_catch_alls_but_not_unrelated_modules() 
                     command_flag: "!".into(),
                     command_description: String::new(),
                     command_flags: vec![],
+                    raw_args: String::new(),
                 }],
                 alert_on_unknown_command: false,
             },
@@ -279,6 +281,7 @@ async fn a_command_reaches_its_owner_and_catch_alls_but_not_unrelated_modules() 
                     command_flag: "!".into(),
                     command_description: String::new(),
                     command_flags: vec![],
+                    raw_args: String::new(),
                 }],
                 alert_on_unknown_command: false,
             },

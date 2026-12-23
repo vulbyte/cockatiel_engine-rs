@@ -90,6 +90,32 @@ fn the_engine_exits_cleanly_and_only_after_the_answer_is_confirmed() {
     );
 }
 
+/// Shutdown must stop/reap all supervised module children before the process
+/// exits, and startup must reap stale module processes before the reconcile
+/// loop can autostart fresh ones.
+#[test]
+fn supervised_children_stop_on_shutdown_and_stale_ones_are_reaped_before_reconcile() {
+    let src = include_str!("../main.rs");
+    let stop_all = src
+        .find("sup.stop_all()")
+        .expect("shutdown stops every supervised module child");
+    let exit = src.find("std::process::exit(0)").expect("a clean exit");
+    assert!(
+        stop_all < exit,
+        "supervised module children must be stopped before exit"
+    );
+    let reap = src
+        .find("stale_processes::reap_stale_modules(")
+        .expect("startup reaps stale module processes");
+    let reconcile = src
+        .find("profiles::reconcile_tick(")
+        .expect("the reconcile loop starts modules");
+    assert!(
+        reap < reconcile,
+        "stale modules/ports must be reaped before reconcile/autostart"
+    );
+}
+
 /// A wedged outbound channel drops the answer (and says so). The engine must
 /// then release the exit instead of waiting for an answer that can never arrive
 /// — otherwise an accepted shutdown leaves the process running forever.
@@ -110,5 +136,43 @@ fn an_answer_that_could_not_be_delivered_still_releases_the_exit() {
     assert!(
         src.contains("if shutdown_flush.swap(false, Ordering::SeqCst) {\n        shutdown.mark_answered();\n    }"),
         "a connection that ends with an unflushed answer must release the exit"
+    );
+}
+
+/// The connection writer must intercept internal flush sentinels before
+/// encoding, complete their oneshot, and never write them to a socket. The
+/// writer also needs the shared flush map threaded from the orchestrator.
+#[test]
+fn writer_intercepts_flush_sentinels_before_encoding() {
+    let src = include_str!("../main.rs");
+    let writer_start = src
+        .find("let writer = tokio::spawn(async move {")
+        .expect("the decoupled writer task");
+    let writer_end = src[writer_start..]
+        .find("loop {")
+        .expect("the end of the writer task")
+        + writer_start;
+    let writer = &src[writer_start..writer_end];
+
+    let intercept = writer
+        .find("flush_sentinel_id(&outbound)")
+        .expect("the writer detects flush sentinels");
+    let complete = writer
+        .find("complete_flush(&writer_outbound_flushes, id)")
+        .expect("the writer completes the flush barrier");
+    let encode = writer
+        .find("outbound.encode(&mut bytes)")
+        .expect("the writer encodes real frames");
+    assert!(
+        intercept < complete && complete < encode,
+        "sentinels must be completed and skipped BEFORE encoding/writing"
+    );
+    assert!(
+        writer.contains("continue;"),
+        "a sentinel must not fall through to the socket write"
+    );
+    assert!(
+        src.contains("let writer_outbound_flushes = Arc::clone(&orchestrator.outbound_flushes);"),
+        "the writer task must receive the orchestrator's shared flush map"
     );
 }

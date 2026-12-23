@@ -44,8 +44,12 @@ use crate::database::DatabaseManager;
 use crate::module_manager::ModuleRegistry;
 use crate::module_registry::ModuleRegistryPersistence;
 use crate::pipeline::{PipelineOrchestrator, SendOutcome};
+use crate::platform_polls::SharedPlatformPolls;
 use crate::stream_rewards::{SharedStreamTracker, apply_multiplier};
-use crate::user_db_client::{SharedUserDbClient, userdb_response_to_json};
+use crate::user_db_client::{
+    SharedUserDbClient, user_achievement_to_json, user_badge_to_json, user_equipped_to_json,
+    user_to_json, user_unlock_to_json, userdb_response_to_json,
+};
 use crate::{
     EngineState, PromptSink, SharedChannelStats, SharedPromptRoutes, effective_permissions,
     is_control_surface, is_test_runner, log_event, log_event_broadcast, may_read_other_credentials,
@@ -65,6 +69,12 @@ use crate::{
 /// `src/main.rs`. Delete this const (and the bridge) once the proto
 /// `MergeUsers` op ships.
 pub(crate) const MERGE_RESERVED_KEY: &str = "\u{0}__cockatiel_merge__";
+
+/// Write bridge key for per-user module config. A write under this key
+/// deep-merges the JSON patch into the user's `"user_config"` object instead of
+/// storing the key. MUST stay byte-identical to `USER_CONFIG_RESERVED_KEY` in
+/// the user-db's `src/main.rs` and in `src/user_db_client.rs`.
+pub(crate) const USER_CONFIG_RESERVED_KEY: &str = "\u{0}__cockatiel_user_config__";
 
 /// The result of answering one query: the triple the dispatcher has always
 /// produced. Kept as a named struct so the response envelope and the dispatch
@@ -110,6 +120,7 @@ fn engine_info_json(
     port: u16,
     pin: serde_json::Value,
     timeline_database_location: &str,
+    command_token: &str,
 ) -> serde_json::Value {
     let (version, git_commit) = engine_build_identity();
     serde_json::json!({
@@ -119,6 +130,7 @@ fn engine_info_json(
         "version": version,
         "git_commit": git_commit,
         "authority_tiers": authority_tiers_json(),
+        "command_token": crate::config::normalize_command_token(command_token),
     })
 }
 
@@ -378,9 +390,15 @@ pub(crate) struct QueryContext<'a> {
     /// Desired stream control + adapter statuses, for `stream_control` /
     /// `stream_schedule` / `stream_control_status`.
     pub stream_schedule: &'a SharedStreamSchedule,
+    /// Latest platform-poll command + adapter reports, for
+    /// `platform_poll_command` / `platform_poll_control` /
+    /// `platform_poll_report` / `platform_poll_status`.
+    pub platform_polls: &'a SharedPlatformPolls,
     /// Self-reported module RAM metrics, for `module_metrics_report` and the
     /// `ram_bytes` column of `module_list`.
     pub module_metrics: &'a SharedModuleMetrics,
+    /// The engine-owned metrics database, for `stats_chart` / `stats_metrics`.
+    pub stats_db: &'a crate::stats::SharedStatsDb,
     /// The engine-owned process table, for `module_start` / `module_stop` /
     /// `module_restart` (the single-WebSocket control-surface rewrite).
     pub supervisor: &'a crate::SharedSupervisor,
@@ -426,9 +444,11 @@ pub(crate) enum QueryRoute {
     AuditReject,
     /// Any `mod_`-prefixed query_id.
     ModFamily,
-    ChatCommend,
-    ChatReprimand,
+    ChatMerit,
+    ChatDemerit,
     ChatVerifyIdentity,
+    /// Platform-verified sponsor flag only (e.g. Discord server boosts).
+    ChatSetSponsor,
     /// Engine-originated platform reply on behalf of a module (the engine
     /// authors the message, so there is no actor gate). Restricted to the
     /// `clip` module and the control surface.
@@ -461,18 +481,104 @@ pub(crate) enum QueryRoute {
     /// An adapter's report of applying a `stream_control` revision. Restricted
     /// to the platform adapters.
     StreamControlStatus,
+    /// Write the latest platform-poll command. Control surface or
+    /// `poll:integrate`.
+    PlatformPollCommand,
+    /// Read the latest platform-poll command. Open to every module.
+    PlatformPollControl,
+    /// An adapter's report of a native platform poll. Control surface or
+    /// `adapter:poll`.
+    PlatformPollReport,
+    /// Read latest platform-poll reports, optionally filtered by poll id.
+    /// Control surface or `poll:integrate`.
+    PlatformPollStatus,
     /// Start a module's child process (`module_start`). Control surface only.
     ModuleStart,
     /// Stop a module's child process (`module_stop`). Control surface only.
     ModuleStop,
     /// Restart a module's child process (`module_restart`). Control surface only.
     ModuleRestart,
+    /// Delete a module (`module_delete`): stop it, drop its approval entry, and
+    /// remove it from the pipeline ordering. Control surface only.
+    ModuleDelete,
+    /// Toggle a module's autostart manifest flag (`module_set_autostart`).
+    /// Control surface only.
+    ModuleSetAutostart,
+    /// Update allowlisted manifest fields (`module_update_manifest`): autostart,
+    /// live_only, price, min_rank, authority. Control surface only.
+    ModuleUpdateManifest,
+    /// Empty a module's `.env` + `config.json` values (keys kept)
+    /// (`module_clear_config`). Control surface only.
+    ModuleClearConfig,
+    /// Duplicate a module under a new name sharing its binary/manifest, then
+    /// launch it as its own process (`module_duplicate`). Control surface only.
+    ModuleDuplicate,
+    /// List engine-owned module profiles (`profile_list`). Read-only, open to
+    /// every authenticated module.
+    ProfileList,
+    /// Create a custom profile (`profile_create`). Control surface only.
+    ProfileCreate,
+    /// Delete a custom profile (`profile_delete`). Control surface only.
+    ProfileDelete,
+    /// Rename a custom profile (`profile_rename`). Control surface only.
+    ProfileRename,
+    /// Replace a profile's module set (`profile_set_modules`). Control surface only.
+    ProfileSetModules,
+    /// Set the active profile or `"auto"` (`profile_set_active`). Control surface only.
+    ProfileSetActive,
+    /// Update a profile's display abbreviation/color (`profile_set_style`).
+    /// Control surface only.
+    ProfileSetStyle,
+    /// List editable config targets (`config_targets`). Control surface only.
+    ConfigTargets,
+    /// Read one config source of a target (`config_read`). Control surface only.
+    ConfigRead,
+    /// Write one config source of a target (`config_write`). Control surface only.
+    ConfigWrite,
     /// Global block / unblock (`userdb_block`, `userdb_unblock`). Open to any
     /// authenticated module at the dispatcher; the handler
     /// (`resolve_block_actor_and_target`) enforces that the *actor* named in
     /// the payload is a mod/admin/owner. Same "gated in the handler" shape as
     /// the `mod_*` family.
     UserdbBlock,
+    /// Read-only presentation metadata for a batch of users
+    /// (`userdb_get_user_meta`). Open to the control surface and to any module
+    /// declaring `userdb:read-meta`; exposes only uuid7 + display fields.
+    UserdbMeta,
+    /// Public user profile lookup via `userdb_get_profile` (open to modules
+    /// with `userdb:read-profile`; exposes safe profile fields, never flags
+    /// or raw user values beyond the display name color).
+    UserdbProfile,
+    /// Set a user's primary/user-info color (`head_background_color`) or accent
+    /// color (`accent_color`) via `userdb_set_color`.
+    /// Gated on `userdb:write-color`; modifying another user also requires the
+    /// actor to be mod/admin/owner (verified against the user DB).
+    UserdbSetColor,
+    /// Link platform-native user ids (e.g. Discord snowflakes) to existing
+    /// users by platform handle. Gated on `userdb:link-channel` so adapters
+    /// can backfill id lookups without gaining general userdb access.
+    UserdbLinkChannels,
+    /// Read a user's achievements, unlocks and equipped slots
+    /// (`userdb_get_achievement_state`). Gate: control surface or
+    /// `userdb:read-achievements`.
+    UserdbGetAchievementState,
+    /// Atomically grant achievements/unlocks (`userdb_grant_rewards`). Gate:
+    /// control surface or `userdb:write-achievements`.
+    UserdbGrantRewards,
+    /// Equip/clear an unlock slot (`userdb_set_equipped`). Gate: control
+    /// surface or `userdb:write-achievements`.
+    UserdbSetEquipped,
+    /// Paginated list of achievement candidate users
+    /// (`userdb_achievement_candidates`). Gate: control surface or
+    /// `userdb:read-achievements`.
+    UserdbAchievementCandidates,
+    /// Read a user's per-module config (`userdb_get_user_config`). Gate:
+    /// control surface or `userdb:read-user-config`.
+    UserdbGetUserConfig,
+    /// Deep-merge a patch into a user's per-module config
+    /// (`userdb_update_user_config`). Gate: control surface or
+    /// `userdb:write-user-config`.
+    UserdbUpdateUserConfig,
     /// A chat module's report of the bans it currently holds
     /// (`module_bans_report`). The engine merges each reported identity into the
     /// module-ban cache, so a ban manually added/removed in a module's
@@ -490,11 +596,22 @@ pub(crate) enum QueryRoute {
     UserdbFamily,
     SetCredentials,
     TestArchive,
+    /// Bucketed metric time series from the engine-owned stats DB (`stats_chart`).
+    /// Control surface only.
+    StatsChart,
+    /// Distinct metric names in the stats DB (`stats_metrics`). Control surface only.
+    StatsMetrics,
+    /// Database-manager inspection: paths/sizes/counts (`db_info`). Control surface only.
+    DbInfo,
+    /// Preview an age-tier cleanup (`db_cleanup_preview`). Control surface only.
+    DbCleanupPreview,
+    /// Execute an age-tier cleanup (`db_cleanup`). Control surface only.
+    DbCleanup,
     /// One-shot timeline aggregates (total messages / users / commands,
     /// platform counts and errors, recent chart buckets). Control surface.
     Stats,
     /// A single user's activity over a time window (messages, commands, score,
-    /// commendations, reprimands, donations, plus ban/timeout point events).
+    /// merits, demerits, donations, plus ban/timeout point events).
     /// Control surface.
     UserActivity,
     /// List timeline events with filters + pagination + per-kind counts. Control
@@ -516,14 +633,15 @@ pub(crate) enum QueryRoute {
 /// **The order of the tests below IS the behaviour.** Two entries only make
 /// sense in their current position:
 ///
-/// * `userdb_adjust_score` must be matched before the `userdb_` prefix test,
+/// * `userdb_adjust_score` (and its suffixed `userdb_adjust_score:<id>`
+///   correlation form) must be matched before the `userdb_` prefix test,
 ///   because `"userdb_adjust_score".starts_with("userdb_")` is true — moved
 ///   down, it would be swallowed by the family and answered by
 ///   `userdb_virtual_query`, which has no case for it and would answer
 ///   `Unknown userdb query: userdb_adjust_score` instead of applying the
 ///   delta. Its own three-way gate (control surface OR `score-messages` OR
 ///   `predictions`) would also be replaced by the family's control-surface-only
-///   gate.
+///   gate. Exact `"userdb_adjust_score"` keeps matching first.
 /// * `userdb_adjust_score` must sit after `chat_verify_identity` and the
 ///   `mod_` prefix test for the same family-ordering reason: a rename that
 ///   collided with an earlier prefix would change which handler runs.
@@ -544,16 +662,63 @@ pub(crate) fn classify_query(query_id: &str) -> QueryRoute {
         "audit_approve" => QueryRoute::AuditApprove,
         "audit_reject" => QueryRoute::AuditReject,
         _ if query_id.starts_with("mod_") => QueryRoute::ModFamily,
-        "chat_commend" => QueryRoute::ChatCommend,
-        "chat_reprimand" => QueryRoute::ChatReprimand,
+        "chat_merit" => QueryRoute::ChatMerit,
+        "chat_demerit" => QueryRoute::ChatDemerit,
         "chat_verify_identity" => QueryRoute::ChatVerifyIdentity,
+        "chat_set_sponsor" => QueryRoute::ChatSetSponsor,
         "chat_reply" => QueryRoute::ChatReply,
         // Must precede the `userdb_` prefix test below — see the doc comment.
         "userdb_adjust_score" => QueryRoute::UserdbAdjustScore,
+        // Suffixed form lets a module correlate its own DatabaseQueryResult
+        // per adjustment; handlers ignore the suffix.
+        id if id.starts_with("userdb_adjust_score:") => QueryRoute::UserdbAdjustScore,
         // Also must precede the `userdb_` prefix test: block/unblock are the
         // one slice of the userdb family a normal module may call, with the
         // actor gate applied inside the handler.
         "userdb_block" | "userdb_unblock" => QueryRoute::UserdbBlock,
+        // Also must precede the `userdb_` prefix test: the read-only meta batch
+        // is the one other slice a normal module (web-chat) may call, gated on
+        // `userdb:read-meta` rather than the control surface.
+        // Prefix match so a caller can append a unique request suffix and
+        // match its own DatabaseQueryResult (the DB reader matches by query_id).
+        id if id == "userdb_get_user_meta" || id.starts_with("userdb_get_user_meta:") => {
+            QueryRoute::UserdbMeta
+        }
+        id if id == "userdb_get_profile" || id.starts_with("userdb_get_profile:") => {
+            QueryRoute::UserdbProfile
+        }
+        id if id == "userdb_set_color" || id.starts_with("userdb_set_color:") => {
+            QueryRoute::UserdbSetColor
+        }
+        id if id == "userdb_link_channels" || id.starts_with("userdb_link_channels:") => {
+            QueryRoute::UserdbLinkChannels
+        }
+        id if id == "userdb_get_achievement_state"
+            || id.starts_with("userdb_get_achievement_state:") =>
+        {
+            QueryRoute::UserdbGetAchievementState
+        }
+        id if id == "userdb_grant_rewards" || id.starts_with("userdb_grant_rewards:") => {
+            QueryRoute::UserdbGrantRewards
+        }
+        id if id == "userdb_set_equipped" || id.starts_with("userdb_set_equipped:") => {
+            QueryRoute::UserdbSetEquipped
+        }
+        id if id == "userdb_achievement_candidates"
+            || id.starts_with("userdb_achievement_candidates:") =>
+        {
+            QueryRoute::UserdbAchievementCandidates
+        }
+        id if id == "userdb_get_user_config"
+            || id.starts_with("userdb_get_user_config:") =>
+        {
+            QueryRoute::UserdbGetUserConfig
+        }
+        id if id == "userdb_update_user_config"
+            || id.starts_with("userdb_update_user_config:") =>
+        {
+            QueryRoute::UserdbUpdateUserConfig
+        }
         // A module's report of its own bans — merged into the engine cache.
         "module_bans_report" => QueryRoute::ModuleBansReport,
         // A module's self-report of its own RAM footprint. Stored under the
@@ -569,12 +734,36 @@ pub(crate) fn classify_query(query_id: &str) -> QueryRoute {
         "stream_control" => QueryRoute::StreamControl,
         "stream_schedule" => QueryRoute::StreamSchedule,
         "stream_control_status" => QueryRoute::StreamControlStatus,
+        "platform_poll_command" => QueryRoute::PlatformPollCommand,
+        "platform_poll_control" => QueryRoute::PlatformPollControl,
+        "platform_poll_report" => QueryRoute::PlatformPollReport,
+        "platform_poll_status" => QueryRoute::PlatformPollStatus,
         "module_start" => QueryRoute::ModuleStart,
         "module_stop" => QueryRoute::ModuleStop,
         "module_restart" => QueryRoute::ModuleRestart,
+        "module_delete" => QueryRoute::ModuleDelete,
+        "module_set_autostart" => QueryRoute::ModuleSetAutostart,
+        "module_update_manifest" => QueryRoute::ModuleUpdateManifest,
+        "module_clear_config" => QueryRoute::ModuleClearConfig,
+        "module_duplicate" => QueryRoute::ModuleDuplicate,
+        "profile_list" => QueryRoute::ProfileList,
+        "profile_create" => QueryRoute::ProfileCreate,
+        "profile_delete" => QueryRoute::ProfileDelete,
+        "profile_rename" => QueryRoute::ProfileRename,
+        "profile_set_modules" => QueryRoute::ProfileSetModules,
+        "profile_set_active" => QueryRoute::ProfileSetActive,
+        "profile_set_style" => QueryRoute::ProfileSetStyle,
+        "config_targets" => QueryRoute::ConfigTargets,
+        "config_read" => QueryRoute::ConfigRead,
+        "config_write" => QueryRoute::ConfigWrite,
         "set_credentials" => QueryRoute::SetCredentials,
         "test_archive" => QueryRoute::TestArchive,
         "stats" => QueryRoute::Stats,
+        "stats_chart" => QueryRoute::StatsChart,
+        "stats_metrics" => QueryRoute::StatsMetrics,
+        "db_info" => QueryRoute::DbInfo,
+        "db_cleanup_preview" => QueryRoute::DbCleanupPreview,
+        "db_cleanup" => QueryRoute::DbCleanup,
         "user_activity" => QueryRoute::UserActivity,
         "timeline_list" => QueryRoute::TimelineList,
         "timeline_cleanup" => QueryRoute::TimelineCleanup,
@@ -596,7 +785,7 @@ pub(crate) fn classify_query(query_id: &str) -> QueryRoute {
 /// This is only the gate the DISPATCHER applies. Some operations carry a
 /// second, handler-level gate that this cannot express because it needs the
 /// user database or a payload: `mod_*` verifies a mod/admin/owner actor
-/// (`mod_virtual_query`), `chat_commend`/`chat_reprimand` are restricted to
+/// (`mod_virtual_query`), `chat_merit`/`chat_demerit` are restricted to
 /// their own dedicated modules (`chat_rating_virtual_query`),
 /// `chat_verify_identity` to `term-chat` (`chat_verify_identity_virtual_query`),
 /// and `audit_approve`/`audit_reject` require a `uuid7` in the payload.
@@ -654,6 +843,44 @@ pub(crate) fn caller_gate(
         // required to be mod/admin/owner inside the handler (exactly the
         // "gated in the handler, not here" shape of the `mod_*` family).
         QueryRoute::UserdbBlock => None,
+        QueryRoute::UserdbMeta => (!control_surface && !has("userdb:read-meta"))
+            .then_some("userdb_get_user_meta denied: not the control surface or a module with userdb:read-meta"),
+        QueryRoute::UserdbProfile => (!control_surface && !has("userdb:read-profile"))
+            .then_some("userdb_get_profile denied: not the control surface or a module with userdb:read-profile"),
+        QueryRoute::UserdbSetColor => (!control_surface && !has("userdb:write-color"))
+            .then_some("userdb_set_color denied: not the control surface or a module with userdb:write-color"),
+        QueryRoute::UserdbLinkChannels => (!control_surface && !has("userdb:link-channel"))
+            .then_some("userdb_link_channels denied: not the control surface or a module with userdb:link-channel"),
+        QueryRoute::UserdbGetAchievementState => {
+            (!control_surface && !has("userdb:read-achievements")).then_some(
+                "userdb_get_achievement_state denied: not the control surface or a module with userdb:read-achievements",
+            )
+        }
+        QueryRoute::UserdbAchievementCandidates => {
+            (!control_surface && !has("userdb:read-achievements")).then_some(
+                "userdb_achievement_candidates denied: not the control surface or a module with userdb:read-achievements",
+            )
+        }
+        QueryRoute::UserdbGrantRewards => {
+            (!control_surface && !has("userdb:write-achievements")).then_some(
+                "userdb_grant_rewards denied: not the control surface or a module with userdb:write-achievements",
+            )
+        }
+        QueryRoute::UserdbSetEquipped => {
+            (!control_surface && !has("userdb:write-achievements")).then_some(
+                "userdb_set_equipped denied: not the control surface or a module with userdb:write-achievements",
+            )
+        }
+        QueryRoute::UserdbGetUserConfig => {
+            (!control_surface && !has("userdb:read-user-config")).then_some(
+                "userdb_get_user_config denied: not the control surface or a module with userdb:read-user-config",
+            )
+        }
+        QueryRoute::UserdbUpdateUserConfig => {
+            (!control_surface && !has("userdb:write-user-config")).then_some(
+                "userdb_update_user_config denied: not the control surface or a module with userdb:write-user-config",
+            )
+        }
         // Any authenticated module may report its own bans; the engine just
         // aggregates them. There is no cross-module privilege to protect — a
         // module that lies about its bans only affects its own scope.
@@ -672,6 +899,12 @@ pub(crate) fn caller_gate(
         }
         QueryRoute::Stats => {
             (!control_surface).then_some("stats access denied: not the control surface")
+        }
+        QueryRoute::StatsChart | QueryRoute::StatsMetrics => {
+            (!control_surface).then_some("stats access denied: not the control surface")
+        }
+        QueryRoute::DbInfo | QueryRoute::DbCleanupPreview | QueryRoute::DbCleanup => {
+            (!control_surface).then_some("database access denied: not the control surface")
         }
         QueryRoute::UserActivity => {
             (!control_surface).then_some("user_activity denied: not the control surface")
@@ -700,19 +933,46 @@ pub(crate) fn caller_gate(
         }
         QueryRoute::StreamControlStatus => (!has_stream_control(permissions))
             .then_some("stream_control_status denied: not a platform adapter"),
+        QueryRoute::PlatformPollCommand => (!control_surface && !has("poll:integrate"))
+            .then_some("platform_poll_command denied: not the control surface or a module with poll:integrate"),
+        QueryRoute::PlatformPollControl => None,
+        QueryRoute::PlatformPollReport => (!control_surface && !has("adapter:poll"))
+            .then_some("platform_poll_report denied: not the control surface or a module with adapter:poll"),
+        QueryRoute::PlatformPollStatus => (!control_surface && !has("poll:integrate"))
+            .then_some("platform_poll_status denied: not the control surface or a module with poll:integrate"),
         QueryRoute::ModuleStart | QueryRoute::ModuleStop | QueryRoute::ModuleRestart => {
             (!control_surface).then_some("module lifecycle denied: not the control surface")
+        }
+        QueryRoute::ModuleDelete
+        | QueryRoute::ModuleSetAutostart
+        | QueryRoute::ModuleUpdateManifest
+        | QueryRoute::ModuleClearConfig
+        | QueryRoute::ModuleDuplicate => {
+            (!control_surface).then_some("module management denied: not the control surface")
+        }
+        QueryRoute::ProfileCreate
+        | QueryRoute::ProfileDelete
+        | QueryRoute::ProfileRename
+        | QueryRoute::ProfileSetModules
+        | QueryRoute::ProfileSetActive
+        | QueryRoute::ProfileSetStyle => {
+            (!control_surface).then_some("profile management denied: not the control surface")
+        }
+        QueryRoute::ConfigTargets | QueryRoute::ConfigRead | QueryRoute::ConfigWrite => {
+            (!control_surface).then_some("config editor denied: not the control surface")
         }
         // There is no raw-SQL escape hatch and no unknown-query path: a query
         // the engine does not name is denied outright.
         QueryRoute::Unsupported => Some("query denied: no such operation"),
         QueryRoute::DbStatus
         | QueryRoute::ModuleList
+        | QueryRoute::ProfileList
         | QueryRoute::EngineInfo
         | QueryRoute::ModFamily
-        | QueryRoute::ChatCommend
-        | QueryRoute::ChatReprimand
+        | QueryRoute::ChatMerit
+        | QueryRoute::ChatDemerit
         | QueryRoute::ChatVerifyIdentity
+        | QueryRoute::ChatSetSponsor
         | QueryRoute::StreamSchedule
         | QueryRoute::ChannelViewers
         | QueryRoute::StreamLive => None,
@@ -892,6 +1152,8 @@ fn discovered_module_entry(
         "git_commit": discovered.git_revision,
         "uuid7": null,
         "position": "unknown",
+        "capabilities": discovered.manifest.capabilities,
+        "kind": discovered.manifest.kind,
         "priority": null,
         "autostart": current_autostart(discovered),
         "live_only": current_live_only(discovered),
@@ -925,6 +1187,12 @@ fn apply_module_row_defaults(entry: &mut serde_json::Value) {
     }
     if entry.get("setup_url").is_none() {
         entry["setup_url"] = serde_json::json!("");
+    }
+    if entry.get("capabilities").is_none() {
+        entry["capabilities"] = serde_json::json!("");
+    }
+    if entry.get("kind").is_none() {
+        entry["kind"] = serde_json::json!("");
     }
     if entry.get("ram_bytes").is_none() {
         entry["ram_bytes"] = serde_json::Value::Null;
@@ -994,9 +1262,9 @@ pub(crate) fn route_from_op(op: WireQueryOp) -> Option<QueryRoute> {
         AuditList => QueryRoute::AuditList,
         AuditApprove => QueryRoute::AuditApprove,
         AuditReject => QueryRoute::AuditReject,
-        ModCommend | ModReprimand | ModBan | ModTimeout => QueryRoute::ModFamily,
-        ChatCommend => QueryRoute::ChatCommend,
-        ChatReprimand => QueryRoute::ChatReprimand,
+        ModMerit | ModDemerit | ModBan | ModTimeout => QueryRoute::ModFamily,
+        ChatMerit => QueryRoute::ChatMerit,
+        ChatDemerit => QueryRoute::ChatDemerit,
         ChatVerifyIdentity => QueryRoute::ChatVerifyIdentity,
         UserdbAdjustScore => QueryRoute::UserdbAdjustScore,
         PredictionGetScore => QueryRoute::PredictionGetScore,
@@ -1021,8 +1289,8 @@ pub(crate) fn route_from_op(op: WireQueryOp) -> Option<QueryRoute> {
         | UserdbWriteUserValue
         | UserdbDeleteUserValue
         | UserdbListUserValues
-        | UserdbCommendation
-        | UserdbReprimand
+        | UserdbMerit
+        | UserdbDemerit
         | UserdbBan
         | UserdbTimeout => QueryRoute::UserdbFamily,
         // Timeline reads use the dedicated TimelineQuery payload, not this op.
@@ -1200,6 +1468,9 @@ fn module_lifecycle(
 
     if matches!(action, ModuleAction::Stop) {
         let stopped = stop_module(supervisor, &name);
+        // An explicit operator stop ends any manual restart/launch override so
+        // profile reconcile may stop this module again.
+        clear_module_manual_running(supervisor, &name);
         return QueryOutcome::success(
             serde_json::json!({ "name": name, "stopped": stopped })
                 .to_string()
@@ -1210,6 +1481,7 @@ fn module_lifecycle(
     // A control surface may pass a preferred terminal emulator for
     // `terminal: true` modules; the module's own config still wins.
     let terminal_emulator = lifecycle_terminal_emulator(sql);
+    let force = lifecycle_force(sql, false);
     match start_module(
         supervisor,
         config_state,
@@ -1217,6 +1489,7 @@ fn module_lifecycle(
         ui_state,
         &name,
         terminal_emulator.as_deref(),
+        force,
     ) {
         Ok(building) => QueryOutcome::success(
             serde_json::json!({ "name": name, "started": true, "building": building })
@@ -1236,65 +1509,34 @@ fn lifecycle_terminal_emulator(sql: &str) -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
-/// Launch a module child through the engine's process table, resolving the
-/// launch command (prebuilt binary when available, else `launch_command`) and
-/// injecting the connection env. Shared by the `module_start`/`module_restart`
-/// queries and the engine's autostart + live-only supervision task.
-pub(crate) fn start_module(
-    supervisor: &crate::SharedSupervisor,
-    config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
-    discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
-    ui_state: &std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
+/// Extract an optional `"force"` flag from a lifecycle payload
+/// (`module_start`/`module_restart`), falling back to `default` when absent.
+/// Both actions default false: a manual restart only rebuilds when the source is
+/// outdated; an explicit `"force": true` still forces a rebuild.
+fn lifecycle_force(sql: &str, default: bool) -> bool {
+    serde_json::from_str::<serde_json::Value>(sql)
+        .ok()
+        .and_then(|v| v.get("force").and_then(|f| f.as_bool()))
+        .unwrap_or(default)
+}
+
+/// Mint a fresh per-launch JWT for `name` (scoped to a new instance uuid).
+fn mint_module_secret(jwt_secret: &str, name: &str) -> String {
+    let instance_uuid = uuid::Uuid::now_v7().to_string();
+    crate::auth::generate_auth_token(jwt_secret, &instance_uuid, name)
+}
+
+/// Build the connection/data-dir environment injected into a module child.
+fn module_launch_env(
     name: &str,
-    terminal_emulator: Option<&str>,
-) -> Result<bool, String> {
-    let (manifest, directory) = {
-        let registry = discovered_registry.lock().unwrap();
-        match registry.get(name) {
-            Some(module) => (module.manifest.clone(), module.directory.clone()),
-            None => return Err(format!("unknown module: {name}")),
-        }
-    };
-    if manifest.launch_command.trim().is_empty() {
-        return Err(format!("module {name} has no launch_command"));
-    }
-    let (port, pin) = {
-        let state = config_state.lock().unwrap();
-        (state.config.port, state.pin)
-    };
-
-    let data_dir = crate::module_paths::module_data_dir(name);
-    let launch = crate::supervision::resolve_launch(
-        &manifest,
-        &directory,
-        &data_dir,
-        crate::supervision::DEFAULT_IP,
-        port,
-        pin,
-        terminal_emulator,
-    );
-
-    // Tell the operator what is happening: a from-source launch compiles (a
-    // `cargo run`) and can take minutes, so a module stuck on "building" is
-    // working, not broken.
-    if launch.building {
-        log_event_broadcast(
-            ui_state,
-            format!("[supervision] building {name} from source — this can take a while"),
-        );
-    }
-
-    // The module must reach this engine over WSS and resolve its own data dir,
-    // so the engine injects the TLS cert and the data-root paths it owns. The
-    // child also inherits the engine's environment (rank chart, module paths).
-    //
-    // The cert path MUST be absolute: `cert_path()` is relative to the engine's
-    // cwd, and the module runs from its own data dir where that relative path
-    // does not exist.
+    data_dir: &std::path::Path,
+    secret: &str,
+    command_token: &str,
+) -> Vec<(String, String)> {
     let tls_cert = crate::tls::cert_path()
         .canonicalize()
         .unwrap_or_else(|_| crate::tls::cert_path());
-    let env: Vec<(String, String)> = vec![
+    let mut env: Vec<(String, String)> = vec![
         (
             "COCKATIEL_TLS_CERT".to_string(),
             tls_cert.to_string_lossy().to_string(),
@@ -1307,13 +1549,404 @@ pub(crate) fn start_module(
             "COCKATIEL_MODULE_DATA_DIR".to_string(),
             data_dir.to_string_lossy().to_string(),
         ),
+        ("COCKATIEL_SECRET".to_string(), secret.to_string()),
+        (
+            "COCKATIEL_COMMAND_TOKEN".to_string(),
+            crate::config::normalize_command_token(command_token),
+        ),
     ];
+    for flag in ["COCKATIEL_DEV", "COCKATIEL_NOCLEAR"] {
+        if let Ok(v) = std::env::var(flag) {
+            env.push((flag.to_string(), v));
+        }
+    }
+    let _ = name;
+    env
+}
 
-    supervisor
-        .lock()
-        .unwrap()
-        .start(name, &launch.cmd, &launch.args, Some(pin), Some(&launch.cwd), &env)?;
-    Ok(launch.building)
+/// Launch a module child through the engine's process table. Fresh prebuilt
+/// binaries and `launch_command`-only modules spawn synchronously; a stale or
+/// missing binary with a build command returns `Ok(true)` immediately and runs
+/// the build in a background task (which later spawns the binary with a freshly
+/// minted JWT). `force` forces a rebuild for a configured binary route.
+pub(crate) fn start_module(
+    supervisor: &crate::SharedSupervisor,
+    config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
+    discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
+    ui_state: &std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
+    name: &str,
+    terminal_emulator: Option<&str>,
+    force: bool,
+) -> Result<bool, String> {
+    let (manifest, directory) = {
+        let registry = discovered_registry.lock().unwrap();
+        match registry.get(name) {
+            Some(module) => (module.manifest.clone(), module.directory.clone()),
+            None => return Err(format!("unknown module: {name}")),
+        }
+    };
+    let (port, jwt_secret) = {
+        let state = config_state.lock().unwrap();
+        (state.config.port, state.jwt_secret.clone())
+    };
+    let command_token = crate::config::normalize_command_token(
+        &crate::config::get_config(config_state).command_token,
+    );
+    let data_dir = crate::module_paths::module_data_dir(name);
+    let secret = mint_module_secret(&jwt_secret, name);
+    let plan = crate::supervision::resolve_launch_plan(
+        &manifest,
+        &directory,
+        &data_dir,
+        crate::supervision::DEFAULT_IP,
+        port,
+        &secret,
+        terminal_emulator,
+        force,
+        &command_token,
+    )?;
+
+    match plan {
+        crate::supervision::LaunchPlan::RunBinary { binary: _, launch } => {
+            let env = module_launch_env(name, &data_dir, &secret, &command_token);
+            supervisor.lock().unwrap().start(
+                name,
+                &launch.cmd,
+                &launch.args,
+                None,
+                Some(&launch.cwd),
+                &env,
+            )?;
+            Ok(false)
+        }
+        crate::supervision::LaunchPlan::Direct { launch } => {
+            if launch.building {
+                log_event_broadcast(
+                    ui_state,
+                    format!("[supervision] building {name} from source — this can take a while"),
+                );
+            }
+            let env = module_launch_env(name, &data_dir, &secret, &command_token);
+            supervisor.lock().unwrap().start(
+                name,
+                &launch.cmd,
+                &launch.args,
+                None,
+                Some(&launch.cwd),
+                &env,
+            )?;
+            Ok(launch.building)
+        }
+        crate::supervision::LaunchPlan::BuildThenRun {
+            binary,
+            build,
+            module_dir,
+            fallback,
+        } => {
+            let handle = {
+                let mut table = supervisor.lock().unwrap();
+                if table.is_building(name) || table.is_building_directory(&module_dir) {
+                    // A build for this module (or an alias sharing its source
+                    // tree) is already in flight — do not race a second build.
+                    return Ok(true);
+                }
+                // Stop any prior child/build for this name before building.
+                table.stop(name);
+                let Some(handle) = table.begin_build(name, &module_dir) else {
+                    return Ok(true);
+                };
+                handle
+            };
+            log_event_broadcast(
+                ui_state,
+                format!("[supervision] building {name} from source — this can take a while"),
+            );
+            let build_future = run_background_build(
+                std::sync::Arc::clone(supervisor),
+                std::sync::Arc::clone(ui_state),
+                name.to_string(),
+                manifest,
+                directory,
+                data_dir,
+                port,
+                jwt_secret,
+                command_token.clone(),
+                terminal_emulator.map(str::to_string),
+                binary,
+                build,
+                fallback,
+                handle,
+            );
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt) => {
+                    rt.spawn(build_future);
+                }
+                Err(_) => {
+                    std::thread::spawn(move || {
+                        if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                            .enable_all()
+                            .build()
+                        {
+                            rt.block_on(build_future);
+                        }
+                    });
+                }
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Wait until a build's cancellation channel flips true (or its sender drops).
+async fn wait_for_build_cancel(cancel: &mut tokio::sync::watch::Receiver<bool>) {
+    loop {
+        if *cancel.borrow() {
+            return;
+        }
+        if cancel.changed().await.is_err() {
+            return;
+        }
+    }
+}
+
+/// Last `max` bytes of a captured output stream, lossily decoded and trimmed.
+fn output_tail(bytes: &[u8], max: usize) -> String {
+    let start = bytes.len().saturating_sub(max);
+    String::from_utf8_lossy(&bytes[start..]).trim().to_string()
+}
+
+/// Run a module build in the background, then launch its freshly built binary
+/// (or roll back to the stale prebuilt binary on failure). Cancelled builds
+/// never spawn anything.
+#[allow(clippy::too_many_arguments)]
+async fn run_background_build(
+    supervisor: crate::SharedSupervisor,
+    ui_state: std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
+    name: String,
+    manifest: crate::module_manager::ModuleManifest,
+    directory: std::path::PathBuf,
+    data_dir: std::path::PathBuf,
+    port: u16,
+    jwt_secret: String,
+    command_token: String,
+    terminal_emulator: Option<String>,
+    binary: std::path::PathBuf,
+    build: crate::supervision::BuildSpec,
+    fallback: Option<std::path::PathBuf>,
+    handle: crate::supervision::BuildHandle,
+) {
+    let mut cancel = handle.cancel;
+    let token = handle.token;
+    let mut command = tokio::process::Command::new(&build.cmd);
+    command
+        .args(&build.args)
+        .current_dir(&directory)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => {
+            rollback_after_failed_build(
+                &supervisor,
+                &ui_state,
+                &name,
+                &manifest,
+                &directory,
+                &data_dir,
+                port,
+                &jwt_secret,
+                &command_token,
+                terminal_emulator.as_deref(),
+                token,
+                &fallback,
+                format!("failed to run build command '{}': {e}", build.cmd),
+            );
+            return;
+        }
+    };
+    let output = tokio::select! {
+        _ = wait_for_build_cancel(&mut cancel) => {
+            // Dropping the wait future drops (and kills) the build child.
+            return;
+        }
+        out = child.wait_with_output() => out,
+    };
+    match output {
+        Ok(out) if out.status.success() => {
+            if !binary.is_file() {
+                rollback_after_failed_build(
+                    &supervisor,
+                    &ui_state,
+                    &name,
+                    &manifest,
+                    &directory,
+                    &data_dir,
+                    port,
+                    &jwt_secret,
+                    &command_token,
+                    terminal_emulator.as_deref(),
+                    token,
+                    &fallback,
+                    format!(
+                        "build command succeeded but binary {} is missing",
+                        binary.display()
+                    ),
+                );
+                return;
+            }
+            if *cancel.borrow() {
+                let _ = supervisor.lock().unwrap().finish_build(&name, token);
+                return;
+            }
+            // Re-mint a fresh per-launch JWT now — the build may have taken
+            // minutes, and the token must be fresh at the final spawn.
+            let secret = mint_module_secret(&jwt_secret, &name);
+            let env = module_launch_env(&name, &data_dir, &secret, &command_token);
+            let launch = crate::supervision::resolve_binary_launch(
+                &manifest,
+                &directory,
+                &data_dir,
+                crate::supervision::DEFAULT_IP,
+                port,
+                &secret,
+                terminal_emulator.as_deref(),
+                &binary,
+                &command_token,
+            );
+            let result = supervisor.lock().unwrap().finish_build_and_start(
+                &name,
+                token,
+                Some((&launch.cmd, &launch.args, Some(&launch.cwd), &env)),
+            );
+            match result {
+                Ok(true) => log_event_broadcast(
+                    &ui_state,
+                    format!("[supervision] built and launched {name}"),
+                ),
+                Ok(false) => {}
+                Err(e) => log_event_broadcast(
+                    &ui_state,
+                    format!("[supervision] failed to launch built {name}: {e}"),
+                ),
+            }
+        }
+        Ok(out) => {
+            let mut detail = String::new();
+            let stderr = output_tail(&out.stderr, 4000);
+            let stdout = output_tail(&out.stdout, 2000);
+            if !stderr.is_empty() {
+                detail.push_str(&stderr);
+            }
+            if !stdout.is_empty() {
+                if !detail.is_empty() {
+                    detail.push('\n');
+                }
+                detail.push_str(&stdout);
+            }
+            if detail.is_empty() {
+                detail = format!("build exited with status {}", out.status);
+            }
+            rollback_after_failed_build(
+                &supervisor,
+                &ui_state,
+                &name,
+                &manifest,
+                &directory,
+                &data_dir,
+                port,
+                &jwt_secret,
+                &command_token,
+                terminal_emulator.as_deref(),
+                token,
+                &fallback,
+                detail,
+            );
+        }
+        Err(e) => {
+            rollback_after_failed_build(
+                &supervisor,
+                &ui_state,
+                &name,
+                &manifest,
+                &directory,
+                &data_dir,
+                port,
+                &jwt_secret,
+                &command_token,
+                terminal_emulator.as_deref(),
+                token,
+                &fallback,
+                format!("build wait failed: {e}"),
+            );
+        }
+    }
+}
+
+/// Clear the build state after a failure; if a stale prebuilt binary exists,
+/// launch it as a rollback (matching legacy behaviour), else log an error and
+/// launch nothing.
+#[allow(clippy::too_many_arguments)]
+fn rollback_after_failed_build(
+    supervisor: &crate::SharedSupervisor,
+    ui_state: &std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
+    name: &str,
+    manifest: &crate::module_manager::ModuleManifest,
+    directory: &std::path::Path,
+    data_dir: &std::path::Path,
+    port: u16,
+    jwt_secret: &str,
+    command_token: &str,
+    terminal_emulator: Option<&str>,
+    token: u64,
+    fallback: &Option<std::path::PathBuf>,
+    detail: String,
+) {
+    log_event_broadcast(
+        ui_state,
+        format!("[supervision] build {name} failed: {detail}"),
+    );
+    let Some(bin) = fallback.as_ref().filter(|bin| bin.is_file()) else {
+        if supervisor.lock().unwrap().finish_build(name, token) {
+            log_event_broadcast(
+                ui_state,
+                format!("[supervision] build {name} failed and no prebuilt binary exists; not launching"),
+            );
+        }
+        return;
+    };
+    let secret = mint_module_secret(jwt_secret, name);
+    let env = module_launch_env(name, data_dir, &secret, command_token);
+    let launch = crate::supervision::resolve_binary_launch(
+        manifest,
+        directory,
+        data_dir,
+        crate::supervision::DEFAULT_IP,
+        port,
+        &secret,
+        terminal_emulator,
+        bin,
+        command_token,
+    );
+    let result = supervisor.lock().unwrap().finish_build_and_start(
+        name,
+        token,
+        Some((&launch.cmd, &launch.args, Some(&launch.cwd), &env)),
+    );
+    match result {
+        Ok(true) => log_event_broadcast(
+            ui_state,
+            format!(
+                "[supervision] warning: build {name} failed — rolling back to existing prebuilt binary"
+            ),
+        ),
+        Ok(false) => {}
+        Err(e) => log_event_broadcast(
+            ui_state,
+            format!("[supervision] rollback launch of {name} failed: {e}"),
+        ),
+    }
 }
 
 /// Stop (and reap) a module child. Returns `true` when a child was present.
@@ -1321,14 +1954,495 @@ pub(crate) fn stop_module(supervisor: &crate::SharedSupervisor, name: &str) -> b
     supervisor.lock().unwrap().stop(name)
 }
 
+/// Clear the manual-running override for `name` (operator stop/delete).
+pub(crate) fn clear_module_manual_running(supervisor: &crate::SharedSupervisor, name: &str) {
+    supervisor.lock().unwrap().clear_manual_running(name);
+}
+
+/// Delete a module (`module_delete`): stop its process, drop its approval entry,
+/// and remove it from every pipeline ordering list. The folder is left on disk
+/// (it will be re-discovered on the next engine start), matching the TUI. Control
+/// surface only (gated in `caller_gate`).
+fn module_delete(
+    supervisor: &crate::SharedSupervisor,
+    config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
+    module_registry: &crate::module_registry::ModuleRegistryPersistence,
+    discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
+    ui_state: &std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
+    sql: &str,
+) -> QueryOutcome {
+    let name = lifecycle_module_name(sql);
+    if name.is_empty() {
+        return QueryOutcome::denied("module_delete requires a module name");
+    }
+    let stopped = stop_module(supervisor, &name);
+    clear_module_manual_running(supervisor, &name);
+    module_registry.remove(&name);
+    crate::config::update_config(config_state, |cfg| {
+        for list in [
+            &mut cfg.inputs,
+            &mut cfg.preprocess_modules,
+            &mut cfg.inprocess_modules,
+            &mut cfg.postprocess_modules,
+        ] {
+            list.retain(|entry| entry.name != name);
+        }
+    });
+    // Drop it from the in-memory discovered list so it leaves the module list now.
+    if let Ok(mut reg) = discovered_registry.lock() {
+        reg.remove(&name);
+    }
+    log_event_broadcast(ui_state, format!("[supervision] deleted {name}"));
+    QueryOutcome::success(
+        serde_json::json!({ "name": name, "deleted": true, "stopped": stopped })
+            .to_string()
+            .into_bytes(),
+    )
+}
+
+/// Toggle a module's `autostart` manifest flag (`module_set_autostart`). Writes
+/// the module's `cockatiel_module_info.json` in place; the engine picks it up on
+/// its next rescan / restart. Control surface only.
+fn module_set_autostart(
+    discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
+    ui_state: &std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
+    sql: &str,
+) -> QueryOutcome {
+    let v: serde_json::Value = match serde_json::from_str(sql) {
+        Ok(v) => v,
+        Err(_) => return QueryOutcome::denied("module_set_autostart requires JSON"),
+    };
+    let name = v.get("name").and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
+    let autostart = v.get("autostart").and_then(|x| x.as_bool()).unwrap_or(false);
+    if name.is_empty() {
+        return QueryOutcome::denied("module_set_autostart requires a module name");
+    }
+    let dir = {
+        let reg = discovered_registry.lock().unwrap();
+        reg.get(&name).map(|m| m.directory.clone())
+    };
+    let Some(dir) = dir else {
+        return QueryOutcome::denied(format!("unknown module: {name}"));
+    };
+    let path = dir.join("cockatiel_module_info.json");
+    let mut root: serde_json::Value = match std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|c| serde_json::from_str(&c).ok())
+    {
+        Some(v) => v,
+        None => return QueryOutcome::denied(format!("cannot read manifest for {name}")),
+    };
+    if let Some(obj) = root.as_object_mut() {
+        obj.insert("autostart".to_string(), serde_json::json!(autostart));
+    } else {
+        return QueryOutcome::denied(format!("malformed manifest for {name}"));
+    }
+    if let Err(e) = std::fs::write(&path, serde_json::to_string(&root).unwrap_or_default()) {
+        return QueryOutcome::denied(format!("cannot write manifest for {name}: {e}"));
+    }
+    // Reflect it in the in-memory discovery so the module list updates now.
+    if let Ok(mut reg) = discovered_registry.lock() {
+        reg.set_autostart(&name, autostart);
+    }
+    log_event_broadcast(
+        ui_state,
+        format!("[supervision] {name} autostart = {autostart}"),
+    );
+    QueryOutcome::success(
+        serde_json::json!({ "name": name, "autostart": autostart })
+            .to_string()
+            .into_bytes(),
+    )
+}
+
+/// Update allowlisted manifest fields for a module (`module_update_manifest`).
+/// Control surface only. Accepts `autostart`/`live_only` (bools), `price`
+/// (`u32`, clamped to the 32-bit cap), `min_rank` (`f32`, clamped 0..=1), and
+/// `authority` (clamped to a valid tier 0..=4). Writes the manifest in place,
+/// updates the in-memory discovery snapshot so the next `module_list` poll sees
+/// it, and broadcasts a log line. Control surface only (gated in `caller_gate`).
+fn module_update_manifest(
+    discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
+    ui_state: &std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
+    sql: &str,
+) -> QueryOutcome {
+    let v: serde_json::Value = match serde_json::from_str::<serde_json::Value>(sql) {
+        Ok(v) if v.is_object() => v,
+        _ => return QueryOutcome::denied("module_update_manifest requires a JSON object"),
+    };
+    let name = v
+        .get("name")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return QueryOutcome::denied("module_update_manifest requires a module name");
+    }
+    let dir = {
+        let reg = discovered_registry.lock().unwrap();
+        reg.get(&name).map(|m| m.directory.clone())
+    };
+    let Some(dir) = dir else {
+        return QueryOutcome::denied(format!("unknown module: {name}"));
+    };
+    let path = dir.join("cockatiel_module_info.json");
+    let mut root: serde_json::Value = match std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|c| serde_json::from_str(&c).ok())
+    {
+        Some(v) => v,
+        None => return QueryOutcome::denied(format!("cannot read manifest for {name}")),
+    };
+    let Some(obj) = root.as_object_mut() else {
+        return QueryOutcome::denied(format!("malformed manifest for {name}"));
+    };
+
+    let max_authority = AUTHORITY_TIERS
+        .iter()
+        .map(|(_, value)| *value)
+        .max()
+        .unwrap_or(4);
+
+    let mut changed: Vec<&'static str> = Vec::new();
+    let mut autostart_val: Option<bool> = None;
+    let mut live_only_val: Option<bool> = None;
+    let mut price_val: Option<u32> = None;
+    let mut min_rank_val: Option<f32> = None;
+    let mut authority_val: Option<u32> = None;
+
+    if let Some(field) = v.get("autostart") {
+        let Some(b) = field.as_bool() else {
+            return QueryOutcome::denied("autostart must be a boolean");
+        };
+        autostart_val = Some(b);
+        changed.push("autostart");
+    }
+    if let Some(field) = v.get("live_only") {
+        let Some(b) = field.as_bool() else {
+            return QueryOutcome::denied("live_only must be a boolean");
+        };
+        live_only_val = Some(b);
+        changed.push("live_only");
+    }
+    if let Some(field) = v.get("price") {
+        let Some(n) = field.as_f64().filter(|n| n.is_finite() && *n >= 0.0) else {
+            return QueryOutcome::denied("price must be a non-negative number");
+        };
+        let clamped = n.min(u32::MAX as f64).floor() as u32;
+        price_val = Some(clamped);
+        changed.push("price");
+    }
+    if let Some(field) = v.get("min_rank") {
+        let Some(n) = field.as_f64().filter(|n| n.is_finite()) else {
+            return QueryOutcome::denied("min_rank must be a finite number");
+        };
+        let clamped = n.clamp(0.0, 1.0) as f32;
+        min_rank_val = Some(clamped);
+        changed.push("min_rank");
+    }
+    if let Some(field) = v.get("authority") {
+        let Some(n) = field.as_u64() else {
+            return QueryOutcome::denied("authority must be a non-negative integer");
+        };
+        let clamped = n.min(max_authority as u64) as u32;
+        authority_val = Some(clamped);
+        changed.push("authority");
+    }
+    if changed.is_empty() {
+        return QueryOutcome::denied(
+            "module_update_manifest requires at least one of autostart, live_only, price, min_rank, authority",
+        );
+    }
+
+    if let Some(b) = autostart_val {
+        obj.insert("autostart".to_string(), serde_json::json!(b));
+    }
+    if let Some(b) = live_only_val {
+        obj.insert("live_only".to_string(), serde_json::json!(b));
+    }
+    if let Some(n) = price_val {
+        obj.insert("price".to_string(), serde_json::json!(n));
+    }
+    if let Some(n) = min_rank_val {
+        obj.insert("min_rank".to_string(), serde_json::json!(n));
+    }
+    if let Some(n) = authority_val {
+        obj.insert("authority".to_string(), serde_json::json!(n));
+    }
+    let pretty = serde_json::to_string_pretty(&root).unwrap_or_default();
+    if let Err(e) = std::fs::write(&path, pretty) {
+        return QueryOutcome::denied(format!("cannot write manifest for {name}: {e}"));
+    }
+    if let Ok(mut reg) = discovered_registry.lock() {
+        reg.mutate_manifest(&name, |m| {
+            if let Some(b) = autostart_val {
+                m.autostart = b;
+            }
+            if let Some(b) = live_only_val {
+                m.live_only = b;
+            }
+            if let Some(n) = price_val {
+                m.price = n;
+            }
+            if let Some(n) = min_rank_val {
+                m.min_rank = n;
+            }
+            if let Some(n) = authority_val {
+                m.authority = n;
+            }
+        });
+    }
+    log_event_broadcast(
+        ui_state,
+        format!("[supervision] {name} manifest updated: {}", changed.join(", ")),
+    );
+    QueryOutcome::success(
+        serde_json::json!({
+            "name": name,
+            "updated": true,
+            "autostart": autostart_val,
+            "live_only": live_only_val,
+            "price": price_val,
+            "min_rank": min_rank_val,
+            "authority": authority_val,
+        })
+        .to_string()
+        .into_bytes(),
+    )
+}
+
+/// Map a manifest capability string to a pipeline ordering stage (mirrors the
+/// TUI supervisor's `config_list_key` and the engine's approval-time
+/// normalization).
+fn duplicate_stage_for_capabilities(capabilities: &str) -> &'static str {
+    match capabilities.trim().to_lowercase().as_str() {
+        "input" | "inputs" | "connection" => "input",
+        "inprocess" | "process" => "inprocess",
+        "postprocess" | "output" | "outputs" | "display" | "post" => "postprocess",
+        _ => "preprocess",
+    }
+}
+
+/// Derive the config.json ordering stage + priority for a duplicate: copy the
+/// source module's placement when it is already ordered, else fall back to its
+/// manifest capability with the same default priority the TUI uses.
+fn duplicate_placement(
+    config: &crate::config::Config,
+    name: &str,
+    capabilities: &str,
+) -> (String, i32) {
+    let lists: [(&str, &[crate::ModuleEntry]); 4] = [
+        ("input", &config.inputs),
+        ("preprocess", &config.preprocess_modules),
+        ("inprocess", &config.inprocess_modules),
+        ("postprocess", &config.postprocess_modules),
+    ];
+    for (label, list) in lists {
+        if let Some(entry) = list.iter().find(|entry| entry.name == name) {
+            return (label.to_string(), entry.priority);
+        }
+    }
+    (duplicate_stage_for_capabilities(capabilities).to_string(), 100)
+}
+
+/// Copy the source module's runtime config (`config.json` + `.env`) into the
+/// duplicate's data dir when present, so the new instance starts with the same
+/// settings/credentials. Never overwrites an existing destination file.
+fn copy_duplicate_runtime_files(source: &str, alias: &str) {
+    let src = crate::module_paths::module_data_dir(source);
+    let dst = crate::module_paths::module_data_dir(alias);
+    if src == dst || !src.is_dir() {
+        return;
+    }
+    if std::fs::create_dir_all(&dst).is_err() {
+        return;
+    }
+    for file in ["config.json", ".env"] {
+        let from = src.join(file);
+        let to = dst.join(file);
+        if from.is_file()
+            && !to.exists()
+            && std::fs::copy(&from, &to).is_ok()
+        {
+            let _ = crate::config::chmod_owner_only(&to);
+        }
+    }
+}
+
+/// Duplicate a module (`module_duplicate`): register an alias sharing the
+/// source's directory/manifest, auto-approve it in modules.json, place it in
+/// the same config.json ordering stage, copy its runtime config, and launch it
+/// as its own process (`--name <alias>`). Control surface only.
+fn module_duplicate(
+    supervisor: &crate::SharedSupervisor,
+    config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
+    module_registry: &crate::module_registry::ModuleRegistryPersistence,
+    discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
+    ui_state: &std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
+    sql: &str,
+) -> QueryOutcome {
+    let name = lifecycle_module_name(sql);
+    if name.is_empty() {
+        return QueryOutcome::denied("module_duplicate requires a module name");
+    }
+    let source = {
+        let reg = discovered_registry.lock().unwrap();
+        match reg.get(&name) {
+            Some(m) => m.clone(),
+            None => return QueryOutcome::denied(format!("unknown module: {name}")),
+        }
+    };
+    let mut alias = String::new();
+    {
+        let reg = discovered_registry.lock().unwrap();
+        for n in 1u32.. {
+            let candidate = format!("{name}-{n}");
+            if reg.get(&candidate).is_none() && module_registry.find(&candidate).is_none() {
+                alias = candidate;
+                break;
+            }
+        }
+    }
+    if alias.is_empty() {
+        return QueryOutcome::denied("could not allocate a duplicate module name");
+    }
+    if let Err(e) = discovered_registry
+        .lock()
+        .unwrap()
+        .duplicate(&name, &alias)
+    {
+        return QueryOutcome::denied(e);
+    }
+    let (position, priority) = {
+        let st = config_state.lock().unwrap();
+        duplicate_placement(&st.config, &name, &source.manifest.capabilities)
+    };
+    module_registry.register(crate::module_registry::RegisteredModule {
+        name: alias.clone(),
+        instance_uuid7: uuid::Uuid::now_v7().to_string(),
+        position: position.clone(),
+        priority,
+        auto_auth: true,
+        auth_token: String::new(),
+    });
+    crate::config::add_module_to_config(config_state, &alias, &position, priority);
+    copy_duplicate_runtime_files(&name, &alias);
+    match start_module(
+        supervisor,
+        config_state,
+        discovered_registry,
+        ui_state,
+        &alias,
+        None,
+        false,
+    ) {
+        Ok(building) => {
+            log_event_broadcast(
+                ui_state,
+                format!("[supervision] duplicated {name} -> {alias} (new process/data dir)"),
+            );
+            QueryOutcome::success(
+                serde_json::json!({
+                    "name": name,
+                    "new_name": alias,
+                    "duplicate": true,
+                    "started": true,
+                    "building": building,
+                })
+                .to_string()
+                .into_bytes(),
+            )
+        }
+        Err(e) => {
+            // Roll back the registration so a failed spawn does not leave a
+            // phantom duplicate in the list/registry.
+            if let Ok(mut reg) = discovered_registry.lock() {
+                reg.remove(&alias);
+            }
+            module_registry.remove(&alias);
+            crate::config::update_config(config_state, |cfg| {
+                for list in [
+                    &mut cfg.inputs,
+                    &mut cfg.preprocess_modules,
+                    &mut cfg.inprocess_modules,
+                    &mut cfg.postprocess_modules,
+                ] {
+                    list.retain(|entry| entry.name != alias);
+                }
+            });
+            QueryOutcome::denied(format!(
+                "failed to start duplicate module {alias}: {e}"
+            ))
+        }
+    }
+}
+
+/// Clear a module's `.env` and `config.json` values (`module_clear_config`),
+/// keeping keys/structure. Control surface only (gated in `caller_gate`).
+fn module_clear_config(
+    discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
+    ui_state: &std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
+    sql: &str,
+) -> QueryOutcome {
+    let name = lifecycle_module_name(sql);
+    if name.is_empty() {
+        return QueryOutcome::denied("module_clear_config requires a module name");
+    }
+    let result = {
+        let reg = discovered_registry.lock().unwrap();
+        crate::config_io::clear_module_config(&reg, &name)
+    };
+    match result {
+        Ok(()) => {
+            log_event_broadcast(
+                ui_state,
+                format!("[supervision] cleared {name}'s config values (.env + config.json)"),
+            );
+            QueryOutcome::success(
+                serde_json::json!({ "name": name, "cleared": true })
+                    .to_string()
+                    .into_bytes(),
+            )
+        }
+        Err(e) => QueryOutcome::denied(format!("failed to clear {name}'s config: {e}")),
+    }
+}
+
 /// Whether the engine currently has a live child for `name`.
 pub(crate) fn module_running(supervisor: &crate::SharedSupervisor, name: &str) -> bool {
     supervisor.lock().unwrap().running(name)
 }
 
+/// Whether the engine has an in-flight async build for `name`.
+pub(crate) fn module_building(supervisor: &crate::SharedSupervisor, name: &str) -> bool {
+    supervisor.lock().unwrap().is_building(name)
+}
+
+/// Whether a manual-restart hold is active for `name` (expired holds prune).
+pub(crate) fn module_restarting(supervisor: &crate::SharedSupervisor, name: &str) -> bool {
+    supervisor.lock().unwrap().is_restarting(name)
+}
+
+/// Whether `name` has an operator manual-running override (survives restart
+/// hold expiry; profile reconcile treats it as wanted).
+pub(crate) fn module_manually_running(
+    supervisor: &crate::SharedSupervisor,
+    name: &str,
+) -> bool {
+    supervisor.lock().unwrap().is_manual_running(name)
+}
+
+/// How long a live `ChannelStats` report is trusted without a refresh. Adapters
+/// poll every ~30s, so this only drops entries whose reporter died/stalled
+/// (which would otherwise keep the engine "live" forever).
+const CHANNEL_LIVE_STALE_MS: i64 = 5 * 60 * 1000;
+
 /// Whether ANY channel is currently live. A manual override (set by
 /// `stream_set_live`) wins over the adapter-pushed `ChannelStats`; with no
-/// override, any adapter-pushed `is_live` makes it live.
+/// override, any *fresh* adapter-pushed `is_live` makes it live. A stale entry
+/// (no refresh for [`CHANNEL_LIVE_STALE_MS`], or a bogus/non-positive timestamp)
+/// is ignored so a dead adapter cannot pin the engine live.
 pub(crate) fn any_stream_live(
     channel_stats: &crate::SharedChannelStats,
     stream_override: &crate::SharedStreamOverride,
@@ -1336,7 +2450,10 @@ pub(crate) fn any_stream_live(
     if let Some(forced) = *stream_override.lock().unwrap() {
         return forced;
     }
-    channel_stats.lock().unwrap().values().any(|e| e.is_live)
+    let now = now_ms();
+    channel_stats.lock().unwrap().values().any(|e| {
+        e.is_live && (e.updated_at <= 0 || now.saturating_sub(e.updated_at) < CHANNEL_LIVE_STALE_MS)
+    })
 }
 
 /// The body of each branch, reached only once [`caller_gate`] has admitted the
@@ -1364,6 +2481,7 @@ async fn dispatch(
         shutdown,
         peer_loopback,
         module_metrics,
+        stats_db,
         supervisor,
         ..
     } = ctx;
@@ -1407,6 +2525,28 @@ async fn dispatch(
             // this is a low-frequency control query, not the message hot path.
             crate::config::refresh_config(config_state);
             let config = get_config(config_state);
+            // Profile membership is rendered per-row so a UI can show which
+            // profiles each module belongs to, marking the active one.
+            let mut profiles_cfg = config.profiles.clone();
+            profiles_cfg.normalize_styles();
+            let active_profile =
+                profiles_cfg.active_name(any_stream_live(ctx.channel_stats, ctx.stream_override));
+            // name -> {abbr, color} for every profile, so a UI can render each
+            // membership with its custom label and color.
+            let profile_styles: serde_json::Map<String, serde_json::Value> = profiles_cfg
+                .names()
+                .into_iter()
+                .map(|n| {
+                    let d = profiles_cfg.def(&n);
+                    (
+                        n,
+                        serde_json::json!({
+                            "abbr": d.map(|x| x.abbr.clone()).unwrap_or_default(),
+                            "color": d.map(|x| x.color.clone()).unwrap_or_default(),
+                        }),
+                    )
+                })
+                .collect();
             let sessions = auth_store.values();
             // Aggregate module-loading state for the TUI's status bar — see
             // [`module_load_counts`] for the expected / liveness rules. Snapshot
@@ -1473,8 +2613,10 @@ async fn dispatch(
                     exposed_values,
                     config_complete,
                 );
-                entry["building"] =
-                    serde_json::json!(module_running(supervisor, name) && !live_names.contains(name));
+                entry["building"] = serde_json::json!(
+                    module_building(supervisor, name)
+                        || (module_running(supervisor, name) && !live_names.contains(name))
+                );
                 entries.insert(name.clone(), entry);
             }
 
@@ -1580,10 +2722,51 @@ async fn dispatch(
                 let pids = supervisor.lock().unwrap().pids();
                 crate::supervision::sample_process_rss(&pids)
             };
+            let (adapter_names, locked_names, control_names): (
+                std::collections::HashSet<String>,
+                std::collections::HashSet<String>,
+                std::collections::HashSet<String>,
+            ) = {
+                let reg = discovered_registry.lock().unwrap();
+                let mut adapters = std::collections::HashSet::new();
+                let mut locked = std::collections::HashSet::new();
+                let mut controls = std::collections::HashSet::new();
+                for (n, m) in reg.iter() {
+                    let adapt = m.manifest.is_adapter();
+                    let control = m.manifest.capabilities == "control"
+                        || m.manifest.kind == "tui"
+                        || m.manifest.permissions.iter().any(|p| p == "surface:control");
+                    if adapt {
+                        adapters.insert(n.clone());
+                    }
+                    if control {
+                        controls.insert(n.clone());
+                    }
+                    // Not manageable from a profile: control surfaces and
+                    // interactive terminal modules are always on / user-run.
+                    // Adapters ARE profile-managed (an operator may want to omit
+                    // one platform, e.g. disable the bot on Twitch while live).
+                    if control || m.manifest.terminal {
+                        locked.insert(n.clone());
+                    }
+                }
+                (adapters, locked, controls)
+            };
             for (name, entry) in entries.iter_mut() {
                 // Rows that only ever came from modules.json / live sessions
                 // still carry the TUI's SEMVER + GIT + COLOUR columns, empty.
                 apply_module_row_defaults(entry);
+                // Built-in control surfaces (cockatiel-tui etc.) are skipped by
+                // discovery (`kind: tui`), so classify them via their compat
+                // permissions too — otherwise they would fall into [ADAPTERS].
+                let builtin_control = crate::builtin_core_permissions(name)
+                    .iter()
+                    .any(|p| *p == crate::PERM_SURFACE_CONTROL);
+                let is_control = control_names.contains(name) || builtin_control;
+                entry["is_adapter"] = serde_json::json!(adapter_names.contains(name));
+                entry["profile_locked"] =
+                    serde_json::json!(locked_names.contains(name) || is_control);
+                entry["is_control"] = serde_json::json!(is_control);
                 let ram_bytes = fresh_ram
                     .get(name)
                     .copied()
@@ -1594,6 +2777,12 @@ async fn dispatch(
                 entry["modules_configured"] = serde_json::json!(modules_configured);
                 entry["modules_live"] = serde_json::json!(modules_live);
                 entry["modules_ready"] = serde_json::json!(modules_ready);
+                let membership = profiles_cfg.containing(name);
+                entry["in_active_profile"] =
+                    serde_json::json!(membership.iter().any(|p| p == &active_profile));
+                entry["profiles"] = serde_json::json!(membership);
+                entry["active_profile"] = serde_json::json!(active_profile);
+                entry["profile_styles"] = serde_json::Value::Object(profile_styles.clone());
             }
 
             // Refresh the in-memory gates from the LIVE manifests so a
@@ -1636,8 +2825,13 @@ async fn dispatch(
             } else {
                 serde_json::Value::Null
             };
-            let json =
-                engine_info_json(config.port, pin, &config.timeline_database_location).to_string();
+            let json = engine_info_json(
+                config.port,
+                pin,
+                &config.timeline_database_location,
+                &config.command_token,
+            )
+            .to_string();
             QueryOutcome::success(json.into_bytes())
         }
         QueryRoute::PipelineSetPaused => {
@@ -1804,19 +2998,22 @@ async fn dispatch(
             // actor (human trigger) is verified first.
             mod_virtual_query(
                 user_db_client,
+                db,
+                orchestrator,
+                ui_state,
+                discovered_registry,
                 query_id,
                 sql,
-                ui_state,
                 module_name,
                 permissions,
             )
             .await
             .into()
         }
-        QueryRoute::ChatCommend | QueryRoute::ChatReprimand => {
-            // Chat-command ratings (commend/reprimand modules):
+        QueryRoute::ChatMerit | QueryRoute::ChatDemerit => {
+            // Chat-command ratings (merit/demerit modules):
             // ANY verified user may rate another user (no mod
-            // status required). The 24h reprimand cooldown is
+            // status required). The 24h demerit cooldown is
             // enforced in the user-db rating_history.
             chat_rating_virtual_query(
                 db,
@@ -1833,6 +3030,20 @@ async fn dispatch(
         QueryRoute::ChatVerifyIdentity => {
             // Identity bootstrap / write-through — term-chat only.
             chat_verify_identity_virtual_query(
+                user_db_client,
+                sql,
+                ui_state,
+                module_name,
+                permissions,
+            )
+            .await
+            .into()
+        }
+        QueryRoute::ChatSetSponsor => {
+            // Platform-verified sponsor status only (Discord boosts, etc.).
+            // Handler-gated on the narrow `sponsor:write` permission; it can
+            // never grant mod/admin/owner.
+            chat_set_sponsor_virtual_query(
                 user_db_client,
                 sql,
                 ui_state,
@@ -1984,6 +3195,16 @@ async fn dispatch(
             // A platform adapter reports the result of applying a revision.
             stream_control_status_write(ctx.stream_schedule, sql)
         }
+        QueryRoute::PlatformPollCommand => {
+            platform_poll_command_write(ctx.platform_polls, sql)
+        }
+        QueryRoute::PlatformPollControl => platform_poll_control_read(ctx.platform_polls),
+        QueryRoute::PlatformPollReport => {
+            platform_poll_report_write(ctx.platform_polls, sql)
+        }
+        QueryRoute::PlatformPollStatus => {
+            platform_poll_status_read(ctx.platform_polls, sql)
+        }
         QueryRoute::ModuleStart => {
             // The control surface asks the engine to launch a module child.
             module_lifecycle(supervisor, config_state, discovered_registry, ui_state, ModuleAction::Start, sql)
@@ -2001,6 +3222,101 @@ async fn dispatch(
                 sql,
             )
         }
+        QueryRoute::ModuleDelete => {
+            module_delete(supervisor, config_state, module_registry, discovered_registry, ui_state, sql)
+        }
+        QueryRoute::ModuleSetAutostart => {
+            module_set_autostart(discovered_registry, ui_state, sql)
+        }
+        QueryRoute::ModuleUpdateManifest => {
+            module_update_manifest(discovered_registry, ui_state, sql)
+        }
+        QueryRoute::ModuleClearConfig => {
+            module_clear_config(discovered_registry, ui_state, sql)
+        }
+        QueryRoute::ModuleDuplicate => module_duplicate(
+            supervisor,
+            config_state,
+            module_registry,
+            discovered_registry,
+            ui_state,
+            sql,
+        ),
+        QueryRoute::ProfileList => {
+            let any_live = any_stream_live(ctx.channel_stats, ctx.stream_override);
+            crate::profiles::profile_list(config_state, any_live)
+        }
+        QueryRoute::ProfileCreate => crate::profiles::profile_create(config_state, sql),
+        QueryRoute::ProfileDelete => crate::profiles::profile_delete(config_state, sql),
+        QueryRoute::ProfileRename => crate::profiles::profile_rename(config_state, sql),
+        QueryRoute::ProfileSetModules => {
+            crate::profiles::profile_set_modules(
+                config_state,
+                discovered_registry,
+                module_registry,
+                auth_store,
+                sql,
+            )
+        }
+        QueryRoute::ProfileSetActive => crate::profiles::profile_set_active(config_state, sql),
+        QueryRoute::ProfileSetStyle => crate::profiles::profile_set_style(config_state, sql),
+        QueryRoute::ConfigTargets => {
+            let st = config_state.lock().unwrap();
+            let reg = discovered_registry.lock().unwrap();
+            let v = crate::config_io::targets(&st, &reg);
+            QueryOutcome {
+                success: true,
+                result_blob: v.to_string().into_bytes(),
+                error: String::new(),
+            }
+        }
+        QueryRoute::ConfigRead => {
+            let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or_default();
+            let target = payload.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let source = payload.get("source").and_then(|v| v.as_str()).unwrap_or("json");
+            let st = config_state.lock().unwrap();
+            let reg = discovered_registry.lock().unwrap();
+            match crate::config_io::read(&st, &reg, target, source) {
+                Ok(v) => QueryOutcome {
+                    success: true,
+                    result_blob: v.to_string().into_bytes(),
+                    error: String::new(),
+                },
+                Err(e) => QueryOutcome {
+                    success: false,
+                    result_blob: Vec::new(),
+                    error: e,
+                },
+            }
+        }
+        QueryRoute::ConfigWrite => {
+            let payload: serde_json::Value = match serde_json::from_str(sql) {
+                Ok(v) => v,
+                Err(_) => {
+                    return QueryOutcome {
+                        success: false,
+                        result_blob: Vec::new(),
+                        error: "config_write requires JSON".to_string(),
+                    }
+                }
+            };
+            let target = payload.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let source = payload.get("source").and_then(|v| v.as_str()).unwrap_or("json");
+            let st = config_state.lock().unwrap();
+            let reg = discovered_registry.lock().unwrap();
+            match crate::config_io::write(&st, &reg, target, source, &payload) {
+                Ok(()) => QueryOutcome {
+                    success: true,
+                    result_blob: b"{\"ok\":true}".to_vec(),
+                    error: String::new(),
+                },
+                Err(e) => QueryOutcome {
+                    success: false,
+                    result_blob: Vec::new(),
+                    error: e,
+                },
+            }
+        }
         QueryRoute::UserdbBlock => {
             // Global block / unblock. Any authenticated module reaches the
             // handler; `userdb_virtual_query` → `resolve_block_actor_and_target`
@@ -2008,6 +3324,7 @@ async fn dispatch(
             userdb_virtual_query(
                 user_db_client,
                 orchestrator,
+                discovered_registry,
                 query_id,
                 sql,
                 ui_state,
@@ -2016,6 +3333,50 @@ async fn dispatch(
             )
             .await
             .into()
+        }
+        QueryRoute::UserdbMeta => {
+            // Read-only presentation metadata for web-chat. Same client the
+            // sibling userdb handler uses; only uuid7 + display fields leave.
+            userdb_meta_virtual_query(user_db_client, sql).await.into()
+        }
+        QueryRoute::UserdbProfile => {
+            userdb_profile_virtual_query(user_db_client, sql).await.into()
+        }
+        QueryRoute::UserdbSetColor => {
+            userdb_set_color_virtual_query(user_db_client, sql).await.into()
+        }
+        QueryRoute::UserdbLinkChannels => {
+            userdb_link_channels_virtual_query(user_db_client, sql).await.into()
+        }
+        QueryRoute::UserdbGetAchievementState => {
+            userdb_get_achievement_state_virtual_query(user_db_client, sql)
+                .await
+                .into()
+        }
+        QueryRoute::UserdbGrantRewards => {
+            userdb_grant_rewards_virtual_query(user_db_client, sql)
+                .await
+                .into()
+        }
+        QueryRoute::UserdbSetEquipped => {
+            userdb_set_equipped_virtual_query(user_db_client, sql)
+                .await
+                .into()
+        }
+        QueryRoute::UserdbAchievementCandidates => {
+            userdb_achievement_candidates_virtual_query(user_db_client, sql)
+                .await
+                .into()
+        }
+        QueryRoute::UserdbGetUserConfig => {
+            userdb_get_user_config_virtual_query(user_db_client, sql)
+                .await
+                .into()
+        }
+        QueryRoute::UserdbUpdateUserConfig => {
+            userdb_update_user_config_virtual_query(user_db_client, sql)
+                .await
+                .into()
         }
         QueryRoute::ModuleBansReport => {
             // A chat module's current bans. Replace that module's slice of the
@@ -2034,7 +3395,24 @@ async fn dispatch(
             // module, so a caller cannot claim another module's footprint by
             // putting a name in the payload. Malformed, zero, or absurd values
             // are refused outright rather than poisoning the shared map.
-            apply_module_metrics_report(module_metrics, module_name, sql)
+            let outcome = apply_module_metrics_report(module_metrics, module_name, sql);
+            // Also record the sample(s) in the stats DB: `rss_bytes` as "ram",
+            // plus any extra named `metrics` the module reports (cpu/gpu/disk/…).
+            if outcome.success {
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(sql) {
+                    if let Some(rss) = v.get("rss_bytes").and_then(|x| x.as_f64()) {
+                        let _ = stats_db.ingest(module_name, "ram", rss as f32).await;
+                    }
+                    if let Some(map) = v.get("metrics").and_then(|x| x.as_object()) {
+                        for (metric, value) in map {
+                            if let Some(num) = value.as_f64() {
+                                let _ = stats_db.ingest(module_name, metric, num as f32).await;
+                            }
+                        }
+                    }
+                }
+            }
+            outcome
         }
         QueryRoute::UserdbFamily => {
             // User database is engine-internal — only the TUI
@@ -2042,6 +3420,7 @@ async fn dispatch(
             userdb_virtual_query(
                 user_db_client,
                 orchestrator,
+                discovered_registry,
                 query_id,
                 sql,
                 ui_state,
@@ -2159,6 +3538,87 @@ async fn dispatch(
                 ))
             }
         }
+        QueryRoute::DbInfo => {
+            let cfg = get_config(config_state);
+            let now = now_ms();
+            let _ = now;
+            let size_of = |p: &std::path::Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+            let tl = std::path::PathBuf::from(&cfg.timeline_database_location);
+            let arch = std::path::PathBuf::from(&cfg.timeline_archive_location);
+            let st = std::path::PathBuf::from(&cfg.stats_database_location);
+            let stats_info = stats_db.info().await.unwrap_or(serde_json::Value::Null);
+            let v = serde_json::json!({
+                "targets": [
+                    {"id": "timeline", "label": "timeline (scratch)", "path": tl.display().to_string(), "exists": tl.exists(), "size_bytes": size_of(&tl)},
+                    {"id": "archive", "label": "timeline archive", "path": arch.display().to_string(), "exists": arch.exists(), "size_bytes": size_of(&arch)},
+                    {"id": "stats", "label": "stats.db", "path": st.display().to_string(), "exists": st.exists(), "size_bytes": size_of(&st), "info": stats_info},
+                ]
+            });
+            QueryOutcome { success: true, result_blob: v.to_string().into_bytes(), error: String::new() }
+        }
+        QueryRoute::DbCleanupPreview | QueryRoute::DbCleanup => {
+            let payload: serde_json::Value = match serde_json::from_str(sql) {
+                Ok(v) => v,
+                Err(_) => {
+                    return QueryOutcome { success: false, result_blob: Vec::new(), error: "cleanup requires JSON".to_string() };
+                }
+            };
+            let target = payload.get("target").and_then(|v| v.as_str()).unwrap_or("");
+            let days = payload.get("older_than_days").and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+            let cutoff = now_ms().saturating_sub(days * 86_400_000);
+            if target != "stats" {
+                return QueryOutcome { success: false, result_blob: Vec::new(), error: format!("cleanup not supported for target: {target}") };
+            }
+            if route == QueryRoute::DbCleanupPreview {
+                match stats_db.count_older(cutoff).await {
+                    Ok(n) => QueryOutcome { success: true, result_blob: serde_json::json!({"target": target, "older_than_days": days, "count": n}).to_string().into_bytes(), error: String::new() },
+                    Err(e) => QueryOutcome { success: false, result_blob: Vec::new(), error: e },
+                }
+            } else {
+                match stats_db.delete_older(cutoff).await {
+                    Ok(()) => QueryOutcome { success: true, result_blob: serde_json::json!({"target": target, "ok": true}).to_string().into_bytes(), error: String::new() },
+                    Err(e) => QueryOutcome { success: false, result_blob: Vec::new(), error: e },
+                }
+            }
+        }
+        QueryRoute::StatsChart => {
+            let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or_default();
+            let metric = payload.get("metric").and_then(|v| v.as_str()).unwrap_or("");
+            if metric.is_empty() {
+                return QueryOutcome {
+                    success: false,
+                    result_blob: Vec::new(),
+                    error: "stats_chart requires a metric".to_string(),
+                };
+            }
+            let source = payload.get("source").and_then(|v| v.as_str());
+            let window_secs = payload.get("window_secs").and_then(|v| v.as_u64()).unwrap_or(3600) as u32;
+            let buckets = payload.get("buckets").and_then(|v| v.as_u64()).unwrap_or(60) as u32;
+            match stats_db.chart(metric, source, window_secs, buckets).await {
+                Ok(v) => QueryOutcome {
+                    success: true,
+                    result_blob: v.to_string().into_bytes(),
+                    error: String::new(),
+                },
+                Err(e) => QueryOutcome {
+                    success: false,
+                    result_blob: Vec::new(),
+                    error: e,
+                },
+            }
+        }
+        QueryRoute::StatsMetrics => match stats_db.metrics().await {
+            Ok(v) => QueryOutcome {
+                success: true,
+                result_blob: v.to_string().into_bytes(),
+                error: String::new(),
+            },
+            Err(e) => QueryOutcome {
+                success: false,
+                result_blob: Vec::new(),
+                error: e,
+            },
+        },
         QueryRoute::Stats => {
             // One-shot timeline aggregates for the control surface (the TUI
             // used to fire six raw-SQL stats queries every poll). Computed
@@ -2174,13 +3634,12 @@ async fn dispatch(
                 .unwrap_or(0);
 
             let min_persisted_at_ms = if params.window_secs == 0 {
-                db.execute_query(
+                db.fanout_min(
                     "SELECT MIN(persisted_at) AS m FROM timeline_events WHERE persisted_at IS NOT NULL AND pipeline_status != 'audit'",
                 )
                 .await
                 .ok()
-                .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
-                .and_then(|v| v.get(0).and_then(|r| r.get("m")).and_then(|m| m.as_i64()))
+                .flatten()
             } else {
                 None
             };
@@ -2195,7 +3654,8 @@ async fn dispatch(
             // expensive part: they are full-table scans that only change as
             // messages reach a terminal state, yet the TUI polls them every 2s.
             // Cache them for a short window so a long stream doesn't re-scan the
-            // whole (growing) timeline on every poll.
+            // whole (growing) timeline on every poll. Each count fans out across
+            // the scratch and the archive (rotation partitions the timeline).
             let aggregates = {
                 let cached = ui_state
                     .lock()
@@ -2207,55 +3667,66 @@ async fn dispatch(
                     val
                 } else {
                     let mut agg = serde_json::Map::new();
-                    if let Some(v) = db
-                        .execute_query(
+                    if let Ok(n) = db
+                        .fanout_sum(
                             "SELECT COUNT(*) AS n FROM timeline_events WHERE pipeline_status != 'audit'",
                         )
                         .await
-                        .ok()
-                        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
                     {
-                        agg.insert("total_messages".into(), v[0]["n"].clone());
+                        agg.insert("total_messages".into(), serde_json::json!(n));
                     }
-                    if let Some(v) = db
-                        .execute_query(
-                            "SELECT COUNT(DISTINCT user_uuid7) AS n FROM timeline_events WHERE user_uuid7 != '' AND user_uuid7 IS NOT NULL AND pipeline_status != 'audit'",
-                        )
-                        .await
-                        .ok()
-                        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
-                    {
-                        agg.insert("total_users".into(), v[0]["n"].clone());
+                    if let Ok(n) = db.fanout_distinct_users().await {
+                        agg.insert("total_users".into(), serde_json::json!(n));
                     }
-                    if let Some(v) = db
-                        .execute_query(
+                    if let Ok(n) = db
+                        .fanout_sum(
                             "SELECT COUNT(*) AS n FROM timeline_events WHERE command != '' AND command IS NOT NULL AND pipeline_status != 'audit'",
                         )
                         .await
-                        .ok()
-                        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
                     {
-                        agg.insert("total_commands".into(), v[0]["n"].clone());
+                        agg.insert("total_commands".into(), serde_json::json!(n));
                     }
-                    if let Some(v) = db
-                        .execute_query(
+                    if let Ok(rows) = db
+                        .fanout_group_counts(
                             "SELECT platform, COUNT(*) AS n FROM timeline_events WHERE pipeline_status != 'audit' GROUP BY platform",
+                            "platform",
                         )
                         .await
-                        .ok()
-                        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
                     {
-                        agg.insert("platform_counts".into(), v);
+                        agg.insert(
+                            "platform_counts".into(),
+                            serde_json::Value::Array(
+                                rows.into_iter()
+                                    .map(|(platform, n)| serde_json::json!({"platform": platform, "n": n}))
+                                    .collect(),
+                            ),
+                        );
                     }
-                    if let Some(v) = db
-                        .execute_query(
-                            "SELECT platform, COUNT(*) AS n FROM timeline_events WHERE pipeline_status = 'failed' GROUP BY platform",
-                        )
+                    if let Ok(rows) = db
+                        .fanout_group_counts(&platform_errors_sql(), "platform")
                         .await
-                        .ok()
-                        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
                     {
-                        agg.insert("platform_errors".into(), v);
+                        agg.insert(
+                            "platform_errors".into(),
+                            serde_json::Value::Array(
+                                rows.into_iter()
+                                    .map(|(platform, n)| serde_json::json!({"platform": platform, "n": n}))
+                                    .collect(),
+                            ),
+                        );
+                    }
+                    if let Ok(rows) = db
+                        .fanout_group_counts(&audit_rejections_sql(), "platform")
+                        .await
+                    {
+                        agg.insert(
+                            "audit_rejections".into(),
+                            serde_json::Value::Array(
+                                rows.into_iter()
+                                    .map(|(platform, n)| serde_json::json!({"platform": platform, "n": n}))
+                                    .collect(),
+                            ),
+                        );
                     }
                     let val = serde_json::Value::Object(agg);
                     ui_state.lock().unwrap().stats_cache = Some((now_ms, val.clone()));
@@ -2268,18 +3739,14 @@ async fn dispatch(
                 _ => serde_json::Map::new(),
             };
 
-            let chart_data = db
-                .execute_query(&format!(
-                    "SELECT (persisted_at / {bucket}) * {bucket} AS bucket, platform, COUNT(*) AS n FROM timeline_events WHERE persisted_at >= {start} AND persisted_at <= {end} AND pipeline_status != 'audit' GROUP BY bucket, platform ORDER BY bucket ASC",
-                    bucket = range.bucket_ms,
-                    start = range.start_ms,
-                    end = range.end_ms,
-                ))
-                .await
-                .ok()
-                .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok());
-            if let Some(v) = chart_data {
-                out.insert("chart_data".into(), v);
+            let chart_sql = format!(
+                "SELECT (persisted_at / {bucket}) * {bucket} AS bucket, platform, COUNT(*) AS n FROM timeline_events WHERE persisted_at >= {start} AND persisted_at <= {end} AND pipeline_status != 'audit' GROUP BY bucket, platform ORDER BY bucket ASC",
+                bucket = range.bucket_ms,
+                start = range.start_ms,
+                end = range.end_ms,
+            );
+            if let Ok(v) = db.fanout_chart(&chart_sql).await {
+                out.insert("chart_data".into(), serde_json::Value::Array(v));
             }
             out.insert("chart_start_ms".into(), serde_json::json!(range.start_ms));
             out.insert("chart_end_ms".into(), serde_json::json!(range.end_ms));
@@ -2296,6 +3763,25 @@ async fn dispatch(
         // denies Unsupported, but it exists so the match is exhaustive).
         QueryRoute::Unsupported => QueryOutcome::denied("query denied: no such operation"),
     }
+}
+
+/// Genuine failures only: a failed row whose `error_message` is NOT the
+/// moderator-rejection marker. `IS NULL` is included so pre-consolidation /
+/// stranded failures with no reason still count as platform errors.
+pub(crate) fn platform_errors_sql() -> String {
+    format!(
+        "SELECT platform, COUNT(*) AS n FROM timeline_events WHERE pipeline_status = 'failed' AND (error_message IS NULL OR error_message != '{}') GROUP BY platform",
+        crate::database::AUDIT_REJECTED_ERROR
+    )
+}
+
+/// Moderator-rejected audit holds (tracked separately so they stay visible
+/// without inflating platform errors).
+pub(crate) fn audit_rejections_sql() -> String {
+    format!(
+        "SELECT platform, COUNT(*) AS n FROM timeline_events WHERE pipeline_status = 'failed' AND error_message = '{}' GROUP BY platform",
+        crate::database::AUDIT_REJECTED_ERROR
+    )
 }
 
 /// The timeline SQL predicate for the "logs" cleanup class: module
@@ -2327,10 +3813,16 @@ async fn user_activity_virtual_query(
         .unwrap_or(240);
     let now_ms = now_ms();
 
-    let rows = match db.user_activity_rows(uuid7, 0, now_ms).await {
+    let mut rows = match db.user_activity_rows(uuid7, 0, now_ms).await {
         Ok(r) => r,
         Err(e) => return (false, Vec::new(), format!("user_activity query failed: {e}")),
     };
+    // Fan out to the archive (rotation partitions the timeline) and re-sort so
+    // the buckets below walk time in order across both partitions.
+    if let Ok(mut archived) = db.user_activity_rows_archive(uuid7, 0, now_ms).await {
+        rows.append(&mut archived);
+    }
+    rows.sort_unstable_by_key(|r| r.0);
     let earliest = rows.first().map(|r| r.0).unwrap_or(now_ms);
     let raw_start = if window_secs > 0 {
         now_ms - (window_secs as i64) * 1000
@@ -2341,7 +3833,7 @@ async fn user_activity_virtual_query(
     let span_ms = (now_ms - start_ms).max(1);
     let bucket_ms = (span_ms / columns.max(1) as i64).max(1);
 
-    // (messages, commands, score, commendations, reprimands, donations)
+    // (messages, commands, score, merits, demerits, donations)
     type Bucket = (i64, i64, i64, i64, i64, i64);
     let mut buckets: std::collections::HashMap<i64, Bucket> = std::collections::HashMap::new();
 
@@ -2368,7 +3860,7 @@ async fn user_activity_virtual_query(
         }
     }
 
-    // Commendations / reprimands come from the user-db rating_history, not the
+    // Merits / demerits come from the user-db rating_history, not the
     // timeline.
     let history = client
         .get_rating_history(uuid7, "", 100_000, 0)
@@ -2380,7 +3872,7 @@ async fn user_activity_virtual_query(
         }
         let key = (entry.created_at / bucket_ms) * bucket_ms;
         let b = buckets.entry(key).or_insert((0, 0, 0, 0, 0, 0));
-        if entry.kind == "commend" {
+        if entry.kind == "merit" {
             b.3 += 1;
         } else {
             b.4 += 1;
@@ -2398,8 +3890,8 @@ async fn user_activity_virtual_query(
                 "messages": b.0,
                 "commands": b.1,
                 "score": b.2,
-                "commendations": b.3,
-                "reprimands": b.4,
+                "merits": b.3,
+                "demerits": b.4,
                 "donations": b.5,
             })
         })
@@ -2461,8 +3953,11 @@ async fn timeline_list_virtual_query(db: &DatabaseManager, sql: &str) -> (bool, 
     let limit = payload.get("limit").and_then(|v| v.as_i64()).unwrap_or(100) as i32;
     let offset = payload.get("offset").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
 
-    let events = db
-        .query_timeline(
+    // Fan out events across the scratch and archive (rotation partitions the
+    // timeline), merge, sort newest-first, then paginate in Rust.
+    let mut merged: Vec<serde_json::Value> = Vec::new();
+    for part in [
+        db.query_timeline(
             None,
             event_type,
             platform,
@@ -2472,15 +3967,48 @@ async fn timeline_list_virtual_query(db: &DatabaseManager, sql: &str) -> (bool, 
             None,
             since_ms,
             status,
-            limit,
-            offset,
+            500,
+            0,
         )
-        .await
-        .unwrap_or_else(|e| {
-            serde_json::json!({"error": e}).to_string()
-        });
+        .await,
+        db.query_timeline_archive(
+            None,
+            event_type,
+            platform,
+            None,
+            None,
+            None,
+            None,
+            since_ms,
+            status,
+            500,
+            0,
+        )
+        .await,
+    ] {
+        if let Some(arr) = part
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v.as_array().cloned())
+        {
+            merged.extend(arr);
+        }
+    }
+    merged.sort_by(|a, b| {
+        let pa = a.get("persisted_at").and_then(|v| v.as_i64()).unwrap_or(0);
+        let pb = b.get("persisted_at").and_then(|v| v.as_i64()).unwrap_or(0);
+        pb.cmp(&pa)
+    });
+    let skip = offset.max(0) as usize;
+    let page: Vec<serde_json::Value> = merged
+        .into_iter()
+        .skip(skip)
+        .take(limit.max(0) as usize)
+        .collect();
+    let events = serde_json::to_string(&page).unwrap_or_else(|_| "[]".to_string());
 
-    // Per-class counts (full-table counts; the viewer is on-demand, not polled).
+    // Per-class counts (full-table counts; the viewer is on-demand, not polled),
+    // fanned out across scratch + archive.
     let mut counts = serde_json::Map::new();
     for (name, pred) in [
         ("total", None),
@@ -2494,13 +4022,8 @@ async fn timeline_list_virtual_query(db: &DatabaseManager, sql: &str) -> (bool, 
             Some(p) => format!("SELECT COUNT(*) AS n FROM timeline_events WHERE {p}"),
             None => "SELECT COUNT(*) AS n FROM timeline_events".to_string(),
         };
-        if let Some(v) = db
-            .execute_query(&sql)
-            .await
-            .ok()
-            .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
-        {
-            counts.insert(name.to_string(), v[0]["n"].clone());
+        if let Ok(n) = db.fanout_sum(&sql).await {
+            counts.insert(name.to_string(), serde_json::json!(n));
         }
     }
 
@@ -3142,9 +4665,809 @@ pub(crate) fn block_appeal_targets(registry: &ModuleRegistry) -> Vec<String> {
     registry.modules_with_permission("block:appeal-resolve")
 }
 
+async fn userdb_meta_virtual_query(
+    client: &SharedUserDbClient,
+    sql: &str,
+) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = match serde_json::from_str(sql) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                false,
+                Vec::new(),
+                format!("Invalid userdb meta payload: {}", e),
+            )
+        }
+    };
+
+    let mut users = Vec::new();
+    if let Some(uuids) = payload.get("uuids").and_then(|v| v.as_array()) {
+        for uuid in uuids.iter().take(200) {
+            let uuid = match uuid.as_str() {
+                Some(u) if !u.is_empty() => u,
+                _ => continue,
+            };
+            match client.get_user(uuid, "", "", "").await {
+                Ok(resp) if resp.success => {
+                    if let Some(user) = resp.user {
+                        users.push(serde_json::json!({
+                            "uuid7": user.uuid7,
+                            "head_background_color": user.head_background_color,
+                            "accent_color": user.accent_color,
+                            "message_animation": user.message_animation,
+                            "avatar_url": user.avatar_url,
+                            "achievement_count": user.achievement_count,
+                            "badge_count": user.badge_count,
+                            "badge_shelf": user.badge_shelf.iter().map(user_badge_to_json).collect::<Vec<_>>(),
+                        }));
+                    }
+                }
+                // Skip per-user errors; the batch must not fail wholesale.
+                _ => {}
+            }
+        }
+    }
+
+    let body = serde_json::to_vec(&serde_json::json!({
+        "success": true,
+        "users": users,
+    }))
+    .unwrap_or_default();
+    (true, body, String::new())
+}
+
+/// Resolve a `{ "uuid7": ... }` or `{ "platform": ..., "handle": ... }`
+/// user reference from a query payload.
+async fn resolve_profile_user(
+    client: &SharedUserDbClient,
+    payload: &serde_json::Value,
+) -> Result<crate::user_db_client::proto::User, String> {
+    let uuid7 = payload.get("uuid7").and_then(|v| v.as_str()).unwrap_or("");
+    let platform = payload.get("platform").and_then(|v| v.as_str()).unwrap_or("");
+    let handle = payload.get("handle").and_then(|v| v.as_str()).unwrap_or("");
+    // Optional platform-native user id (e.g. a Discord snowflake). Lookups check
+    // both channel_id and handle so @name and numeric-id references both work.
+    let platform_id = payload
+        .get("platform_id")
+        .or_else(|| payload.get("channel_id"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    if uuid7.is_empty() && (platform.is_empty() || (handle.is_empty() && platform_id.is_empty())) {
+        return Err("user reference requires uuid7 or platform + handle/platform_id".to_string());
+    }
+    let mut last_err = String::new();
+    if !uuid7.is_empty() {
+        match client.get_user(uuid7, "", "", "").await {
+            Ok(resp) if resp.success && resp.user.is_some() => return Ok(resp.user.unwrap()),
+            Ok(resp) => {
+                if !resp.error.is_empty() {
+                    last_err = resp.error;
+                }
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    if !platform.is_empty() && (!handle.is_empty() || !platform_id.is_empty()) {
+        let channel_lookup = if !platform_id.is_empty() { platform_id } else { handle };
+        match client.get_user("", platform, channel_lookup, handle).await {
+            Ok(resp) if resp.success && resp.user.is_some() => {
+                let user = resp.user.unwrap();
+                if !platform_id.is_empty() {
+                    let has_id = user
+                        .channels
+                        .iter()
+                        .any(|c| c.platform == platform && c.channel_id == platform_id);
+                    if !has_id {
+                        let handle_for_link = if !handle.is_empty() {
+                            handle.to_string()
+                        } else {
+                            user.username.clone()
+                        };
+                        let _ = client
+                            .add_channel(
+                                &user.uuid7,
+                                Some(&crate::user_db_client::proto::ChannelRef {
+                                    platform: platform.to_string(),
+                                    channel_id: platform_id.to_string(),
+                                    handle: handle_for_link,
+                                }),
+                            )
+                            .await;
+                    }
+                }
+                return Ok(user);
+            }
+            Ok(resp) => {
+                if !resp.error.is_empty() {
+                    last_err = resp.error;
+                }
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(if last_err.is_empty() { "User not found".to_string() } else { last_err })
+}
+
+/// Normalize a user color (`#rgb`/`#rrggbb`/`#rgba`/`#rrggbbaa`,
+/// `rgb(...)`, `rgba(...)`, or reset/default/none) into `#rrggbb` or empty for
+/// reset. Alpha is ignored for compatibility with the hex-only renderers.
+fn normalize_user_color(value: &str) -> Option<String> {
+    let raw = value.trim().to_ascii_lowercase();
+    if raw.is_empty() || matches!(raw.as_str(), "reset" | "default" | "none") {
+        return Some(String::new());
+    }
+    fn expand_hex(hex: &str) -> Option<String> {
+        if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let chars: Vec<char> = hex.chars().collect();
+        let rgb = match chars.len() {
+            3 | 4 => vec![chars[0], chars[0], chars[1], chars[1], chars[2], chars[2]],
+            6 | 8 => chars[..6].to_vec(),
+            _ => return None,
+        };
+        Some(format!("#{}", rgb.into_iter().collect::<String>()))
+    }
+    if let Some(hex) = raw.strip_prefix('#') {
+        return expand_hex(hex);
+    }
+    let (inner, is_rgba) = if let Some(v) = raw.strip_prefix("rgb(").and_then(|v| v.strip_suffix(')')) {
+        (v, false)
+    } else if let Some(v) = raw.strip_prefix("rgba(").and_then(|v| v.strip_suffix(')')) {
+        (v, true)
+    } else {
+        return None;
+    };
+    let parts: Vec<&str> = inner
+        .split(|c: char| c == ',' || c == '/' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let expected = if is_rgba { 4 } else { 3 };
+    if parts.len() != expected {
+        return None;
+    }
+    let mut channels = Vec::with_capacity(3);
+    for part in parts.iter().take(3) {
+        let n: u32 = part.parse().ok()?;
+        if n > 255 {
+            return None;
+        }
+        channels.push(n as u8);
+    }
+    if is_rgba {
+        let alpha: f32 = parts[3].parse().ok()?;
+        if !(0.0..=1.0).contains(&alpha) {
+            return None;
+        }
+    }
+    Some(format!("#{:02x}{:02x}{:02x}", channels[0], channels[1], channels[2]))
+}
+
+async fn userdb_profile_virtual_query(
+    client: &SharedUserDbClient,
+    sql: &str,
+) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = match serde_json::from_str(sql) {
+        Ok(v) => v,
+        Err(e) => return (false, Vec::new(), format!("Invalid profile payload: {}", e)),
+    };
+    let user = match resolve_profile_user(client, &payload).await {
+        Ok(u) => u,
+        Err(e) => return (false, Vec::new(), e),
+    };
+    let name_color = match client.read_user_value(&user.uuid7, "name_color").await {
+        Ok(r) if r.success => r.value.map(|v| v.value).unwrap_or_default(),
+        _ => String::new(),
+    };
+    // Best-effort achievement state: a missing/failed lookup must not break the
+    // profile, so fall back to empty arrays.
+    let achievement_state = match client.get_achievement_state(&user.uuid7).await {
+        Ok(resp) if resp.success => resp,
+        _ => Default::default(),
+    };
+    let reputation = user.merits.saturating_sub(user.demerits);
+    let body = serde_json::to_vec(&serde_json::json!({
+        "success": true,
+        "user": {
+            "uuid7": user.uuid7,
+            "username": user.username,
+            "score": user.score,
+            "total_score": user.total_score,
+            "rank": user.rank,
+            "rank_name": crate::rank_chart::tier_name(user.rank),
+            "merits": user.merits,
+            "demerits": user.demerits,
+            "reputation": reputation,
+            "is_sponsor": user.is_sponsor,
+            "is_moderator": user.is_moderator,
+            "is_admin": user.is_admin,
+            "is_owner": user.is_owner,
+            "name_color": name_color,
+            "accent_color": user.accent_color,
+            "head_background_color": user.head_background_color,
+            "message_animation": user.message_animation,
+            "avatar_url": user.avatar_url,
+            "donation_total_ppp_micros": user.donation_total_ppp_micros,
+            "streams_attended": user.streams_attended,
+            "achievement_count": user.achievement_count,
+            "badge_count": user.badge_count,
+            "badge_shelf": user.badge_shelf.iter().map(user_badge_to_json).collect::<Vec<_>>(),
+            "channels": user.channels.iter().map(|c| serde_json::json!({
+                "platform": c.platform,
+                "channel_id": c.channel_id,
+                "handle": c.handle,
+            })).collect::<Vec<_>>(),
+        },
+        "achievements": achievement_state
+            .achievements
+            .iter()
+            .map(user_achievement_to_json)
+            .collect::<Vec<_>>(),
+        "unlocks": achievement_state
+            .unlocks
+            .iter()
+            .map(user_unlock_to_json)
+            .collect::<Vec<_>>(),
+        "equipped": achievement_state
+            .equipped
+            .iter()
+            .map(user_equipped_to_json)
+            .collect::<Vec<_>>(),
+    }))
+    .unwrap_or_default();
+    (true, body, String::new())
+}
+
+/// Resolve a payload's target user uuid7: an explicit `uuid7` is used as-is,
+/// otherwise `(platform, handle)` is resolved through the user DB.
+async fn resolve_target_uuid(
+    client: &SharedUserDbClient,
+    payload: &serde_json::Value,
+) -> Result<String, String> {
+    let uuid7 = payload.get("uuid7").and_then(|v| v.as_str()).unwrap_or("");
+    if !uuid7.is_empty() {
+        return Ok(uuid7.to_string());
+    }
+    resolve_profile_user(client, payload)
+        .await
+        .map(|u| u.uuid7)
+}
+
+fn json_string_list(
+    payload: &serde_json::Value,
+    primary: &str,
+    alias: &str,
+) -> Vec<String> {
+    payload
+        .get(primary)
+        .or_else(|| payload.get(alias))
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Link platform-native user ids to existing users by platform handle. Payload:
+/// `{ "platform": "discord", "members": [{ "channel_id": "<id>", "handle": "<name>" }, ...] }`.
+/// Used by adapters to backfill existing accounts (e.g. Discord snowflakes)
+/// without granting general userdb access.
+async fn userdb_link_channels_virtual_query(
+    client: &SharedUserDbClient,
+    sql: &str,
+) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = match serde_json::from_str(sql) {
+        Ok(v) => v,
+        Err(e) => return (false, Vec::new(), format!("Invalid link_channels payload: {}", e)),
+    };
+    let platform = payload.get("platform").and_then(|v| v.as_str()).unwrap_or("");
+    if platform.is_empty() {
+        return (false, Vec::new(), "link_channels requires platform".to_string());
+    }
+    let members = payload
+        .get("members")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mut linked = 0u32;
+    for member in members {
+        let channel_id = member
+            .get("channel_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let handle = member.get("handle").and_then(|v| v.as_str()).unwrap_or("");
+        if channel_id.is_empty() || handle.is_empty() {
+            continue;
+        }
+        let Ok(resp) = client.get_user("", platform, "", handle).await else {
+            continue;
+        };
+        if !resp.success {
+            continue;
+        }
+        let Some(user) = resp.user else {
+            continue;
+        };
+        let has_id = user
+            .channels
+            .iter()
+            .any(|c| c.platform == platform && c.channel_id == channel_id);
+        if has_id {
+            continue;
+        }
+        let channel = crate::user_db_client::proto::ChannelRef {
+            platform: platform.to_string(),
+            channel_id: channel_id.to_string(),
+            handle: handle.to_string(),
+        };
+        if client.add_channel(&user.uuid7, Some(&channel)).await.is_ok_and(|r| r.success) {
+            linked += 1;
+        }
+    }
+    let body = serde_json::json!({ "success": true, "linked": linked });
+    (true, body.to_string().into_bytes(), String::new())
+}
+
+async fn userdb_get_achievement_state_virtual_query(
+    client: &SharedUserDbClient,
+    sql: &str,
+) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = match serde_json::from_str(sql) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                false,
+                Vec::new(),
+                format!("Invalid userdb_get_achievement_state payload: {}", e),
+            )
+        }
+    };
+    let user = match resolve_profile_user(client, &payload).await {
+        Ok(u) => u,
+        Err(e) => return (false, Vec::new(), e),
+    };
+    let resp = match client.get_achievement_state(&user.uuid7).await {
+        Ok(r) => r,
+        Err(e) => return (false, Vec::new(), e),
+    };
+    if !resp.success {
+        return (
+            false,
+            Vec::new(),
+            if resp.error.is_empty() {
+                "failed to get achievement state".to_string()
+            } else {
+                resp.error
+            },
+        );
+    }
+    let user_json = resp
+        .user
+        .as_ref()
+        .map(user_to_json)
+        .unwrap_or_else(|| user_to_json(&user));
+    let body = serde_json::to_vec(&serde_json::json!({
+        "success": true,
+        "user": user_json,
+        "achievements": resp.achievements.iter().map(user_achievement_to_json).collect::<Vec<_>>(),
+        "unlocks": resp.unlocks.iter().map(user_unlock_to_json).collect::<Vec<_>>(),
+        "equipped": resp.equipped.iter().map(user_equipped_to_json).collect::<Vec<_>>(),
+    }))
+    .unwrap_or_default();
+    (true, body, String::new())
+}
+
+#[derive(serde::Deserialize)]
+struct UnlockGrantPayload {
+    unlock_id: String,
+    #[serde(default)]
+    slot: String,
+    #[serde(default)]
+    name: String,
+}
+
+async fn userdb_grant_rewards_virtual_query(
+    client: &SharedUserDbClient,
+    sql: &str,
+) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = match serde_json::from_str(sql) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                false,
+                Vec::new(),
+                format!("Invalid userdb_grant_rewards payload: {}", e),
+            )
+        }
+    };
+    let uuid7 = match resolve_target_uuid(client, &payload).await {
+        Ok(u) => u,
+        Err(e) => return (false, Vec::new(), e),
+    };
+    let achievement_ids = json_string_list(&payload, "achievement_ids", "achievements");
+    let unlock_ids = json_string_list(&payload, "unlock_ids", "unlocks");
+    let unlock_grants: Vec<crate::user_db_client::proto::UserUnlockGrant> = payload
+        .get("unlock_grants")
+        .and_then(|v| v.as_array())
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|v| {
+                    serde_json::from_value::<UnlockGrantPayload>(v.clone())
+                        .ok()
+                        .map(|g| crate::user_db_client::proto::UserUnlockGrant {
+                            unlock_id: g.unlock_id,
+                            slot: g.slot,
+                            name: g.name,
+                        })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let source = payload
+        .get("source")
+        .and_then(|v| v.as_str())
+        .unwrap_or("engine");
+    let resp = match client
+        .grant_rewards_with_grants(&uuid7, &achievement_ids, &unlock_ids, &unlock_grants, source)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return (false, Vec::new(), e),
+    };
+    if !resp.success {
+        return (
+            false,
+            Vec::new(),
+            if resp.error.is_empty() {
+                "failed to grant rewards".to_string()
+            } else {
+                resp.error
+            },
+        );
+    }
+    let body = serde_json::to_vec(&serde_json::json!({
+        "success": true,
+        "uuid7": uuid7,
+        "newly_granted_achievements": resp.newly_granted_achievements,
+        "newly_granted_unlocks": resp.newly_granted_unlocks,
+    }))
+    .unwrap_or_default();
+    (true, body, String::new())
+}
+
+async fn userdb_set_equipped_virtual_query(
+    client: &SharedUserDbClient,
+    sql: &str,
+) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = match serde_json::from_str(sql) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                false,
+                Vec::new(),
+                format!("Invalid userdb_set_equipped payload: {}", e),
+            )
+        }
+    };
+    let uuid7 = match resolve_target_uuid(client, &payload).await {
+        Ok(u) => u,
+        Err(e) => return (false, Vec::new(), e),
+    };
+    let slot = payload.get("slot").and_then(|v| v.as_str()).unwrap_or("");
+    if slot.is_empty() {
+        return (
+            false,
+            Vec::new(),
+            "userdb_set_equipped requires slot".to_string(),
+        );
+    }
+    let unlock_id = payload
+        .get("unlock_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let resp = match client.set_equipped(&uuid7, slot, unlock_id).await {
+        Ok(r) => r,
+        Err(e) => return (false, Vec::new(), e),
+    };
+    if !resp.success {
+        return (
+            false,
+            Vec::new(),
+            if resp.error.is_empty() {
+                "failed to set equipped item".to_string()
+            } else {
+                resp.error
+            },
+        );
+    }
+    let body = serde_json::to_vec(&serde_json::json!({
+        "success": true,
+        "uuid7": uuid7,
+        "slot": slot,
+        "unlock_id": unlock_id,
+    }))
+    .unwrap_or_default();
+    (true, body, String::new())
+}
+
+async fn userdb_achievement_candidates_virtual_query(
+    client: &SharedUserDbClient,
+    sql: &str,
+) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = match serde_json::from_str(sql) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                false,
+                Vec::new(),
+                format!("Invalid userdb_achievement_candidates payload: {}", e),
+            )
+        }
+    };
+    let limit = payload
+        .get("limit")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(100) as i32;
+    let offset = payload
+        .get("offset")
+        .and_then(|v| v.as_i64())
+        .unwrap_or(0) as i32;
+    let resp = match client.list_achievement_candidates(limit, offset).await {
+        Ok(r) => r,
+        Err(e) => return (false, Vec::new(), e),
+    };
+    if !resp.success {
+        return (
+            false,
+            Vec::new(),
+            if resp.error.is_empty() {
+                "failed to list achievement candidates".to_string()
+            } else {
+                resp.error
+            },
+        );
+    }
+    let body = serde_json::to_vec(&serde_json::json!({
+        "success": true,
+        "users": resp.users.iter().map(user_to_json).collect::<Vec<_>>(),
+        "limit": limit,
+        "offset": offset,
+    }))
+    .unwrap_or_default();
+    (true, body, String::new())
+}
+
+async fn userdb_set_color_virtual_query(
+    client: &SharedUserDbClient,
+    sql: &str,
+) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = match serde_json::from_str(sql) {
+        Ok(v) => v,
+        Err(e) => return (false, Vec::new(), format!("Invalid set_color payload: {}", e)),
+    };
+    let color = match payload.get("color").and_then(|v| v.as_str()) {
+        Some(c) => match normalize_user_color(c) {
+            Some(normalized) => normalized,
+            None => {
+                return (
+                    false,
+                    Vec::new(),
+                    "invalid color: use #rrggbb, #rgb, rgb(r,g,b), rgba(r,g,b,a), or reset".to_string(),
+                )
+            }
+        },
+        None => return (false, Vec::new(), "set_color requires a color".to_string()),
+    };
+    let field = payload
+        .get("field")
+        .and_then(|v| v.as_str())
+        .unwrap_or("head_background_color");
+    if field != "head_background_color" && field != "accent_color" && field != "name_color" {
+        return (
+            false,
+            Vec::new(),
+            "field must be 'head_background_color', 'accent_color' or 'name_color'".to_string(),
+        );
+    }
+    let actor_ref = payload.get("actor").unwrap_or(&serde_json::Value::Null);
+    let target_ref = payload.get("target").unwrap_or(&serde_json::Value::Null);
+    let actor = match resolve_profile_user(client, actor_ref).await {
+        Ok(u) => u,
+        Err(e) => return (false, Vec::new(), format!("actor not found: {}", e)),
+    };
+    let target = match resolve_profile_user(client, target_ref).await {
+        Ok(u) => u,
+        Err(e) => return (false, Vec::new(), format!("target not found: {}", e)),
+    };
+    if actor.uuid7 != target.uuid7
+        && !(actor.is_moderator || actor.is_admin || actor.is_owner)
+    {
+        return (
+            false,
+            Vec::new(),
+            "permission denied: only moderators, admins, or owners may change another user's color"
+                .to_string(),
+        );
+    }
+    let resp = match field {
+        "accent_color" => client.set_accent_color(&target.uuid7, &color).await,
+        "head_background_color" => {
+            client
+                .set_head_background_color(&target.uuid7, &color)
+                .await
+        }
+        _ => {
+            client
+                .write_user_value(&target.uuid7, "name_color", &color)
+                .await
+        }
+    };
+    let resp = match resp {
+        Ok(r) => r,
+        Err(e) => return (false, Vec::new(), e),
+    };
+    if !resp.success {
+        return (
+            false,
+            Vec::new(),
+            if resp.error.is_empty() {
+                "failed to set color".to_string()
+            } else {
+                resp.error
+            },
+        );
+    }
+    let body = serde_json::to_vec(&serde_json::json!({
+        "success": true,
+        "uuid7": target.uuid7,
+        "username": target.username,
+        "field": field,
+        "color": color,
+    }))
+    .unwrap_or_default();
+    (true, body, String::new())
+}
+
+async fn userdb_get_user_config_virtual_query(
+    client: &SharedUserDbClient,
+    sql: &str,
+) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = match serde_json::from_str(sql) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                false,
+                Vec::new(),
+                format!("Invalid get_user_config payload: {}", e),
+            )
+        }
+    };
+    let user = match resolve_profile_user(client, &payload).await {
+        Ok(u) => u,
+        Err(e) => return (false, Vec::new(), format!("target not found: {}", e)),
+    };
+    let config = match client.get_user_config(&user.uuid7).await {
+        Ok(c) => c,
+        Err(e) => return (false, Vec::new(), e),
+    };
+    let body = serde_json::to_vec(&serde_json::json!({
+        "success": true,
+        "uuid7": user.uuid7,
+        "config": config,
+    }))
+    .unwrap_or_default();
+    (true, body, String::new())
+}
+
+async fn userdb_update_user_config_virtual_query(
+    client: &SharedUserDbClient,
+    sql: &str,
+) -> (bool, Vec<u8>, String) {
+    let payload: serde_json::Value = match serde_json::from_str(sql) {
+        Ok(v) => v,
+        Err(e) => {
+            return (
+                false,
+                Vec::new(),
+                format!("Invalid update_user_config payload: {}", e),
+            )
+        }
+    };
+    let Some(patch) = payload.get("patch") else {
+        return (
+            false,
+            Vec::new(),
+            "update_user_config requires patch".to_string(),
+        );
+    };
+    if !patch.is_object() {
+        return (
+            false,
+            Vec::new(),
+            "update_user_config patch must be a JSON object".to_string(),
+        );
+    }
+    let user = match resolve_profile_user(client, &payload).await {
+        Ok(u) => u,
+        Err(e) => return (false, Vec::new(), format!("target not found: {}", e)),
+    };
+    let patch_json = patch.to_string();
+    let resp = match client
+        .write_user_value(&user.uuid7, USER_CONFIG_RESERVED_KEY, &patch_json)
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => return (false, Vec::new(), e),
+    };
+    if !resp.success {
+        return (
+            false,
+            Vec::new(),
+            if resp.error.is_empty() {
+                "failed to update user config".to_string()
+            } else {
+                resp.error
+            },
+        );
+    }
+    let merged_raw = resp.value.map(|v| v.value).unwrap_or_default();
+    let config = match serde_json::from_str::<serde_json::Value>(&merged_raw) {
+        Ok(v) if v.is_object() => v,
+        _ => {
+            return (
+                false,
+                Vec::new(),
+                "user db returned an invalid config".to_string(),
+            )
+        }
+    };
+    let body = serde_json::to_vec(&serde_json::json!({
+        "success": true,
+        "uuid7": user.uuid7,
+        "config": config,
+    }))
+    .unwrap_or_default();
+    (true, body, String::new())
+}
+
+/// Resolve the actor for operator-issued `userdb_ban`/`userdb_timeout`: the
+/// payload's actor uuid7 if present, else the engine's own timestamped actor id.
+fn userdb_moderation_actor(payload: &serde_json::Value) -> String {
+    if let Some(actor) = payload.get("actor") {
+        if let Some(uuid) = actor
+            .get("uuid7")
+            .and_then(|v| v.as_str())
+            .filter(|v| !v.is_empty())
+        {
+            return uuid.to_string();
+        }
+        if let Some(uuid) = actor.as_str().filter(|v| !v.is_empty()) {
+            return uuid.to_string();
+        }
+    }
+    if let Some(uuid) = payload
+        .get("actor_uuid7")
+        .and_then(|v| v.as_str())
+        .filter(|v| !v.is_empty())
+    {
+        return uuid.to_string();
+    }
+    crate::actor_id::cockatiel_actor_id()
+}
+
+fn payload_str<'a>(payload: &'a serde_json::Value, key: &str) -> &'a str {
+    payload.get(key).and_then(|v| v.as_str()).unwrap_or("")
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn userdb_virtual_query(
     client: &SharedUserDbClient,
     orchestrator: &crate::pipeline::PipelineOrchestrator,
+    discovered_registry: &Arc<Mutex<ModuleRegistry>>,
     query_id: &str,
     sql: &str,
     ui_state: &Arc<Mutex<EngineState>>,
@@ -3360,36 +5683,36 @@ async fn userdb_virtual_query(
             client.list_user_values(uuid7).await
         }
         // Mod commands: map to user DB operations.
-        "userdb_commendation" => {
-            // { uuid7, reason? } → +1 score (commendation)
+        "userdb_merit" => {
+            // { uuid7, reason? } → +1 score (merit)
             let uuid7 = payload.get("uuid7").and_then(|v| v.as_str()).unwrap_or("");
             let reason = payload.get("reason").and_then(|v| v.as_str()).unwrap_or("");
             client.add_score(uuid7, 1, reason).await
         }
-        "userdb_reprimand" => {
-            // { uuid7, reason? } → -1 score (reprimand)
+        "userdb_demerit" => {
+            // { uuid7, reason? } → -1 score (demerit)
             let uuid7 = payload.get("uuid7").and_then(|v| v.as_str()).unwrap_or("");
             let reason = payload.get("reason").and_then(|v| v.as_str()).unwrap_or("");
             client.remove_score(uuid7, 1, reason).await
         }
         "userdb_rate_user" => {
-            // { uuid7, kind: "commend"|"reprimand", reason? } → a real rating
+            // { uuid7, kind: "merit"|"demerit", reason? } → a real rating
             // recorded with the engine as the giver. Unlike the chat-command
             // route this is the operator acting from the TUI, so the giver is
             // the engine's own timestamped actor id (which intentionally
-            // bypasses the per-giver 24h reprimand cooldown).
+            // bypasses the per-giver 24h demerit cooldown).
             let uuid7 = payload.get("uuid7").and_then(|v| v.as_str()).unwrap_or("");
             let kind = payload.get("kind").and_then(|v| v.as_str()).unwrap_or("");
             let reason = payload.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-            let is_commendation = match kind {
-                "commend" => true,
-                "reprimand" => false,
+            let is_merit = match kind {
+                "merit" => true,
+                "demerit" => false,
                 _ => {
                     return (
                         false,
                         Vec::new(),
                         format!(
-                            "userdb_rate_user requires kind 'commend' or 'reprimand', got '{}'",
+                            "userdb_rate_user requires kind 'merit' or 'demerit', got '{}'",
                             kind
                         ),
                     );
@@ -3404,20 +5727,37 @@ async fn userdb_virtual_query(
             }
             let giver = crate::actor_id::cockatiel_actor_id();
             client
-                .rate_user(&giver, uuid7, is_commendation, "", "", reason)
+                .rate_user(&giver, uuid7, is_merit, "", "", reason)
                 .await
         }
         "userdb_ban" => {
-            // { uuid7, reason? } → set banned flag value
-            let uuid7 = payload.get("uuid7").and_then(|v| v.as_str()).unwrap_or("");
-            let reason = payload.get("reason").and_then(|v| v.as_str()).unwrap_or("");
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis().to_string())
-                .unwrap_or_default();
-            let flag =
-                serde_json::json!({ "banned": true, "reason": reason, "at": now }).to_string();
-            client.write_user_value(uuid7, "ban", &flag).await
+            let uuid7 = payload_str(&payload, "uuid7");
+            if uuid7.is_empty() {
+                return (false, Vec::new(), "userdb_ban requires uuid7".to_string());
+            }
+            let action = crate::moderation::ModAction {
+                kind: crate::moderation::ModActionKind::Ban,
+                target_uuid7: uuid7.to_string(),
+                target_name: String::new(),
+                target_handle: payload_str(&payload, "handle").to_string(),
+                platform: payload_str(&payload, "platform").to_string(),
+                channel_id: payload_str(&payload, "channel_id").to_string(),
+                actor_uuid7: userdb_moderation_actor(&payload),
+                reason: payload_str(&payload, "reason").to_string(),
+                duration_secs: 0,
+                timeline_event_id: payload_str(&payload, "timeline_event_id").to_string(),
+                correlation_id: payload_str(&payload, "correlation_id").to_string(),
+            };
+            return crate::moderation::execute_mod_action(
+                client,
+                orchestrator,
+                ui_state,
+                discovered_registry,
+                &action,
+                "",
+                false,
+            )
+            .await;
         }
         "userdb_block" => {
             // Global block: { platform?, handle?, uuid7?, reason, actor } → set
@@ -3475,25 +5815,38 @@ async fn userdb_virtual_query(
             resp
         }
         "userdb_timeout" => {
-            // { uuid7, duration_secs, reason? } → set timeout value with expiry
-            let uuid7 = payload.get("uuid7").and_then(|v| v.as_str()).unwrap_or("");
-            let reason = payload.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+            let uuid7 = payload_str(&payload, "uuid7");
+            if uuid7.is_empty() {
+                return (false, Vec::new(), "userdb_timeout requires uuid7".to_string());
+            }
             let duration_secs = payload
                 .get("duration_secs")
                 .and_then(|v| v.as_i64())
-                .unwrap_or(300);
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or_default();
-            let expires = now_ms + (duration_secs as u128 * 1000);
-            let flag = serde_json::json!({
-                "timed_out": true,
-                "reason": reason,
-                "expires_at_ms": expires,
-            })
-            .to_string();
-            client.write_user_value(uuid7, "timeout", &flag).await
+                .unwrap_or(300)
+                .clamp(1, crate::moderation::MAX_TIMEOUT_SECS as i64) as i32;
+            let action = crate::moderation::ModAction {
+                kind: crate::moderation::ModActionKind::Timeout,
+                target_uuid7: uuid7.to_string(),
+                target_name: String::new(),
+                target_handle: payload_str(&payload, "handle").to_string(),
+                platform: payload_str(&payload, "platform").to_string(),
+                channel_id: payload_str(&payload, "channel_id").to_string(),
+                actor_uuid7: userdb_moderation_actor(&payload),
+                reason: payload_str(&payload, "reason").to_string(),
+                duration_secs,
+                timeline_event_id: payload_str(&payload, "timeline_event_id").to_string(),
+                correlation_id: payload_str(&payload, "correlation_id").to_string(),
+            };
+            return crate::moderation::execute_mod_action(
+                client,
+                orchestrator,
+                ui_state,
+                discovered_registry,
+                &action,
+                "",
+                false,
+            )
+            .await;
         }
         _ => {
             return (
@@ -3537,7 +5890,7 @@ fn use_score_multiplier(payload: &serde_json::Value) -> bool {
 
 /// Handle the `userdb_adjust_score` virtual query: apply a REAL arbitrary delta
 /// to a user's `score` (no ±1 clamp, no user-db rating cooldown, no counter
-/// inflation). Unlike `mod_commend`/`mod_reprimand` it accepts any signed delta
+/// inflation). Unlike `mod_merit`/`mod_demerit` it accepts any signed delta
 /// and uses the user-db's dedicated score-only op.
 ///
 /// Gate: the score-messages module, the predictions module, or the TUI control
@@ -3615,6 +5968,44 @@ async fn userdb_adjust_score_virtual_query(
             "userdb_adjust_score requires uuid7 or platform + handle".to_string(),
         );
     };
+
+    // Record attendance under the CANONICAL uuid7 so the streak/activity
+    // multiplier (which is looked up by canonical id, below) can match it. The
+    // ingest-time `note_attendance` in the pipeline keys on whatever the adapter
+    // put in `user_uuid7` — often the raw platform login, not the canonical
+    // uuid7 — so without this the multiplier lookup always misses and the
+    // streak/activity bonus is silently dropped.
+    let (first_attendance, stream_uuid) = {
+        let mut tracker = stream_tracker.lock().unwrap();
+        let first = tracker.note_attendance(&uuid7, now_ms());
+        (first, tracker.current_stream_uuid.clone())
+    };
+    // Mirror the first attendance in an open stream to the user DB (idempotent
+    // per user + stream). Fire-and-forget so a slow user DB never stalls the
+    // score path.
+    if first_attendance
+        && let Some(stream_uuid) = stream_uuid
+        && !stream_uuid.is_empty()
+    {
+        let client = client.clone();
+        let user_uuid7 = uuid7.clone();
+        tokio::spawn(async move {
+            match client
+                .record_stream_attendance(&user_uuid7, &stream_uuid)
+                .await
+            {
+                Ok(resp) if !resp.success => eprintln!(
+                    "[attendance] record_stream_attendance failed for {}: {}",
+                    user_uuid7, resp.error
+                ),
+                Err(e) => eprintln!(
+                    "[attendance] record_stream_attendance failed for {}: {}",
+                    user_uuid7, e
+                ),
+                _ => {}
+            }
+        });
+    }
 
     if delta == 0 {
         let json = serde_json::json!({ "success": true, "uuid7": uuid7, "delta": 0 }).to_string();
@@ -3853,6 +6244,53 @@ fn stream_control_status_write(store: &SharedStreamSchedule, sql: &str) -> Query
     QueryOutcome::success(b"{\"success\":true}".to_vec())
 }
 
+/// Store the latest platform-poll command and return the engine revision.
+fn platform_poll_command_write(store: &SharedPlatformPolls, sql: &str) -> QueryOutcome {
+    let mut st = store.lock().unwrap();
+    match st.apply_command(sql, now_ms()) {
+        Ok(revision) => QueryOutcome::success(
+            serde_json::json!({ "ok": true, "revision": revision })
+                .to_string()
+                .into_bytes(),
+        ),
+        Err(e) => QueryOutcome::denied(format!("platform_poll_command: {e}")),
+    }
+}
+
+/// Serve the latest platform-poll command (or the zero sentinel) to adapters.
+fn platform_poll_control_read(store: &SharedPlatformPolls) -> QueryOutcome {
+    let json = store.lock().unwrap().control_json();
+    QueryOutcome::success(json.to_string().into_bytes())
+}
+
+/// Record an adapter's latest report for a `(platform, poll_id)`.
+fn platform_poll_report_write(store: &SharedPlatformPolls, sql: &str) -> QueryOutcome {
+    let mut st = store.lock().unwrap();
+    match st.apply_report(sql) {
+        Ok(()) => QueryOutcome::success(br#"{"ok":true}"#.to_vec()),
+        Err(e) => QueryOutcome::denied(format!("platform_poll_report: {e}")),
+    }
+}
+
+/// Serve stored adapter reports, optionally filtered by local poll id.
+fn platform_poll_status_read(store: &SharedPlatformPolls, sql: &str) -> QueryOutcome {
+    let poll_id = if sql.trim().is_empty() {
+        None
+    } else {
+        let payload: serde_json::Value = match serde_json::from_str(sql) {
+            Ok(v) => v,
+            Err(e) => return QueryOutcome::denied(format!("platform_poll_status: invalid JSON: {e}")),
+        };
+        payload
+            .get("poll_id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+    };
+    let json = store.lock().unwrap().status_json(poll_id.as_deref());
+    QueryOutcome::success(json.to_string().into_bytes())
+}
+
 /// Persist the control (not the statuses — those are transient) to disk.
 fn save_schedule(st: &StreamSchedule) {
     let Some(path) = &st.persist_path else { return };
@@ -3871,18 +6309,23 @@ fn save_schedule(st: &StreamSchedule) {
 /// Handle a `mod_*` virtual query from an adapter (e.g. a mod typing a command
 /// in chat). The adapter identifies the target by platform + handle; the engine
 /// resolves the user DB record and applies the action.
-/// Query IDs: mod_commend, mod_reprimand, mod_ban, mod_timeout.
+/// Query IDs: mod_merit, mod_demerit, mod_ban, mod_timeout, mod_kick,
+/// mod_unban, mod_untimeout.
 ///
 /// The actor (the human triggering the action) MUST be verified against the
 /// user database before any privileged action runs; a missing or unauthorized
 /// actor is rejected. The only exception is the SYSTEM path: the automated
-/// scorer module ("score-messages") applies ±1 score deltas (mod_commend /
-/// mod_reprimand) without a human actor.
+/// scorer module ("score-messages") applies ±1 score deltas (mod_merit /
+/// mod_demerit) without a human actor.
+#[allow(clippy::too_many_arguments)]
 async fn mod_virtual_query(
     client: &SharedUserDbClient,
+    db: &DatabaseManager,
+    orchestrator: &crate::pipeline::PipelineOrchestrator,
+    ui_state: &Arc<Mutex<EngineState>>,
+    discovered_registry: &Arc<Mutex<ModuleRegistry>>,
     query_id: &str,
     sql: &str,
-    ui_state: &Arc<Mutex<EngineState>>,
     requester: &str,
     permissions: &[String],
 ) -> (bool, Vec<u8>, String) {
@@ -3894,18 +6337,15 @@ async fn mod_virtual_query(
     // ── Actor verification ──────────────────────────────────────────────
     // The optional `actor` object is { "platform", "handle", "uuid7" }.
     let actor = payload.get("actor").filter(|a| !a.is_null());
-    let (actor_uuid7, actor_handle) = match actor {
+    let (actor_uuid7, actor_handle, actor_platform, actor_user) = match actor {
         Some(actor) => {
             let actor_uuid = actor.get("uuid7").and_then(|v| v.as_str()).unwrap_or("");
             let actor_platform = actor.get("platform").and_then(|v| v.as_str()).unwrap_or("");
             let actor_handle = actor.get("handle").and_then(|v| v.as_str()).unwrap_or("");
-            // Prefer a uuid7; otherwise resolve by (platform, handle).
             let resolved = if !actor_uuid.is_empty() {
                 client.get_user(actor_uuid, "", "", "").await
             } else {
-                client
-                    .get_user("", actor_platform, actor_handle, actor_handle)
-                    .await
+                client.get_user("", actor_platform, "", actor_handle).await
             };
             let resolved = match resolved {
                 Ok(r) => r,
@@ -3944,7 +6384,20 @@ async fn mod_virtual_query(
                     "permission denied: actor is not a moderator/admin/owner".to_string(),
                 );
             }
-            (user.uuid7, user.username)
+            let handle = if actor_handle.trim().is_empty() {
+                user.username.clone()
+            } else {
+                actor_handle.to_string()
+            };
+            let platform = if actor_platform.trim().is_empty() {
+                user.channels
+                    .first()
+                    .map(|channel| channel.platform.clone())
+                    .unwrap_or_default()
+            } else {
+                actor_platform.to_string()
+            };
+            (user.uuid7.clone(), handle, platform, Some(user))
         }
         None => {
             // SYSTEM path: the automated scorer applies ±1 score deltas for
@@ -3952,8 +6405,8 @@ async fn mod_virtual_query(
             // The scorer is identified by its declared rating permission, not
             // by name, so a renamed/forked scorer works the same way.
             let required = match query_id {
-                "mod_commend" => Some("chat:commend"),
-                "mod_reprimand" => Some("chat:reprimand"),
+                "mod_merit" => Some("chat:merit"),
+                "mod_demerit" => Some("chat:demerit"),
                 _ => None,
             };
             if !required.is_some_and(|permission| crate::has_permission(permissions, permission)) {
@@ -3970,52 +6423,47 @@ async fn mod_virtual_query(
                     "permission denied: missing actor".to_string(),
                 );
             }
-            (String::new(), format!("system:{}", requester))
+            (
+                String::new(),
+                format!("system:{}", requester),
+                String::new(),
+                None,
+            )
         }
     };
 
-    let platform = payload
-        .get("platform")
-        .and_then(|v| v.as_str())
-        .unwrap_or("");
-    let handle = payload.get("handle").and_then(|v| v.as_str()).unwrap_or("");
-    let reason = payload.get("reason").and_then(|v| v.as_str()).unwrap_or("");
+    let platform = payload_str(&payload, "platform");
+    let handle = payload_str(&payload, "handle");
+    let reason = payload_str(&payload, "reason");
+    let channel_id = payload_str(&payload, "channel_id");
+    let timeline_event_id = payload_str(&payload, "timeline_event_id");
+    let correlation_id = payload_str(&payload, "correlation_id");
     let duration_secs = payload
         .get("duration_secs")
         .and_then(|v| v.as_i64())
-        .unwrap_or(300);
+        .unwrap_or(300)
+        .clamp(1, crate::moderation::MAX_TIMEOUT_SECS as i64) as i32;
+    let explicit_uuid = payload_str(&payload, "uuid7");
+    let action_kind = crate::moderation::ModActionKind::from_query_id(query_id);
 
-    // Resolve the target user: prefer an explicit uuid7, else by (platform, handle).
-    let explicit_uuid = payload.get("uuid7").and_then(|v| v.as_str()).unwrap_or("");
-    let uuid7 = if !explicit_uuid.is_empty() {
-        explicit_uuid.to_string()
-    } else if !platform.is_empty() && !handle.is_empty() {
-        let resolved = match client.get_user("", platform, handle, handle).await {
-            Ok(r) => r,
-            Err(e) => return (false, Vec::new(), e),
-        };
-        if !resolved.success {
-            log_event(
-                ui_state,
-                format!(
-                    "[{}] mod: target '{}' not found on '{}'",
-                    requester, handle, platform
-                ),
-            );
-            return (
-                false,
-                Vec::new(),
-                format!("User '{}' not found on {}", handle, platform),
-            );
+    // Resolve the target user: prefer an explicit uuid7, else exact
+    // (platform, handle) lookup.
+    let mut target_user = if !explicit_uuid.is_empty() {
+        match client.get_user(explicit_uuid, "", "", "").await {
+            Ok(resp) => resp.user,
+            Err(e) => return (false, Vec::new(), format!("Target lookup failed: {}", e)),
         }
-        let Some(user) = resolved.user else {
-            return (
-                false,
-                Vec::new(),
-                format!("User '{}' not found on {}", handle, platform),
-            );
-        };
-        user.uuid7
+    } else if !platform.is_empty() && !handle.is_empty() {
+        match client.get_user("", platform, "", handle).await {
+            Ok(resp) => resp.user.filter(|user| {
+                platform.is_empty()
+                    || user
+                        .channels
+                        .iter()
+                        .any(|channel| channel.platform.eq_ignore_ascii_case(platform))
+            }),
+            Err(e) => return (false, Vec::new(), format!("Target lookup failed: {}", e)),
+        }
     } else {
         return (
             false,
@@ -4024,43 +6472,254 @@ async fn mod_virtual_query(
         );
     };
 
-    let outcome = match query_id {
-        "mod_commend" => client.add_score(&uuid7, 1, reason).await,
-        "mod_reprimand" => client.remove_score(&uuid7, 1, reason).await,
-        "mod_ban" => {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis().to_string())
-                .unwrap_or_default();
-            let flag =
-                serde_json::json!({ "banned": true, "reason": reason, "at": now }).to_string();
-            client.write_user_value(&uuid7, "ban", &flag).await
+    let skip_fuzzy = matches!(
+        action_kind,
+        Some(
+            crate::moderation::ModActionKind::Unban
+                | crate::moderation::ModActionKind::Untimeout
+        )
+    );
+    if target_user.is_none() && explicit_uuid.is_empty() && !skip_fuzzy
+        && let Some(kind) = action_kind
+    {
+            let matches = match crate::moderation::find_fuzzy_users(client, platform, handle).await
+            {
+                Ok(users) => users,
+                Err(e) => return (false, Vec::new(), e),
+            };
+            match matches.len() {
+                0 => {
+                    let message = format!("User '{}' not found on {}", handle, platform);
+                    log_event(
+                        ui_state,
+                        format!(
+                            "[{}] mod: target '{}' not found on '{}'",
+                            requester, handle, platform
+                        ),
+                    );
+                    if !channel_id.trim().is_empty() {
+                        crate::engine_reply_to_platform(
+                            orchestrator,
+                            ui_state,
+                            discovered_registry,
+                            platform,
+                            channel_id,
+                            &message,
+                        )
+                        .await;
+                    }
+                    return (false, Vec::new(), message);
+                }
+                1 => {
+                    let matched = matches.into_iter().next().unwrap();
+                    if let Some(actor_user) = &actor_user
+                        && let Err(e) =
+                            crate::moderation::check_moderation_hierarchy(actor_user, &matched)
+                    {
+                        log_event(
+                            ui_state,
+                            format!("[{}] {} denied: {}", requester, query_id, e),
+                        );
+                        return (false, Vec::new(), e);
+                    }
+                    if channel_id.trim().is_empty() {
+                        return (
+                            false,
+                            Vec::new(),
+                            "fuzzy match requires a chat channel for confirmation".to_string(),
+                        );
+                    }
+                    let target_name = crate::moderation::display_name(&matched, handle);
+                    let target_handle = crate::moderation::platform_handle(&matched, platform)
+                        .unwrap_or_else(|| handle.to_string());
+                    let last_message = db
+                        .last_message_at_ms(&matched.uuid7)
+                        .await
+                        .unwrap_or(None);
+                    let now_instant = Instant::now();
+                    let confirm_secs = crate::moderation::MOD_CONFIRM_TIMEOUT_SECS;
+                    let prompt = crate::moderation::format_confirmation_prompt(
+                        kind.verb(),
+                        &target_name,
+                        platform,
+                        last_message,
+                        now_ms(),
+                        confirm_secs,
+                    );
+                    let pending = crate::moderation::PendingMod {
+                        requester: requester.to_string(),
+                        action: query_id.to_string(),
+                        target_uuid7: matched.uuid7.clone(),
+                        target_handle,
+                        target_username: target_name,
+                        platform: platform.to_string(),
+                        channel_id: channel_id.to_string(),
+                        actor_uuid7: actor_uuid7.clone(),
+                        actor_username: actor_handle.clone(),
+                        actor_platform: actor_platform.clone(),
+                        reason: reason.to_string(),
+                        duration_secs,
+                        expires_at: now_instant + Duration::from_secs(confirm_secs),
+                    };
+                    ui_state
+                        .lock()
+                        .unwrap()
+                        .pending_mod_confirmations
+                        .insert(platform, channel_id, pending, now_instant);
+                    crate::engine_reply_to_platform(
+                        orchestrator,
+                        ui_state,
+                        discovered_registry,
+                        platform,
+                        channel_id,
+                        &prompt,
+                    )
+                    .await;
+                    log_event(
+                        ui_state,
+                        format!(
+                            "[{}] {} awaiting confirmation for '{}' on {}",
+                            requester, query_id, handle, platform
+                        ),
+                    );
+                    let blob = serde_json::json!({ "pending_confirmation": true })
+                        .to_string()
+                        .into_bytes();
+                    return (true, blob, String::new());
+                }
+                total => {
+                    let mut names: Vec<String> = matches
+                        .iter()
+                        .map(|user| crate::moderation::display_name(user, handle))
+                        .collect();
+                    let truncated = names.len() > 10;
+                    names.truncate(10);
+                    let mut listing = names.join(", ");
+                    if truncated {
+                        listing.push_str(&format!(", … (+{} more)", total - 10));
+                    }
+                    let message = format!(
+                        "Multiple users match '{}' on {}: {} — be more specific.",
+                        handle, platform, listing
+                    );
+                    log_event(ui_state, format!("[{}] {}: {}", requester, query_id, message));
+                    if !channel_id.trim().is_empty() {
+                        crate::engine_reply_to_platform(
+                            orchestrator,
+                            ui_state,
+                            discovered_registry,
+                            platform,
+                            channel_id,
+                            &message,
+                        )
+                        .await;
+                    }
+                    return (false, Vec::new(), "ambiguous match".to_string());
+                }
+            }
+    }
+
+    let Some(target) = target_user.take() else {
+        let message = if explicit_uuid.is_empty() {
+            format!("User '{}' not found on {}", handle, platform)
+        } else {
+            format!("User '{}' not found", explicit_uuid)
+        };
+        log_event(
+            ui_state,
+            format!("[{}] mod: {}", requester, message),
+        );
+        if skip_fuzzy && !channel_id.trim().is_empty() {
+            crate::engine_reply_to_platform(
+                orchestrator,
+                ui_state,
+                discovered_registry,
+                platform,
+                channel_id,
+                &message,
+            )
+            .await;
         }
-        "mod_timeout" => {
-            let now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
-                .unwrap_or_default();
-            let expires = now_ms + (duration_secs as u128 * 1000);
-            let flag = serde_json::json!({
-                "timed_out": true,
-                "reason": reason,
-                "expires_at_ms": expires,
-            })
-            .to_string();
-            client.write_user_value(&uuid7, "timeout", &flag).await
-        }
-        _ => {
-            return (
-                false,
-                Vec::new(),
-                format!("Unknown mod query: {}", query_id),
-            );
-        }
+        return (false, Vec::new(), message);
     };
 
-    match outcome {
-        Ok(resp) => {
+    if let Some(actor_user) = &actor_user
+        && let Err(e) = crate::moderation::check_moderation_hierarchy(actor_user, &target)
+    {
+        log_event(
+            ui_state,
+            format!("[{}] {} denied: {}", requester, query_id, e),
+        );
+        return (false, Vec::new(), e);
+    }
+
+    match action_kind {
+        None => {
+            let outcome = match query_id {
+                "mod_merit" => client.add_score(&target.uuid7, 1, reason).await,
+                "mod_demerit" => client.remove_score(&target.uuid7, 1, reason).await,
+                _ => {
+                    return (
+                        false,
+                        Vec::new(),
+                        format!("Unknown mod query: {}", query_id),
+                    );
+                }
+            };
+            match outcome {
+                Ok(resp) => {
+                    log_event(
+                        ui_state,
+                        format!(
+                            "[{}] {} by {} -> {} (actor={})",
+                            requester, query_id, actor_handle, handle, actor_uuid7
+                        ),
+                    );
+                    let json = userdb_response_to_json(&resp);
+                    (
+                        resp.success,
+                        json.into_bytes(),
+                        if resp.success {
+                            String::new()
+                        } else {
+                            resp.error.clone()
+                        },
+                    )
+                }
+                Err(e) => {
+                    log_event(
+                        ui_state,
+                        format!("[{}] Mod command error: {}", requester, e),
+                    );
+                    (false, Vec::new(), e)
+                }
+            }
+        }
+        Some(kind) => {
+            let action = crate::moderation::ModAction {
+                kind,
+                target_uuid7: target.uuid7.clone(),
+                target_name: crate::moderation::display_name(&target, handle),
+                target_handle: crate::moderation::platform_handle(&target, platform)
+                    .unwrap_or_else(|| handle.to_string()),
+                platform: platform.to_string(),
+                channel_id: channel_id.to_string(),
+                actor_uuid7: actor_uuid7.clone(),
+                reason: reason.to_string(),
+                duration_secs,
+                timeline_event_id: timeline_event_id.to_string(),
+                correlation_id: correlation_id.to_string(),
+            };
+            let outcome = crate::moderation::execute_mod_action(
+                client,
+                orchestrator,
+                ui_state,
+                discovered_registry,
+                &action,
+                requester,
+                true,
+            )
+            .await;
             log_event(
                 ui_state,
                 format!(
@@ -4068,31 +6727,15 @@ async fn mod_virtual_query(
                     requester, query_id, actor_handle, handle, actor_uuid7
                 ),
             );
-            let json = userdb_response_to_json(&resp);
-            (
-                resp.success,
-                json.into_bytes(),
-                if resp.success {
-                    String::new()
-                } else {
-                    resp.error.clone()
-                },
-            )
-        }
-        Err(e) => {
-            log_event(
-                ui_state,
-                format!("[{}] Mod command error: {}", requester, e),
-            );
-            (false, Vec::new(), e)
+            outcome
         }
     }
 }
 
-/// Handle a `chat_commend` / `chat_reprimand` virtual query from the commend /
-/// reprimand command modules. Unlike `mod_*`, the actor does NOT need mod
+/// Handle a `chat_merit` / `chat_demerit` virtual query from the merit /
+/// demerit command modules. Unlike `mod_*`, the actor does NOT need mod
 /// status — any verified user may rate another user. The user-db enforces the
-/// 24h reprimand cooldown atomically (rating_history); a denial returns
+/// 24h demerit cooldown atomically (rating_history); a denial returns
 /// success=false with the cooldown reason.
 async fn chat_rating_virtual_query(
     db: &DatabaseManager,
@@ -4105,11 +6748,11 @@ async fn chat_rating_virtual_query(
 ) -> (bool, Vec<u8>, String) {
     // Gate to the rating capability so no random module can fake ratings. The
     // permission (not the module's name) decides, so a renamed or forked
-    // commend/reprimand module is admitted when it declares the right one.
-    let expected = if query_id == "chat_commend" {
-        "chat:commend"
+    // merit/demerit module is admitted when it declares the right one.
+    let expected = if query_id == "chat_merit" {
+        "chat:merit"
     } else {
-        "chat:reprimand"
+        "chat:demerit"
     };
     if !crate::has_permission(permissions, expected) {
         log_event(
@@ -4212,12 +6855,12 @@ async fn chat_rating_virtual_query(
         return (false, Vec::new(), "you cannot rate yourself".to_string());
     }
 
-    let is_commendation = query_id == "chat_commend";
+    let is_merit = query_id == "chat_merit";
     match client
         .rate_user(
             &giver_uuid7,
             &recipient_uuid7,
-            is_commendation,
+            is_merit,
             platform,
             handle,
             reason,
@@ -4230,8 +6873,8 @@ async fn chat_rating_virtual_query(
                     db,
                     &platform,
                     &recipient_uuid7,
-                    if is_commendation { "commend" } else { "reprimand" },
-                    if is_commendation { 1 } else { -1 },
+                    if is_merit { "merit" } else { "demerit" },
+                    if is_merit { 1 } else { -1 },
                     &reason,
                 )
                 .await;
@@ -4415,6 +7058,121 @@ async fn chat_verify_identity_virtual_query(
     (true, json.into_bytes(), String::new())
 }
 
+/// Handle a `chat_set_sponsor` virtual query from a platform adapter (e.g.
+/// Discord boost state). Toggles ONLY `is_sponsor`, preserving mod/admin/owner
+/// flags. Requires the narrow `sponsor:write` permission.
+///
+/// Payload: `{"platform":"discord","handle":"username","is_sponsor":true}`.
+async fn chat_set_sponsor_virtual_query(
+    client: &SharedUserDbClient,
+    sql: &str,
+    ui_state: &Arc<Mutex<EngineState>>,
+    module_name: &str,
+    permissions: &[String],
+) -> (bool, Vec<u8>, String) {
+    if !crate::may_write_sponsor(permissions) {
+        log_event(
+            ui_state,
+            format!(
+                "[{}] chat_set_sponsor denied: module lacks the 'sponsor:write' permission",
+                module_name
+            ),
+        );
+        return (
+            false,
+            Vec::new(),
+            "access denied: missing 'sponsor:write' permission".to_string(),
+        );
+    }
+
+    let payload: serde_json::Value = match serde_json::from_str(sql) {
+        Ok(v) => v,
+        Err(e) => return (false, Vec::new(), format!("Invalid chat_set_sponsor payload: {}", e)),
+    };
+    let platform = payload
+        .get("platform")
+        .and_then(|v| v.as_str())
+        .unwrap_or("");
+    let handle = payload.get("handle").and_then(|v| v.as_str()).unwrap_or("");
+    let Some(is_sponsor) = payload.get("is_sponsor").and_then(|v| v.as_bool()) else {
+        return (
+            false,
+            Vec::new(),
+            "chat_set_sponsor requires a boolean is_sponsor".to_string(),
+        );
+    };
+    if platform.is_empty() || handle.is_empty() {
+        return (
+            false,
+            Vec::new(),
+            "chat_set_sponsor requires platform and handle".to_string(),
+        );
+    }
+
+    // Match the adapter's user identity shape: platform + channel_id=handle +
+    // handle (the engine's enrich path keys adapter users this way).
+    let channel = parse_channel_ref(Some(&serde_json::json!({
+        "platform": platform,
+        "channel_id": handle,
+        "handle": handle,
+    })));
+    let add_resp = match client.add_user(handle, channel.as_ref()).await {
+        Ok(r) => r,
+        Err(e) => {
+            log_event(
+                ui_state,
+                format!("[{}] chat_set_sponsor userdb error: {}", module_name, e),
+            );
+            return (false, Vec::new(), e);
+        }
+    };
+    if !add_resp.success {
+        return (false, Vec::new(), add_resp.error.clone());
+    }
+    let Some(user) = add_resp.user else {
+        return (
+            false,
+            Vec::new(),
+            "chat_set_sponsor: no user returned".to_string(),
+        );
+    };
+
+    let set_resp = match client
+        .set_roles(
+            &user.uuid7,
+            "",
+            "owner",
+            is_sponsor,
+            user.is_moderator,
+            user.is_admin,
+            user.is_owner,
+        )
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            log_event(
+                ui_state,
+                format!("[{}] chat_set_sponsor set_roles error: {}", module_name, e),
+            );
+            return (false, Vec::new(), e);
+        }
+    };
+    if !set_resp.success {
+        return (false, Vec::new(), set_resp.error.clone());
+    }
+
+    log_event(
+        ui_state,
+        format!(
+            "[{}] {} sponsor={} on {}",
+            module_name, handle, is_sponsor, platform
+        ),
+    );
+    let json = userdb_response_to_json(&set_resp);
+    (true, json.into_bytes(), String::new())
+}
+
 fn parse_channel_ref(
     value: Option<&serde_json::Value>,
 ) -> Option<crate::user_db_client::proto::ChannelRef> {
@@ -4561,6 +7319,7 @@ fn build_probe_payload(ptype: &str, json: &serde_json::Value) -> Option<Payload>
             link: String::new(),
             input_label: String::new(),
             prompt_type: 0,
+            fields: Vec::new(),
         })),
         "shutdown" => Some(Payload::Shutdown(Shutdown {
             reason: "test probe".to_string(),
@@ -4693,23 +7452,31 @@ mod tests {
             TUI => &["surface:control"],
             TUI_CHILD => &["surface:control-child"],
             TEST_RUNNER => &["surface:test-runner", "test:archive"],
-            SCORE_MESSAGES => &["score:adjust", "chat:commend", "chat:reprimand"],
+            SCORE_MESSAGES => &["score:adjust", "chat:merit", "chat:demerit"],
+            "predictions" => &["score:adjust", "prediction:read-score"],
             EVENTS => &[
                 "score:adjust",
                 "prediction:read-score",
                 "broadcast:prediction",
                 "broadcast:poll",
                 "broadcast:timer",
+                "poll:integrate",
             ],
             TERM_CHAT => &["identity:write", "credentials:read-others"],
+            "user-management" => &["userdb:read-profile", "userdb:write-color"],
+            "achievements-reader" => &["userdb:read-achievements"],
+            "achievements-writer" => &["userdb:write-achievements"],
+            "user-config-reader" => &["userdb:read-user-config"],
+            "user-config-writer" => &["userdb:write-user-config"],
             CLIP => &["chat:reply"],
+            "web-chat" => &["userdb:read-meta"],
             "stream-leaderboard" => &["leaderboard:report"],
             "twitch-adapter"
             | "youtube-adapter"
             | "kick-adapter"
             | "discord-adapter"
             | "picarto-adapter"
-            | "stream-manager-stub" => &["adapter:stream-control"],
+            | "stream-manager-stub" => &["adapter:stream-control", "adapter:poll"],
             _ => &[],
         };
         permissions
@@ -4858,6 +7625,51 @@ mod tests {
             ("userdb_block", NORMAL, true),
             ("userdb_unblock", TUI, true),
             ("userdb_unblock", NORMAL, true),
+            // ── userdb_get_user_meta: read-only display metadata, open to the
+            // control surface and to any module declaring `userdb:read-meta`
+            // (web-chat). A plain module without that permission is refused.
+            ("userdb_get_user_meta", TUI, true),
+            ("userdb_get_user_meta", TUI_CHILD, true),
+            ("userdb_get_user_meta", "web-chat", true),
+            ("userdb_get_user_meta", NORMAL, false),
+            ("userdb_get_profile", NORMAL, false),
+            ("userdb_set_color", NORMAL, false),
+            // ── Achievement routes: read gate is `userdb:read-achievements`,
+            // write gate is `userdb:write-achievements`; control surface always
+            // admitted, a module needs the matching declared permission.
+            ("userdb_get_achievement_state", TUI, true),
+            ("userdb_get_achievement_state", TUI_CHILD, true),
+            ("userdb_get_achievement_state", "achievements-reader", true),
+            ("userdb_get_achievement_state", "achievements-writer", false),
+            ("userdb_get_achievement_state", NORMAL, false),
+            ("userdb_achievement_candidates", TUI, true),
+            ("userdb_achievement_candidates", TUI_CHILD, true),
+            ("userdb_achievement_candidates", "achievements-reader", true),
+            ("userdb_achievement_candidates", "achievements-writer", false),
+            ("userdb_achievement_candidates", NORMAL, false),
+            ("userdb_grant_rewards", TUI, true),
+            ("userdb_grant_rewards", TUI_CHILD, true),
+            ("userdb_grant_rewards", "achievements-writer", true),
+            ("userdb_grant_rewards", "achievements-reader", false),
+            ("userdb_grant_rewards", NORMAL, false),
+            ("userdb_set_equipped", TUI, true),
+            ("userdb_set_equipped", TUI_CHILD, true),
+            ("userdb_set_equipped", "achievements-writer", true),
+            ("userdb_set_equipped", "achievements-reader", false),
+            ("userdb_set_equipped", NORMAL, false),
+            // ── Per-user module config: read gate is `userdb:read-user-config`,
+            // write gate is `userdb:write-user-config`; control surface always
+            // admitted.
+            ("userdb_get_user_config", TUI, true),
+            ("userdb_get_user_config", TUI_CHILD, true),
+            ("userdb_get_user_config", "user-config-reader", true),
+            ("userdb_get_user_config", "user-config-writer", false),
+            ("userdb_get_user_config", NORMAL, false),
+            ("userdb_update_user_config", TUI, true),
+            ("userdb_update_user_config", TUI_CHILD, true),
+            ("userdb_update_user_config", "user-config-writer", true),
+            ("userdb_update_user_config", "user-config-reader", false),
+            ("userdb_update_user_config", NORMAL, false),
             // ── userdb_merge_users rides the userdb family gate (TUI only):
             // it is the temporary write_user_value bridge, so it must stay on
             // the same control-surface-only path as every other mutation.
@@ -4906,6 +7718,33 @@ mod tests {
             ("stream_control_status", "stream-manager-stub", true),
             ("stream_control_status", TERM_CHAT, false),
             ("stream_control_status", TUI, false),
+            // ── platform polls: events writes/reads the broker (or the TUI),
+            // every module may poll the latest command, and adapters report
+            // native poll state with `adapter:poll`.
+            ("platform_poll_command", EVENTS, true),
+            ("platform_poll_command", TUI, true),
+            ("platform_poll_command", TUI_CHILD, true),
+            ("platform_poll_command", TERM_CHAT, false),
+            ("platform_poll_command", NORMAL, false),
+            ("platform_poll_command", "", false),
+            ("platform_poll_control", EVENTS, true),
+            ("platform_poll_control", TUI, true),
+            ("platform_poll_control", TERM_CHAT, true),
+            ("platform_poll_control", NORMAL, true),
+            ("platform_poll_control", "", true),
+            ("platform_poll_report", TUI, true),
+            ("platform_poll_report", TUI_CHILD, true),
+            ("platform_poll_report", NORMAL, true),
+            ("platform_poll_report", "youtube-adapter", true),
+            ("platform_poll_report", "discord-adapter", true),
+            ("platform_poll_report", EVENTS, false),
+            ("platform_poll_report", TERM_CHAT, false),
+            ("platform_poll_status", EVENTS, true),
+            ("platform_poll_status", TUI, true),
+            ("platform_poll_status", TUI_CHILD, true),
+            ("platform_poll_status", NORMAL, false),
+            ("platform_poll_status", TERM_CHAT, false),
+            ("platform_poll_status", "", false),
             // ── stream_live: ungated (public stream information), like
             // channel_viewers.
             ("stream_live", NORMAL, true),
@@ -4928,11 +7767,13 @@ mod tests {
             ("module_restart", NORMAL, false),
             // ── Gated in the handler, not here: the dispatcher admits these and
             // the helper refuses. Asserted so the two layers stay distinct.
-            ("mod_commend", NORMAL, true),
+            ("mod_merit", NORMAL, true),
             ("mod_ban", NORMAL, true),
-            ("chat_commend", NORMAL, true),
-            ("chat_reprimand", NORMAL, true),
+            ("mod_kick", NORMAL, true),
+            ("chat_merit", NORMAL, true),
+            ("chat_demerit", NORMAL, true),
             ("chat_verify_identity", NORMAL, true),
+            ("chat_set_sponsor", NORMAL, true),
             // ── There is NO raw-SQL fallback: a query the engine doesn't name
             // is denied for every caller.
             ("SELECT * FROM timeline_events", NORMAL, false),
@@ -5044,6 +7885,158 @@ mod tests {
         // They route to the dedicated block route, not the TUI-only family.
         assert_eq!(classify_query("userdb_block"), QueryRoute::UserdbBlock);
         assert_eq!(classify_query("userdb_unblock"), QueryRoute::UserdbBlock);
+    }
+
+    #[test]
+    fn userdb_get_user_meta_routes_and_gates_on_read_meta() {
+        // Routes to its own read-only variant, not the TUI-only family.
+        assert_eq!(
+            classify_query("userdb_get_user_meta"),
+            QueryRoute::UserdbMeta
+        );
+        // A per-request suffix keeps concurrent responses distinct but still
+        // routes to the same read-only meta handler.
+        assert_eq!(
+            classify_query("userdb_get_user_meta:42"),
+            QueryRoute::UserdbMeta
+        );
+        // A plain module without `userdb:read-meta` is denied.
+        assert!(caller_gate(classify_query("userdb_get_user_meta"), &[]).is_some());
+        // A module declaring the permission (web-chat) is admitted...
+        assert!(caller_gate(
+            classify_query("userdb_get_user_meta"),
+            &["userdb:read-meta".to_string()]
+        )
+        .is_none());
+        // ...and the control surface keeps its access.
+        assert!(allows("userdb_get_user_meta", TUI));
+        assert!(allows("userdb_get_user_meta", TUI_CHILD));
+        assert!(allows("userdb_get_user_meta", "web-chat"));
+        assert!(!allows("userdb_get_user_meta", NORMAL));
+    }
+
+    #[test]
+    fn achievement_routes_classify_with_optional_suffix_and_gate_on_permissions() {
+        assert_eq!(
+            classify_query("userdb_get_achievement_state"),
+            QueryRoute::UserdbGetAchievementState
+        );
+        assert_eq!(
+            classify_query("userdb_get_achievement_state:req-1"),
+            QueryRoute::UserdbGetAchievementState
+        );
+        assert_eq!(
+            classify_query("userdb_grant_rewards"),
+            QueryRoute::UserdbGrantRewards
+        );
+        assert_eq!(
+            classify_query("userdb_grant_rewards:req-2"),
+            QueryRoute::UserdbGrantRewards
+        );
+        assert_eq!(
+            classify_query("userdb_set_equipped"),
+            QueryRoute::UserdbSetEquipped
+        );
+        assert_eq!(
+            classify_query("userdb_set_equipped:req-3"),
+            QueryRoute::UserdbSetEquipped
+        );
+        assert_eq!(
+            classify_query("userdb_achievement_candidates"),
+            QueryRoute::UserdbAchievementCandidates
+        );
+        assert_eq!(
+            classify_query("userdb_achievement_candidates:req-4"),
+            QueryRoute::UserdbAchievementCandidates
+        );
+
+        // Read routes admit the read permission, deny the write-only permission.
+        for q in ["userdb_get_achievement_state", "userdb_achievement_candidates"] {
+            assert!(caller_gate(classify_query(q), &["userdb:read-achievements".to_string()]).is_none());
+            assert!(caller_gate(classify_query(q), &["userdb:write-achievements".to_string()]).is_some());
+            assert!(caller_gate(classify_query(q), &[]).is_some());
+        }
+        // Write routes admit the write permission, deny the read-only permission.
+        for q in ["userdb_grant_rewards", "userdb_set_equipped"] {
+            assert!(caller_gate(classify_query(q), &["userdb:write-achievements".to_string()]).is_none());
+            assert!(caller_gate(classify_query(q), &["userdb:read-achievements".to_string()]).is_some());
+            assert!(caller_gate(classify_query(q), &[]).is_some());
+        }
+        // Control surface admitted regardless of permissions.
+        assert_eq!(denial("userdb_get_achievement_state", TUI), None);
+        assert_eq!(denial("userdb_grant_rewards", TUI), None);
+
+        assert_eq!(
+            denial("userdb_get_achievement_state", NORMAL),
+            Some("userdb_get_achievement_state denied: not the control surface or a module with userdb:read-achievements")
+        );
+        assert_eq!(
+            denial("userdb_achievement_candidates", NORMAL),
+            Some("userdb_achievement_candidates denied: not the control surface or a module with userdb:read-achievements")
+        );
+        assert_eq!(
+            denial("userdb_grant_rewards", NORMAL),
+            Some("userdb_grant_rewards denied: not the control surface or a module with userdb:write-achievements")
+        );
+        assert_eq!(
+            denial("userdb_set_equipped", NORMAL),
+            Some("userdb_set_equipped denied: not the control surface or a module with userdb:write-achievements")
+        );
+    }
+
+    #[test]
+    fn user_config_routes_classify_with_optional_suffix_and_gate_on_permissions() {
+        assert_eq!(
+            classify_query("userdb_get_user_config"),
+            QueryRoute::UserdbGetUserConfig
+        );
+        assert_eq!(
+            classify_query("userdb_get_user_config:req-1"),
+            QueryRoute::UserdbGetUserConfig
+        );
+        assert_eq!(
+            classify_query("userdb_update_user_config"),
+            QueryRoute::UserdbUpdateUserConfig
+        );
+        assert_eq!(
+            classify_query("userdb_update_user_config:req-2"),
+            QueryRoute::UserdbUpdateUserConfig
+        );
+
+        assert!(caller_gate(
+            classify_query("userdb_get_user_config"),
+            &["userdb:read-user-config".to_string()]
+        )
+        .is_none());
+        assert!(caller_gate(
+            classify_query("userdb_get_user_config"),
+            &["userdb:write-user-config".to_string()]
+        )
+        .is_some());
+        assert!(caller_gate(classify_query("userdb_get_user_config"), &[]).is_some());
+
+        assert!(caller_gate(
+            classify_query("userdb_update_user_config"),
+            &["userdb:write-user-config".to_string()]
+        )
+        .is_none());
+        assert!(caller_gate(
+            classify_query("userdb_update_user_config"),
+            &["userdb:read-user-config".to_string()]
+        )
+        .is_some());
+        assert!(caller_gate(classify_query("userdb_update_user_config"), &[]).is_some());
+
+        assert_eq!(denial("userdb_get_user_config", TUI), None);
+        assert_eq!(denial("userdb_update_user_config", TUI), None);
+        assert_eq!(
+            denial("userdb_get_user_config", NORMAL),
+            Some("userdb_get_user_config denied: not the control surface or a module with userdb:read-user-config")
+        );
+        assert_eq!(
+            denial("userdb_update_user_config", NORMAL),
+            Some("userdb_update_user_config denied: not the control surface or a module with userdb:write-user-config")
+        );
     }
 
     #[test]
@@ -5225,6 +8218,34 @@ mod tests {
     }
 
     #[test]
+    fn any_stream_live_ignores_stale_reports() {
+        let stats: crate::SharedChannelStats = Arc::new(Mutex::new(HashMap::new()));
+        let ovr: crate::SharedStreamOverride = Arc::new(Mutex::new(None));
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64;
+        stats.lock().unwrap().insert(
+            "twitch:chan".to_string(),
+            crate::ChannelStatsEntry {
+                platform: "twitch".into(),
+                channel: "chan".into(),
+                viewers: 0,
+                is_live: true,
+                title: String::new(),
+                updated_at: now - CHANNEL_LIVE_STALE_MS - 1_000,
+            },
+        );
+        assert!(
+            !any_stream_live(&stats, &ovr),
+            "a stale live report must not keep the engine live"
+        );
+        // A fresh report counts again.
+        stats.lock().unwrap().get_mut("twitch:chan").unwrap().updated_at = now;
+        assert!(any_stream_live(&stats, &ovr), "fresh live report counts");
+    }
+
+    #[test]
     fn adjust_score_multiplier_defaults_on_and_opts_out_on_false() {
         // Absent → the score-messages behaviour (multiplier applied).
         assert!(use_score_multiplier(&serde_json::json!({})));
@@ -5269,14 +8290,15 @@ mod tests {
         ("test_probe", QueryRoute::TestProbe),
         ("test_archive", QueryRoute::TestArchive),
         // Moderation, matched by the `mod_` prefix.
-        ("mod_commend", QueryRoute::ModFamily),
-        ("mod_reprimand", QueryRoute::ModFamily),
+        ("mod_merit", QueryRoute::ModFamily),
+        ("mod_demerit", QueryRoute::ModFamily),
         ("mod_ban", QueryRoute::ModFamily),
         ("mod_timeout", QueryRoute::ModFamily),
         // Chat-command ratings.
-        ("chat_commend", QueryRoute::ChatCommend),
-        ("chat_reprimand", QueryRoute::ChatReprimand),
+        ("chat_merit", QueryRoute::ChatMerit),
+        ("chat_demerit", QueryRoute::ChatDemerit),
         ("chat_verify_identity", QueryRoute::ChatVerifyIdentity),
+        ("chat_set_sponsor", QueryRoute::ChatSetSponsor),
         ("chat_reply", QueryRoute::ChatReply),
         // The arbitrary score delta, which must beat the `userdb_` prefix.
         ("userdb_adjust_score", QueryRoute::UserdbAdjustScore),
@@ -5296,13 +8318,22 @@ mod tests {
         ("userdb_write_user_value", QueryRoute::UserdbFamily),
         ("userdb_delete_user_value", QueryRoute::UserdbFamily),
         ("userdb_list_user_values", QueryRoute::UserdbFamily),
-        ("userdb_commendation", QueryRoute::UserdbFamily),
-        ("userdb_reprimand", QueryRoute::UserdbFamily),
+        ("userdb_merit", QueryRoute::UserdbFamily),
+        ("userdb_demerit", QueryRoute::UserdbFamily),
         ("userdb_rate_user", QueryRoute::UserdbFamily),
         ("userdb_ban", QueryRoute::UserdbFamily),
         ("userdb_timeout", QueryRoute::UserdbFamily),
         ("userdb_merge_users", QueryRoute::UserdbFamily),
         ("userdb_block", QueryRoute::UserdbBlock),
+        ("userdb_get_user_meta", QueryRoute::UserdbMeta),
+        ("userdb_get_profile", QueryRoute::UserdbProfile),
+        ("userdb_set_color", QueryRoute::UserdbSetColor),
+        ("userdb_get_achievement_state", QueryRoute::UserdbGetAchievementState),
+        ("userdb_grant_rewards", QueryRoute::UserdbGrantRewards),
+        ("userdb_set_equipped", QueryRoute::UserdbSetEquipped),
+        ("userdb_achievement_candidates", QueryRoute::UserdbAchievementCandidates),
+        ("userdb_get_user_config", QueryRoute::UserdbGetUserConfig),
+        ("userdb_update_user_config", QueryRoute::UserdbUpdateUserConfig),
         ("userdb_unblock", QueryRoute::UserdbBlock),
         // A module's own-ban report (any authenticated module).
         ("module_bans_report", QueryRoute::ModuleBansReport),
@@ -5312,6 +8343,11 @@ mod tests {
         ("prediction_get_score", QueryRoute::PredictionGetScore),
         // One-shot timeline aggregates (control surface).
         ("stats", QueryRoute::Stats),
+        // Platform poll broker.
+        ("platform_poll_command", QueryRoute::PlatformPollCommand),
+        ("platform_poll_control", QueryRoute::PlatformPollControl),
+        ("platform_poll_report", QueryRoute::PlatformPollReport),
+        ("platform_poll_status", QueryRoute::PlatformPollStatus),
     ];
 
     #[test]
@@ -5443,16 +8479,27 @@ mod tests {
             QueryRoute::AuditApprove,
             QueryRoute::AuditReject,
             QueryRoute::ModFamily,
-            QueryRoute::ChatCommend,
-            QueryRoute::ChatReprimand,
+            QueryRoute::ChatMerit,
+            QueryRoute::ChatDemerit,
             QueryRoute::ChatVerifyIdentity,
+            QueryRoute::ChatSetSponsor,
             QueryRoute::UserdbAdjustScore,
+            QueryRoute::UserdbGetAchievementState,
+            QueryRoute::UserdbGrantRewards,
+            QueryRoute::UserdbSetEquipped,
+            QueryRoute::UserdbAchievementCandidates,
+            QueryRoute::UserdbGetUserConfig,
+            QueryRoute::UserdbUpdateUserConfig,
             QueryRoute::UserdbFamily,
             QueryRoute::SetCredentials,
             QueryRoute::TestArchive,
             QueryRoute::Stats,
             QueryRoute::Unsupported,
             QueryRoute::PredictionGetScore,
+            QueryRoute::PlatformPollCommand,
+            QueryRoute::PlatformPollControl,
+            QueryRoute::PlatformPollReport,
+            QueryRoute::PlatformPollStatus,
         ] {
             assert!(
                 reachable.contains(&route),
@@ -5504,6 +8551,39 @@ mod tests {
         assert!(!allows("userdb_get_user", SCORE_MESSAGES));
     }
 
+    #[test]
+    fn suffixed_adjust_score_routes_and_keeps_its_gate() {
+        assert_eq!(
+            classify_query("userdb_adjust_score"),
+            QueryRoute::UserdbAdjustScore
+        );
+        assert_eq!(
+            classify_query("userdb_adjust_score:01a2b3c4-adjust"),
+            QueryRoute::UserdbAdjustScore
+        );
+        // The suffixed form keeps the three-way gate (control surface,
+        // score-messages, or a module with score:adjust) and stays out of the
+        // userdb family.
+        assert_eq!(
+            denial("userdb_adjust_score:01a2b3c4-adjust", NORMAL),
+            Some("userdb_adjust_score denied: not the TUI, score-messages, or events")
+        );
+        assert!(allows("userdb_adjust_score:01a2b3c4-adjust", SCORE_MESSAGES));
+        assert!(allows("userdb_adjust_score:01a2b3c4-adjust", EVENTS));
+        assert!(allows("userdb_adjust_score:01a2b3c4-adjust", "predictions"));
+        assert!(allows("userdb_adjust_score:01a2b3c4-adjust", TUI));
+        assert!(allows("prediction_get_score", "predictions"));
+        assert_ne!(
+            classify_query("userdb_adjust_score:01a2b3c4-adjust"),
+            QueryRoute::UserdbFamily
+        );
+        // A colonless misspelling is still not the adjust route.
+        assert_eq!(
+            classify_query("userdb_adjust_score_extra"),
+            QueryRoute::UserdbFamily
+        );
+    }
+
     /// Restates the prefix test the classification performs, so the ordering
     /// assertion above cannot pass by accident if the prefix ever changes.
     fn query_id_starts_with_family(query_id: &str, prefix: &str) -> bool {
@@ -5518,10 +8598,11 @@ mod tests {
         // mod operations would send these to the SQL fallback instead, which
         // would answer a *different* question.
         for query_id in [
-            "mod_commend",
-            "mod_reprimand",
+            "mod_merit",
+            "mod_demerit",
             "mod_ban",
             "mod_timeout",
+            "mod_kick",
             "mod_anything_else",
             "mod_",
         ] {
@@ -5563,6 +8644,7 @@ mod tests {
         Arc::new(Mutex::new(ConfigState {
             path,
             last_size: content.len() as u32,
+            last_modified: None,
             config,
             pin: 0,
             jwt_secret: String::new(),
@@ -5660,6 +8742,7 @@ mod tests {
         let config_state = Arc::new(Mutex::new(ConfigState {
             path,
             last_size: content.len() as u32,
+            last_modified: None,
             config,
             pin: 0,
             jwt_secret: String::new(),
@@ -6187,7 +9270,7 @@ fn sort_module_list_keeps_the_inprocess_chain_order_visible() {
         "port": 9734,
         "inprocessModules": [
             {"name":"score-messages","priority":100},
-            {"name":"reprimand","priority":100},
+            {"name":"demerit","priority":100},
             {"name":"predictions","priority":100}
         ],
         "preprocessModules": [{"name":"banned-words","priority":100},{"name":"clip","priority":100}]
@@ -6197,7 +9280,7 @@ fn sort_module_list_keeps_the_inprocess_chain_order_visible() {
 
     let mk = |name: &str, pos: &str| serde_json::json!({ "name": name, "position": pos });
     let mut list = vec![
-        mk("reprimand", "inprocess"),
+        mk("demerit", "inprocess"),
         mk("clip", "preprocess"),
         mk("predictions", "inprocess"),
         mk("score-messages", "inprocess"),
@@ -6210,7 +9293,7 @@ fn sort_module_list_keeps_the_inprocess_chain_order_visible() {
         names,
         vec![
             "score-messages",
-            "reprimand",
+            "demerit",
             "predictions",
             "banned-words",
             "clip"
@@ -6249,6 +9332,7 @@ fn current_autostart_reads_the_live_manifest_not_the_discovery_snapshot() {
             build_command: String::new(),
             build_flags: vec![],
             terminal: false,
+            adapter: false,
             credentials: vec![],
             permissions: vec![],
             setup_url: String::new(),
@@ -6506,6 +9590,7 @@ fn stale_gate_discovered(dir: &std::path::Path) -> crate::module_manager::Discov
             build_command: String::new(),
             build_flags: vec![],
             terminal: false,
+            adapter: false,
             credentials: vec![],
             permissions: vec![],
             setup_url: String::new(),
@@ -6745,7 +9830,12 @@ fn stream_schedule_load_round_trips_through_disk() {
 
 #[test]
 fn engine_info_carries_the_semver_and_git_commit() {
-    let json = engine_info_json(9734, serde_json::json!(123456), "./cockatiel_data.db");
+    let json = engine_info_json(
+        9734,
+        serde_json::json!(123456),
+        "./cockatiel_data.db",
+        "!",
+    );
 
     assert_eq!(
         json.get("version").and_then(|v| v.as_str()),
@@ -6767,11 +9857,51 @@ fn engine_info_carries_the_semver_and_git_commit() {
             .and_then(|v| v.as_str()),
         Some("./cockatiel_data.db")
     );
+    assert_eq!(json.get("command_token").and_then(|v| v.as_str()), Some("!"));
+    let custom = engine_info_json(
+        9734,
+        serde_json::json!(123456),
+        "./cockatiel_data.db",
+        "?",
+    );
+    assert_eq!(
+        custom.get("command_token").and_then(|v| v.as_str()),
+        Some("?")
+    );
+}
+
+#[test]
+fn module_launch_env_carries_the_normalized_command_token() {
+    let env = module_launch_env(
+        "m",
+        std::path::Path::new("/tmp/m"),
+        "secret",
+        "?",
+    );
+    assert!(
+        env.contains(&("COCKATIEL_COMMAND_TOKEN".to_string(), "?".to_string())),
+        "module launch env must carry the global token: {env:?}"
+    );
+    let fallback = module_launch_env(
+        "m",
+        std::path::Path::new("/tmp/m"),
+        "secret",
+        "not a token",
+    );
+    assert!(
+        fallback.contains(&("COCKATIEL_COMMAND_TOKEN".to_string(), "!".to_string())),
+        "invalid tokens must fall back to `!` in the launch env: {fallback:?}"
+    );
 }
 
 #[test]
 fn engine_info_carries_the_canonical_authority_tiers() {
-    let json = engine_info_json(9734, serde_json::json!(123456), "./cockatiel_data.db");
+    let json = engine_info_json(
+        9734,
+        serde_json::json!(123456),
+        "./cockatiel_data.db",
+        "!",
+    );
 
     assert_eq!(
         json.get("authority_tiers"),
@@ -6785,3 +9915,674 @@ fn engine_info_carries_the_canonical_authority_tiers() {
         "engine_info must expose the canonical 5-tier authority scale"
     );
 }
+
+#[test]
+fn platform_poll_routes_classify_and_gate_on_their_permissions() {
+    assert_eq!(
+        classify_query("platform_poll_command"),
+        QueryRoute::PlatformPollCommand
+    );
+    assert_eq!(
+        classify_query("platform_poll_control"),
+        QueryRoute::PlatformPollControl
+    );
+    assert_eq!(
+        classify_query("platform_poll_report"),
+        QueryRoute::PlatformPollReport
+    );
+    assert_eq!(
+        classify_query("platform_poll_status"),
+        QueryRoute::PlatformPollStatus
+    );
+
+    let tui = vec!["surface:control".to_string()];
+    assert!(caller_gate(QueryRoute::PlatformPollCommand, &[]).is_some());
+    assert!(caller_gate(
+        QueryRoute::PlatformPollCommand,
+        &["poll:integrate".to_string()]
+    )
+    .is_none());
+    assert!(caller_gate(QueryRoute::PlatformPollCommand, &tui).is_none());
+
+    // The control read is ungated, like `stream_schedule`.
+    assert!(caller_gate(QueryRoute::PlatformPollControl, &[]).is_none());
+
+    assert!(caller_gate(QueryRoute::PlatformPollReport, &[]).is_some());
+    assert!(caller_gate(
+        QueryRoute::PlatformPollReport,
+        &["adapter:poll".to_string()]
+    )
+    .is_none());
+    assert!(caller_gate(QueryRoute::PlatformPollReport, &tui).is_none());
+
+    assert!(caller_gate(QueryRoute::PlatformPollStatus, &[]).is_some());
+    assert!(caller_gate(
+        QueryRoute::PlatformPollStatus,
+        &["poll:integrate".to_string()]
+    )
+    .is_none());
+    assert!(caller_gate(QueryRoute::PlatformPollStatus, &tui).is_none());
+}
+
+#[test]
+fn platform_poll_query_wrappers_round_trip() {
+    let store: SharedPlatformPolls = Arc::new(Mutex::new(crate::platform_polls::PlatformPollStore::new()));
+
+    let read = platform_poll_control_read(&store);
+    let json: serde_json::Value = serde_json::from_slice(&read.result_blob).unwrap();
+    assert_eq!(json["revision"], 0);
+    assert_eq!(json["action"], "");
+
+    let w = platform_poll_command_write(
+        &store,
+        r#"{"poll_id":"p1","action":"create","title":"Pick","options":["A","B"],"duration_secs":300,"platforms":[]}"#,
+    );
+    assert!(w.success, "command failed: {}", w.error);
+    let json: serde_json::Value = serde_json::from_slice(&w.result_blob).unwrap();
+    assert_eq!(json["ok"], true);
+    assert_eq!(json["revision"], 1);
+
+    let read = platform_poll_control_read(&store);
+    let json: serde_json::Value = serde_json::from_slice(&read.result_blob).unwrap();
+    assert_eq!(json["revision"], 1);
+    assert_eq!(json["action"], "create");
+    assert_eq!(json["poll_id"], "p1");
+
+    let r = platform_poll_report_write(
+        &store,
+        r#"{"platform":"twitch","poll_id":"p1","revision":1,"ok":true,"status":"active","counts":[1,2]}"#,
+    );
+    assert!(r.success, "report failed: {}", r.error);
+    let json: serde_json::Value = serde_json::from_slice(&r.result_blob).unwrap();
+    assert_eq!(json["ok"], true);
+
+    let s = platform_poll_status_read(&store, r#"{"poll_id":"p1"}"#);
+    assert!(s.success, "status failed: {}", s.error);
+    let json: serde_json::Value = serde_json::from_slice(&s.result_blob).unwrap();
+    assert_eq!(json["reports"].as_array().unwrap().len(), 1);
+    assert_eq!(json["reports"][0]["platform"], "twitch");
+    assert_eq!(json["reports"][0]["counts"], serde_json::json!([1, 2]));
+
+    let all = platform_poll_status_read(&store, "");
+    let json: serde_json::Value = serde_json::from_slice(&all.result_blob).unwrap();
+    assert_eq!(json["reports"].as_array().unwrap().len(), 1);
+
+    let bad = platform_poll_status_read(&store, "not-json");
+    assert!(!bad.success);
+    assert!(!platform_poll_command_write(&store, "not-json").success);
+    assert!(!platform_poll_report_write(&store, r#"{"ok":true}"#).success);
+}
+
+// ── Manifest / duplicate / config-io control-surface tests ────────────
+
+#[cfg(test)]
+fn manifest_test_registry(tag: &str) -> (std::path::PathBuf, std::sync::Arc<std::sync::Mutex<crate::module_manager::ModuleRegistry>>) {
+    let dir = std::env::temp_dir().join(format!("ckt-manifest-{tag}-{}", uuid::Uuid::now_v7()));
+    let mdir = dir.join("demo");
+    std::fs::create_dir_all(&mdir).unwrap();
+    std::fs::write(
+        mdir.join("cockatiel_module_info.json"),
+        r#"{"name":"demo","description":"demo module","launch_command":"true","capabilities":"inprocess","autostart":false,"live_only":false,"price":0,"min_rank":0.0,"authority":2}"#,
+    )
+    .unwrap();
+    let mut registry = crate::module_manager::ModuleRegistry::new();
+    registry.discover(std::slice::from_ref(&dir)).unwrap();
+    (dir, std::sync::Arc::new(std::sync::Mutex::new(registry)))
+}
+
+#[test]
+fn module_manifest_routes_are_control_surface_only() {
+    let tui = vec!["surface:control".to_string()];
+    for q in [
+        "module_update_manifest",
+        "module_clear_config",
+        "module_duplicate",
+        "module_delete",
+        "module_set_autostart",
+        "config_targets",
+        "config_read",
+        "config_write",
+    ] {
+        assert!(caller_gate(classify_query(q), &tui).is_none(), "{q} must admit control surface");
+        assert!(caller_gate(classify_query(q), &[]).is_some(), "{q} must deny normal callers");
+        assert!(caller_gate(classify_query(q), &["surface:test-runner".to_string()]).is_some(), "{q} must deny test runner");
+    }
+    assert_eq!(classify_query("module_duplicate"), QueryRoute::ModuleDuplicate);
+    assert_eq!(classify_query("module_update_manifest"), QueryRoute::ModuleUpdateManifest);
+    assert_eq!(classify_query("module_clear_config"), QueryRoute::ModuleClearConfig);
+}
+
+#[test]
+fn module_update_manifest_writes_validated_clamped_fields() {
+    let (dir, registry) = manifest_test_registry("update");
+    let ui_state = std::sync::Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+
+    let outcome = module_update_manifest(
+        &registry,
+        &ui_state,
+        r#"{"name":"demo","autostart":true,"live_only":true,"price":12.9,"min_rank":2.5,"authority":99}"#,
+    );
+    assert!(outcome.success, "update failed: {}", outcome.error);
+    let json: serde_json::Value = serde_json::from_slice(&outcome.result_blob).unwrap();
+    assert_eq!(json["autostart"], true);
+    assert_eq!(json["live_only"], true);
+    assert_eq!(json["price"], 12);
+    assert_eq!(json["min_rank"], 1.0);
+    assert_eq!(json["authority"], 4);
+
+    let on_disk: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.join("demo").join("cockatiel_module_info.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(on_disk["autostart"], true);
+    assert_eq!(on_disk["live_only"], true);
+    assert_eq!(on_disk["price"], 12);
+    assert_eq!(on_disk["min_rank"], 1.0);
+    assert_eq!(on_disk["authority"], 4);
+
+    let reg = registry.lock().unwrap();
+    let m = &reg.get("demo").unwrap().manifest;
+    assert!(m.autostart && m.live_only);
+    assert_eq!(m.price, 12);
+    assert_eq!(m.min_rank, 1.0);
+    assert_eq!(m.authority, 4);
+    drop(reg);
+
+    // Bad payloads are refused and never silently rewrite the manifest.
+    for bad in [
+        r#"{"name":"demo"}"#,
+        r#"{"name":"missing","autostart":true}"#,
+        r#"{"name":"demo","autostart":"yes"}"#,
+        r#"{"name":"demo","price":-1}"#,
+        r#"{"name":"demo","min_rank":"high"}"#,
+        r#"{"name":"demo","authority":-1}"#,
+        "not-json",
+    ] {
+        let out = module_update_manifest(&registry, &ui_state, bad);
+        assert!(!out.success, "payload must be rejected: {bad}");
+    }
+    // Lower bound clamp for min_rank.
+    let out = module_update_manifest(&registry, &ui_state, r#"{"name":"demo","min_rank":-3}"#);
+    assert!(out.success, "{}", out.error);
+    let json: serde_json::Value = serde_json::from_slice(&out.result_blob).unwrap();
+    assert_eq!(json["min_rank"], 0.0);
+
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn module_duplicate_alias_survives_rescan_and_drops_with_source() {
+    let (dir, registry) = manifest_test_registry("alias");
+    {
+        let mut reg = registry.lock().unwrap();
+        reg.duplicate("demo", "demo-1").unwrap();
+        let dup = reg.get("demo-1").unwrap().clone();
+        assert_eq!(dup.manifest.name, "demo-1");
+        assert_eq!(dup.directory, reg.get("demo").unwrap().directory);
+        assert!(reg.duplicate("demo", "demo-1").is_err(), "alias collision refused");
+        assert!(reg.duplicate("nope", "nope-1").is_err(), "unknown source refused");
+
+        // A rescan fresh snapshot knows only the original; the alias survives.
+        let mut fresh = crate::module_manager::ModuleRegistry::new();
+        fresh.discover(std::slice::from_ref(&dir)).unwrap();
+        let delta = reg.merge_discovery(fresh, true);
+        assert!(delta.added.is_empty(), "unchanged alias must not churn: {delta:?}");
+        assert!(reg.get("demo-1").is_some(), "alias must survive a rescan");
+        assert_eq!(reg.get("demo-1").unwrap().manifest.name, "demo-1");
+    }
+
+    // Removing the original also removes its alias.
+    registry.lock().unwrap().remove("demo");
+    assert!(registry.lock().unwrap().get("demo-1").is_none());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn module_duplicate_denies_unknown_module() {
+    let (dir, registry) = manifest_test_registry("dup-unknown");
+    let ui_state = std::sync::Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    let out = module_duplicate(
+        &std::sync::Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new())),
+        &test_config_state(&dir),
+        &crate::module_registry::ModuleRegistryPersistence::load(&test_config_state(&dir)),
+        &registry,
+        &ui_state,
+        r#"{"name":"missing"}"#,
+    );
+    assert!(!out.success);
+    assert!(out.error.contains("unknown module"));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[cfg(test)]
+fn test_config_state(dir: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>> {
+    let content = r#"{"timeline_database_location":"./t.db","timeline_database_backup_location":"./b.db","port":9734}"#;
+    let path = dir.join("config.json");
+    let _ = std::fs::write(&path, content);
+    let config: crate::config::Config = serde_json::from_str(content).unwrap();
+    std::sync::Arc::new(std::sync::Mutex::new(crate::config::ConfigState {
+        path,
+        last_size: content.len() as u32,
+        last_modified: None,
+        config,
+        pin: 0,
+        jwt_secret: String::new(),
+    }))
+}
+
+#[cfg(unix)]
+#[test]
+fn module_duplicate_registers_places_and_launches_a_new_name() {
+    let (dir, registry) = manifest_test_registry("dup-full");
+    let config_state = test_config_state(&dir);
+    let module_registry = crate::module_registry::ModuleRegistryPersistence::load(&config_state);
+    let supervisor = std::sync::Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+    let ui_state = std::sync::Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    // Seed the original in the ordering so the duplicate inherits its stage.
+    crate::config::add_module_to_config(&config_state, "demo", "inprocess", 42);
+
+    let out = module_duplicate(
+        &supervisor,
+        &config_state,
+        &module_registry,
+        &registry,
+        &ui_state,
+        r#"{"name":"demo"}"#,
+    );
+    assert!(out.success, "duplicate failed: {}", out.error);
+    let json: serde_json::Value = serde_json::from_slice(&out.result_blob).unwrap();
+    assert_eq!(json["new_name"], "demo-1");
+    assert_eq!(json["started"], true);
+    assert!(registry.lock().unwrap().get("demo-1").is_some());
+    assert!(module_registry.find("demo-1").map(|m| m.auto_auth).unwrap_or(false));
+    {
+        let st = config_state.lock().unwrap();
+        let entry = st.config.inprocess_modules.iter().find(|e| e.name == "demo-1").expect("ordered");
+        assert_eq!(entry.priority, 42);
+    }
+    // The spawned `true` process exits immediately; stop cleans up the entry.
+    crate::supervision::ProcessTable::stop(&mut supervisor.lock().unwrap(), "demo-1");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn lifecycle_force_defaults_and_explicit_override() {
+        // All lifecycle actions default false: only an explicit true forces a
+        // rebuild; Start and Restart both skip rebuilds when the source is fresh.
+        assert!(lifecycle_force(r#"{"name":"m","force":true}"#, false));
+        assert!(!lifecycle_force(r#"{"name":"m","force":false}"#, false));
+        assert!(!lifecycle_force(r#"{"name":"m"}"#, false));
+        assert!(!lifecycle_force("not json", false));
+        // The default passed is still honoured (only false is used now).
+        assert!(!lifecycle_force(r#"{"name":"m","force":false}"#, true));
+        assert!(lifecycle_force(r#"{"name":"m"}"#, true));
+        assert!(lifecycle_force("not json", true));
+    }
+
+    #[cfg(all(test, unix))]
+    const TEST_MTIME_BASE: u64 = 1_600_000_000;
+
+    #[cfg(all(test, unix))]
+    fn set_test_mtime(path: &std::path::Path, secs: u64) {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs(secs);
+        let file = std::fs::OpenOptions::new().write(true).open(path).unwrap();
+        file.set_modified(t).unwrap();
+    }
+
+    #[cfg(all(test, unix))]
+    fn write_test_file(path: &std::path::Path, content: &str, secs: u64) {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        std::fs::write(path, content).unwrap();
+        set_test_mtime(path, secs);
+    }
+
+    #[cfg(all(test, unix))]
+    fn make_executable(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
+
+    #[cfg(all(test, unix))]
+    fn test_binary_route() -> serde_json::Value {
+        let os = match std::env::consts::OS {
+            "macos" => "macos",
+            "windows" => "windows",
+            _ => "linux",
+        };
+        let mut arch = serde_json::Map::new();
+        arch.insert(
+            std::env::consts::ARCH.to_string(),
+            serde_json::json!("target/release/m"),
+        );
+        let mut map = serde_json::Map::new();
+        map.insert(os.to_string(), serde_json::Value::Object(arch));
+        serde_json::Value::Object(map)
+    }
+
+    #[cfg(all(test, unix))]
+    fn write_async_module(
+        root: &std::path::Path,
+        name: &str,
+        json: &serde_json::Value,
+    ) -> std::path::PathBuf {
+        let mdir = root.join(name);
+        std::fs::create_dir_all(mdir.join("src")).unwrap();
+        std::fs::write(
+            mdir.join("cockatiel_module_info.json"),
+            json.to_string(),
+        )
+        .unwrap();
+        mdir
+    }
+
+    #[cfg(all(test, unix))]
+    fn discover_async_registry(
+        root: &std::path::Path,
+    ) -> std::sync::Arc<std::sync::Mutex<ModuleRegistry>> {
+        let mut registry = ModuleRegistry::new();
+        registry.discover(std::slice::from_ref(&root.to_path_buf())).unwrap();
+        std::sync::Arc::new(std::sync::Mutex::new(registry))
+    }
+
+    #[cfg(all(test, unix))]
+    async fn wait_until(
+        mut cond: impl FnMut() -> bool,
+        timeout: std::time::Duration,
+    ) -> bool {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if cond() {
+                return true;
+            }
+            if Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    #[cfg(all(test, unix))]
+    #[tokio::test]
+    async fn async_build_marks_building_dedupes_and_launches_binary() {
+        let name = format!("build-{}", uuid::Uuid::now_v7());
+        let root = std::env::temp_dir().join(format!("ckt-async-build-{}", uuid::Uuid::now_v7()));
+        let manifest = serde_json::json!({
+            "name": name,
+            "binary": test_binary_route(),
+            "build_command": "sh",
+            "build_flags": ["build.sh"],
+            "launch_command": "",
+            "root_file": "./src/main.rs",
+        });
+        let mdir = write_async_module(&root, &name, &manifest);
+        write_test_file(&mdir.join("Cargo.toml"), "[package]\nname = \"m\"\n", TEST_MTIME_BASE - 100);
+        write_test_file(&mdir.join("src/main.rs"), "fn main() {}\n", TEST_MTIME_BASE - 100);
+        write_test_file(
+            &mdir.join("build.sh"),
+            "#!/bin/sh\necho x >> build_count.txt\nsleep 0.3\nmkdir -p target/release\nprintf '#!/bin/sh\\nexec sleep 5\\n' > target/release/m\nchmod +x target/release/m\n",
+            TEST_MTIME_BASE - 100,
+        );
+        let registry = discover_async_registry(&root);
+        let config_state = test_config_state(&root);
+        let ui_state = std::sync::Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+        let supervisor = std::sync::Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+        let data_dir = crate::module_paths::module_data_dir(&name);
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        assert_eq!(
+            start_module(&supervisor, &config_state, &registry, &ui_state, &name, None, false),
+            Ok(true)
+        );
+        assert!(module_building(&supervisor, &name));
+        // A second start while building must not start another build.
+        assert_eq!(
+            start_module(&supervisor, &config_state, &registry, &ui_state, &name, None, false),
+            Ok(true)
+        );
+        assert!(
+            wait_until(
+                || {
+                    let mut table = supervisor.lock().unwrap();
+                    !table.is_building(&name) && table.running(&name)
+                },
+                std::time::Duration::from_secs(5),
+            )
+            .await,
+            "build should finish and launch the binary"
+        );
+        let count = std::fs::read_to_string(mdir.join("build_count.txt"))
+            .unwrap()
+            .lines()
+            .count();
+        assert_eq!(count, 1, "deduped starts must run exactly one build");
+        assert!(mdir.join("target/release/m").is_file());
+
+        stop_module(&supervisor, &name);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(all(test, unix))]
+    #[tokio::test]
+    async fn async_build_failure_rolls_back_to_stale_binary() {
+        let name = format!("rollback-{}", uuid::Uuid::now_v7());
+        let root = std::env::temp_dir().join(format!("ckt-async-rollback-{}", uuid::Uuid::now_v7()));
+        let manifest = serde_json::json!({
+            "name": name,
+            "binary": test_binary_route(),
+            "build_command": "sh",
+            "build_flags": ["build.sh"],
+            "launch_command": "",
+            "root_file": "./src/main.rs",
+        });
+        let mdir = write_async_module(&root, &name, &manifest);
+        write_test_file(&mdir.join("Cargo.toml"), "[package]\nname = \"m\"\n", TEST_MTIME_BASE);
+        write_test_file(&mdir.join("src/main.rs"), "fn main() {}\n", TEST_MTIME_BASE);
+        write_test_file(
+            &mdir.join("build.sh"),
+            "#!/bin/sh\necho 'compile error' >&2\nexit 7\n",
+            TEST_MTIME_BASE,
+        );
+        let bin = mdir.join("target/release/m");
+        write_test_file(&bin, "#!/bin/sh\nexec sleep 5\n", TEST_MTIME_BASE);
+        make_executable(&bin);
+        // Make the binary stale relative to Cargo.toml so BuildThenRun runs.
+        set_test_mtime(&mdir.join("Cargo.toml"), TEST_MTIME_BASE + 100);
+        let registry = discover_async_registry(&root);
+        let config_state = test_config_state(&root);
+        let ui_state = std::sync::Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+        let supervisor = std::sync::Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+        let data_dir = crate::module_paths::module_data_dir(&name);
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        assert_eq!(
+            start_module(&supervisor, &config_state, &registry, &ui_state, &name, None, false),
+            Ok(true)
+        );
+        assert!(
+            wait_until(
+                || {
+                    let mut table = supervisor.lock().unwrap();
+                    if table.is_building(&name) {
+                        return false;
+                    }
+                    table.running(&name)
+                },
+                std::time::Duration::from_secs(5),
+            )
+            .await,
+            "failed build should roll back to the stale binary"
+        );
+        let logged: Vec<String> = {
+            let st = ui_state.lock().unwrap();
+            st.timeline.iter().map(|e| e.text.clone()).collect()
+        };
+        assert!(logged.iter().any(|l| l.contains("build") && l.contains("failed")));
+        assert!(logged.iter().any(|l| l.contains("rolling back")));
+
+        stop_module(&supervisor, &name);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(all(test, unix))]
+    #[tokio::test]
+    async fn async_build_failure_without_binary_logs_and_does_not_spawn() {
+        let name = format!("nofallback-{}", uuid::Uuid::now_v7());
+        let root = std::env::temp_dir().join(format!("ckt-async-nofallback-{}", uuid::Uuid::now_v7()));
+        let manifest = serde_json::json!({
+            "name": name,
+            "binary": test_binary_route(),
+            "build_command": "sh",
+            "build_flags": ["build.sh"],
+            "launch_command": "",
+            "root_file": "./src/main.rs",
+        });
+        let mdir = write_async_module(&root, &name, &manifest);
+        write_test_file(&mdir.join("Cargo.toml"), "[package]\nname = \"m\"\n", TEST_MTIME_BASE);
+        write_test_file(&mdir.join("src/main.rs"), "fn main() {}\n", TEST_MTIME_BASE);
+        write_test_file(&mdir.join("build.sh"), "#!/bin/sh\nexit 3\n", TEST_MTIME_BASE);
+        let registry = discover_async_registry(&root);
+        let config_state = test_config_state(&root);
+        let ui_state = std::sync::Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+        let supervisor = std::sync::Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+
+        assert_eq!(
+            start_module(&supervisor, &config_state, &registry, &ui_state, &name, None, false),
+            Ok(true)
+        );
+        assert!(
+            wait_until(
+                || !supervisor.lock().unwrap().is_building(&name),
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        assert!(!module_running(&supervisor, &name), "no binary means no spawn");
+        let logged: Vec<String> = {
+            let st = ui_state.lock().unwrap();
+            st.timeline.iter().map(|e| e.text.clone()).collect()
+        };
+        assert!(logged.iter().any(|l| l.contains("no prebuilt binary")));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(all(test, unix))]
+    #[tokio::test]
+    async fn stop_module_cancels_in_flight_build() {
+        let name = format!("cancel-{}", uuid::Uuid::now_v7());
+        let root = std::env::temp_dir().join(format!("ckt-async-cancel-{}", uuid::Uuid::now_v7()));
+        let manifest = serde_json::json!({
+            "name": name,
+            "binary": test_binary_route(),
+            "build_command": "sh",
+            "build_flags": ["build.sh"],
+            "launch_command": "",
+            "root_file": "./src/main.rs",
+        });
+        let mdir = write_async_module(&root, &name, &manifest);
+        write_test_file(&mdir.join("Cargo.toml"), "[package]\nname = \"m\"\n", TEST_MTIME_BASE);
+        write_test_file(&mdir.join("src/main.rs"), "fn main() {}\n", TEST_MTIME_BASE);
+        write_test_file(
+            &mdir.join("build.sh"),
+            "#!/bin/sh\ntouch started\nsleep 0.6\nmkdir -p target/release\nprintf '#!/bin/sh\\nexec sleep 5\\n' > target/release/m\nchmod +x target/release/m\n",
+            TEST_MTIME_BASE,
+        );
+        let registry = discover_async_registry(&root);
+        let config_state = test_config_state(&root);
+        let ui_state = std::sync::Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+        let supervisor = std::sync::Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+
+        assert_eq!(
+            start_module(&supervisor, &config_state, &registry, &ui_state, &name, None, false),
+            Ok(true)
+        );
+        assert!(
+            wait_until(
+                || mdir.join("started").is_file(),
+                std::time::Duration::from_secs(3),
+            )
+            .await,
+            "build should have started"
+        );
+        assert!(module_building(&supervisor, &name));
+        assert!(stop_module(&supervisor, &name));
+        assert!(!module_building(&supervisor, &name));
+        tokio::time::sleep(std::time::Duration::from_millis(800)).await;
+        assert!(
+            !mdir.join("target/release/m").exists(),
+            "cancelled build must not create/spawn the binary"
+        );
+        assert!(!module_running(&supervisor, &name));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(all(test, unix))]
+    #[tokio::test]
+    async fn force_start_rebuilds_a_fresh_binary() {
+        let name = format!("force-{}", uuid::Uuid::now_v7());
+        let root = std::env::temp_dir().join(format!("ckt-async-force-{}", uuid::Uuid::now_v7()));
+        let manifest = serde_json::json!({
+            "name": name,
+            "binary": test_binary_route(),
+            "build_command": "sh",
+            "build_flags": ["build.sh"],
+            "launch_command": "",
+            "root_file": "./src/main.rs",
+        });
+        let mdir = write_async_module(&root, &name, &manifest);
+        write_test_file(&mdir.join("Cargo.toml"), "[package]\nname = \"m\"\n", TEST_MTIME_BASE - 100);
+        write_test_file(&mdir.join("src/main.rs"), "fn main() {}\n", TEST_MTIME_BASE - 100);
+        let bin = mdir.join("target/release/m");
+        write_test_file(&bin, "#!/bin/sh\nexec sleep 5\n", TEST_MTIME_BASE);
+        make_executable(&bin);
+        write_test_file(
+            &mdir.join("build.sh"),
+            "#!/bin/sh\ntouch rebuilt\nsleep 0.3\nmkdir -p target/release\nprintf '#!/bin/sh\\nexec sleep 5\\n' > target/release/m\nchmod +x target/release/m\n",
+            TEST_MTIME_BASE - 100,
+        );
+        let registry = discover_async_registry(&root);
+        let config_state = test_config_state(&root);
+        let ui_state = std::sync::Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+        let supervisor = std::sync::Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+        let data_dir = crate::module_paths::module_data_dir(&name);
+        std::fs::create_dir_all(&data_dir).unwrap();
+
+        // Without force the fresh binary runs directly.
+        assert_eq!(
+            start_module(&supervisor, &config_state, &registry, &ui_state, &name, None, false),
+            Ok(false)
+        );
+        stop_module(&supervisor, &name);
+        assert!(!mdir.join("rebuilt").exists());
+
+        // With force, even a fresh binary is rebuilt.
+        assert_eq!(
+            start_module(&supervisor, &config_state, &registry, &ui_state, &name, None, true),
+            Ok(true)
+        );
+        assert!(
+            wait_until(
+                || mdir.join("rebuilt").is_file(),
+                std::time::Duration::from_secs(3),
+            )
+            .await
+        );
+        assert!(
+            wait_until(
+                || {
+                    let mut table = supervisor.lock().unwrap();
+                    !table.is_building(&name) && table.running(&name)
+                },
+                std::time::Duration::from_secs(5),
+            )
+            .await
+        );
+        stop_module(&supervisor, &name);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }

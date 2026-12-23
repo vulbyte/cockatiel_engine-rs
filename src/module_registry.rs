@@ -74,7 +74,6 @@ impl ModuleRegistryPersistence {
             }
         }
     }
-
     /// Look up a registered module by name. Returns None when the name has no
     /// registry entry (e.g. a fresh install bootstrap).
     pub fn find(&self, name: &str) -> Option<RegisteredModule> {
@@ -82,13 +81,26 @@ impl ModuleRegistryPersistence {
         modules.iter().find(|m| m.name == name).cloned()
     }
 
+    /// Remove a module's approval entry (delete). Saves to disk. Returns whether
+    /// an entry was present.
+    pub fn remove(&self, name: &str) -> bool {
+        let mut modules = self.modules.lock().unwrap();
+        let before = modules.len();
+        modules.retain(|m| m.name != name);
+        let changed = modules.len() != before;
+        drop(modules);
+        if changed {
+            let _ = self.save();
+        }
+        changed
+    }
+
     /// True only when an entry for `name` EXISTS and is marked auto_auth.
     /// This is name-only: the client SDK connects first-contact with a fresh
     /// `Uuid::now_v7()` on EVERY reconnect and never replays a stored identity,
     /// so requiring the pinned uuid here would break every module reconnect.
     /// Control-surface names are pinned by the caller instead.
-    pub fn is_known_and_auto_auth(&self, name: &str) -> bool {
-        let modules = self.modules.lock().unwrap();
+    pub fn is_known_and_auto_auth(&self, name: &str) -> bool {        let modules = self.modules.lock().unwrap();
         modules
             .iter()
             .find(|m| m.name == name)

@@ -104,6 +104,13 @@ pub struct ModuleManifest {
     #[serde(default)]
     pub terminal: bool,
 
+    /// Explicit opt-in marking this module as a platform adapter (always-on,
+    /// never started/stopped by profiles). Set by any adapter that does not
+    /// declare a `platform:*` permission, so adapter handling is not limited to
+    /// the modules that happen to exist today.
+    #[serde(default)]
+    pub adapter: bool,
+
     #[serde(default)]
     pub credentials: Vec<CredentialField>,
 
@@ -186,6 +193,19 @@ impl ModuleManifest {
     }
 }
 
+impl ModuleManifest {
+    /// Whether this module is a platform ADAPTER (it monitors a platform's live
+    /// state and drives `ChannelStats`). Adapters must always run so the engine
+    /// can detect when a stream starts/ends; profiles never start/stop them.
+    pub fn is_adapter(&self) -> bool {
+        self.adapter
+            || self
+                .permissions
+                .iter()
+                .any(|p| p.starts_with("platform:") || p.starts_with("adapter:"))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct DiscoveredModule {
     pub manifest: ModuleManifest,
@@ -237,6 +257,11 @@ fn resolve_git_revision(directory: &Path) -> Option<String> {
 #[derive(Debug, Default, Clone)]
 pub struct ModuleRegistry {
     modules: HashMap<String, DiscoveredModule>,
+    /// alias name -> original module name. An alias is a second launchable
+    /// instance sharing the original's directory/manifest (the module_duplicate
+    /// query); re-materialized on every discovery merge so a rescan does not
+    /// drop it and manifest edits propagate.
+    aliases: HashMap<String, String>,
 }
 
 /// The names that changed between two discovery snapshots.
@@ -276,6 +301,68 @@ impl ModuleRegistry {
     pub fn new() -> Self {
         Self {
             modules: HashMap::new(),
+            aliases: HashMap::new(),
+        }
+    }
+
+    /// Remove a discovered module from the in-memory registry (used when the
+    /// control surface deletes it, so it leaves the module list immediately).
+    /// Removing an original also drops its duplicate aliases; removing an alias
+    /// only drops that alias.
+    pub fn remove(&mut self, name: &str) {
+        self.modules.remove(name);
+        self.aliases.remove(name);
+        let dependent: Vec<String> = self
+            .aliases
+            .iter()
+            .filter(|(_, source)| source.as_str() == name)
+            .map(|(alias, _)| alias.clone())
+            .collect();
+        for alias in dependent {
+            self.aliases.remove(&alias);
+            self.modules.remove(&alias);
+        }
+    }
+
+    /// Register a duplicate instance of `source` under `alias`. The alias shares
+    /// the source's directory/manifest; `start_module` launches it with
+    /// `--name alias` and its own per-name data dir. Kept across discovery
+    /// rescans as long as the source still exists.
+    pub fn duplicate(&mut self, source: &str, alias: &str) -> Result<(), String> {
+        let alias = alias.trim();
+        if alias.is_empty() {
+            return Err("duplicate module requires a name".to_string());
+        }
+        if self.modules.contains_key(alias) {
+            return Err(format!("module already exists: {alias}"));
+        }
+        let mut module = self
+            .modules
+            .get(source)
+            .cloned()
+            .ok_or_else(|| format!("unknown module: {source}"))?;
+        module.manifest.name = alias.to_string();
+        // Resolve a duplicate-of-a-duplicate back to the original source name,
+        // since only the original exists in a fresh disk discovery snapshot.
+        let root = self.aliases.get(source).cloned().unwrap_or_else(|| source.to_string());
+        self.aliases.insert(alias.to_string(), root);
+        self.modules.insert(alias.to_string(), module);
+        Ok(())
+    }
+
+    /// Update a discovered module's in-memory `autostart` flag (the caller also
+    /// writes the manifest to disk) so the module list reflects it immediately.
+    pub fn set_autostart(&mut self, name: &str, autostart: bool) {
+        if let Some(m) = self.modules.get_mut(name) {
+            m.manifest.autostart = autostart;
+        }
+    }
+
+    /// Mutate a discovered module's in-memory manifest (the caller also writes
+    /// the manifest to disk) so the live view reflects an edit immediately.
+    pub fn mutate_manifest<F: FnOnce(&mut ModuleManifest)>(&mut self, name: &str, f: F) {
+        if let Some(m) = self.modules.get_mut(name) {
+            f(&mut m.manifest);
         }
     }
 
@@ -438,14 +525,40 @@ impl ModuleRegistry {
         }
 
         if prune_missing {
+            let alias_names: std::collections::HashSet<String> = self.aliases.keys().cloned().collect();
             self.modules.retain(|name, _| {
-                if fresh_names.contains(name) {
+                if fresh_names.contains(name) || alias_names.contains(name) {
                     true
                 } else {
                     delta.removed.push(name.clone());
                     false
                 }
             });
+        }
+
+        // Re-materialize aliases from their (possibly updated) source module.
+        let aliases = self.aliases.clone();
+        for (alias, source) in aliases {
+            if let Some(source_module) = self.modules.get(&source).cloned() {
+                let mut alias_module = source_module;
+                alias_module.manifest.name = alias.clone();
+                match self.modules.get(&alias) {
+                    Some(existing) if existing == &alias_module => {}
+                    Some(_) => {
+                        delta.changed.push(alias.clone());
+                        self.modules.insert(alias, alias_module);
+                    }
+                    None => {
+                        delta.added.push(alias.clone());
+                        self.modules.insert(alias, alias_module);
+                    }
+                }
+            } else {
+                self.aliases.remove(&alias);
+                if self.modules.remove(&alias).is_some() {
+                    delta.removed.push(alias);
+                }
+            }
         }
 
         delta.added.sort();

@@ -104,3 +104,18 @@ removed_modules.json
 tls/
 *.pem
 *.key
+
+# Runtime logs (including rotated logs)
+engine.log*
+*.log.*
+
+# Corrupt/fresh/rotated DB snapshots (the live DB itself is covered by *.db)
+cockatiel_data.db.*
+
+# Atomic-write temp siblings (.config.json.tmp<uuid>, .dev-config.json.tmp<uuid>)
+.*.json.tmp*
+
+# Generated runtime JSON and dev config overrides
+currency_rates.json
+command_aliases.json
+dev-config.json

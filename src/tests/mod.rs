@@ -4,12 +4,14 @@
 //! main.rs: drop a file in here, declare it below, and write the tests.
 
 mod ack_tests;
+mod archive_tests;
 mod auth_tests;
 mod command_tests;
 mod config_tests;
 mod db_tests;
 mod donation_tests;
 mod e2e_pipeline_tests;
+mod event_tests;
 mod handshake_tests;
 mod ingest_fetch_tests;
 mod integrity_tests;
@@ -20,5 +22,6 @@ mod pin_gate_tests;
 mod pipeline_tests;
 mod prediction_tests;
 mod prompt_tests;
+mod restart_command_tests;
 mod shutdown_tests;
 mod sql_tests;

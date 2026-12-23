@@ -26,7 +26,11 @@ use uuid::Uuid;
 mod module_manager;
 use module_manager::{DiscoveryDelta, ModuleRegistry};
 
+mod engine_supervisor;
+
 mod supervision;
+
+mod stale_processes;
 
 mod tls;
 
@@ -40,8 +44,15 @@ mod removed_modules;
 mod auth;
 use auth::{AuthSession, AuthStore, verify_pin};
 
+mod command_aliases;
+use command_aliases::CommandAliases;
+
 mod command_registry;
 use command_registry::{CommandRegistry, parse_command};
+
+mod restart_command;
+
+mod moderation;
 
 mod module_registry;
 use module_registry::ModuleRegistryPersistence;
@@ -60,7 +71,16 @@ mod pipeline;
 use pipeline::{PipelineConfig, PipelineOrchestrator, SendOutcome};
 
 /* QUERY SURFACE */
+mod events;
+use events::{ApplyResult, EventRegistry, SharedEvents};
+
+mod platform_polls;
+use platform_polls::{PlatformPollStore, SharedPlatformPolls};
+
 mod queries;
+mod profiles;
+mod config_io;
+mod stats;
 use queries::{QueryContext, SharedModuleMetrics, SharedShutdown, ShutdownStage};
 
 mod currency;
@@ -75,8 +95,9 @@ use user_db_client::{SharedUserDbClient, UserDbClient};
 pub use cockatiel_proto::proto as cockatiel_protobuf;
 
 use cockatiel_protobuf::{
-    ContainerForEngine, ContainerForModule, Log, ProcessPosition, Prompt, PromptType, StatusNotice,
-    TimelineQueryResult, container_for_engine::Payload as EnginePayload,
+    ContainerForEngine, ContainerForModule, EngineTick, Log, ModuleLastSeen, ProcessPosition,
+    Prompt, PromptType, StatusNotice, TimelineQueryResult,
+    container_for_engine::Payload as EnginePayload,
     container_for_module::Payload as ModulePayload,
 };
 
@@ -161,6 +182,26 @@ enum PromptOutcome {
 /// and every healthy module with it. Keying by identity bounds the damage to the
 /// offender while still throttling brute force (a remote attacker must now vary
 /// the claimed module name, and each name gets only 5 tries).
+/// Emit the event-validation rejection log once rather than flooding on a
+/// misbehaving module that keeps publishing invalid updates.
+static EVENT_VALIDATION_WARNED: AtomicBool = AtomicBool::new(false);
+
+fn log_event_validation_once(
+    ui_state: &Arc<Mutex<EngineState>>,
+    module_name: &str,
+    reason: &str,
+) {
+    if !EVENT_VALIDATION_WARNED.swap(true, Ordering::SeqCst) {
+        log_event_broadcast(
+            ui_state,
+            format!(
+                "[EventUpdate] ignored invalid event from '{}': {}",
+                module_name, reason
+            ),
+        );
+    }
+}
+
 #[derive(Default, Clone)]
 struct PinGate {
     inner: Arc<Mutex<HashMap<(std::net::IpAddr, String), PinAttempt>>>,
@@ -246,6 +287,10 @@ pub struct EngineState {
     /// counts only change as messages reach a terminal state, so a short TTL
     /// avoids re-running full-table `COUNT` scans on every 2s TUI poll.
     pub stats_cache: Option<(i64, serde_json::Value)>,
+    /// Pending `y`/`n` confirmations for restarting modules that are in use.
+    pub pending_restarts: crate::restart_command::PendingRestartStore,
+    /// Pending `y`/`n` confirmations for fuzzy-matched moderation targets.
+    pub pending_mod_confirmations: crate::moderation::PendingModStore,
 }
 
 impl EngineState {
@@ -255,6 +300,8 @@ impl EngineState {
             timeline: Vec::new(),
             log_broadcast_tx: None,
             stats_cache: None,
+            pending_restarts: crate::restart_command::PendingRestartStore::new(),
+            pending_mod_confirmations: crate::moderation::PendingModStore::new(),
         }
     }
 }
@@ -549,6 +596,9 @@ enum CommandAction {
     /// Send the built-in help list back to the chat. `Some(arg)` = the module
     /// name after `!help`, for the per-module detail view.
     Help(Option<String>),
+    /// Engine-handled `<flag><target> restart`; handled after user enrichment
+    /// so the admin/owner gate reads trusted `UserData`.
+    Restart { flag: String, target: String },
     /// Send the invalid-command reply (unregistered command under an alerting
     /// flag): the typed `flag`+`name` for a helpful "did you mean …?" message.
     Alert { flag: String, name: String },
@@ -556,21 +606,146 @@ enum CommandAction {
     None,
 }
 
+/// Read the engine's current global command token through `get_config` so a
+/// hot-reloaded `command_token` takes effect without restarting the engine.
+fn current_command_token(config_state: &Arc<Mutex<ConfigState>>) -> String {
+    crate::config::normalize_command_token(&get_config(config_state).command_token)
+}
+
+/// Detect a live `command_token` change: returns the normalized new token when
+/// it differs from the previously observed (normalized) `previous` value.
+fn detect_command_token_change(previous: &str, configured: &str) -> Option<String> {
+    let normalized = crate::config::normalize_command_token(configured);
+    (normalized != previous).then_some(normalized)
+}
+
+/// Build the `ContainerForModule` that pushes the live `command_token` to a
+/// connected module/adapter session. Delivered as a reserved
+/// [`COMMAND_TOKEN_QUERY`](crate::command_registry::COMMAND_TOKEN_QUERY)
+/// `DatabaseQueryResult` whose `result_blob` is `{"command_token": ...}`.
+pub(crate) fn build_command_token_update(
+    auth_token: &str,
+    instance_uuid7: &str,
+    token: &str,
+) -> ContainerForModule {
+    let normalized = crate::config::normalize_command_token(token);
+    ContainerForModule {
+        version: 3,
+        auth_token: auth_token.to_string(),
+        module_instance_uuid7: instance_uuid7.to_string(),
+        payload: Some(ModulePayload::DatabaseQueryResult(
+            cockatiel_protobuf::DatabaseQueryResult {
+                query_id: crate::command_registry::COMMAND_TOKEN_QUERY.to_string(),
+                success: true,
+                error: String::new(),
+                result_blob: serde_json::json!({ "command_token": normalized })
+                    .to_string()
+                    .into_bytes(),
+            },
+        )),
+    }
+}
+
+/// Push the normalized `command_token` change to every currently connected,
+/// authenticated live session that has a sender slot keyed by its module name.
+/// Uses the bounded `send_to_module` so a slow module cannot stall the watcher.
+pub(crate) async fn push_command_token_to_sessions(
+    orchestrator: &PipelineOrchestrator,
+    auth_store: &AuthStore,
+    token: &str,
+    ui_state: &Arc<Mutex<EngineState>>,
+) {
+    let normalized = crate::config::normalize_command_token(token);
+    for session in auth_store.values() {
+        if !session.authenticated
+            || session.shutdown_at.is_some()
+            || session.auth_token.is_empty()
+            || session.module_name.trim().is_empty()
+        {
+            continue;
+        }
+        let container = build_command_token_update(
+            &session.auth_token,
+            &session.instance_uuid7,
+            &normalized,
+        );
+        let outcome = crate::pipeline::send_to_module(
+            &orchestrator.module_senders,
+            &session.module_name,
+            container,
+            "engine_command_token",
+        )
+        .await;
+        match outcome {
+            SendOutcome::Sent => {}
+            SendOutcome::Dropped => log_event_broadcast(
+                ui_state,
+                format!(
+                    "[engine] command token update dropped for {} (outbound queue full)",
+                    session.module_name
+                ),
+            ),
+            SendOutcome::NotConnected => log_event_broadcast(
+                ui_state,
+                format!(
+                    "[engine] command token update skipped for {} (not connected)",
+                    session.module_name
+                ),
+            ),
+        }
+    }
+}
+
+/// Normalize a standalone `EnginePayload::Command`'s incoming flag to the
+/// engine's global token, ignoring whatever prefix the sender supplied.
+fn normalize_standalone_command(
+    mut command: cockatiel_protobuf::Command,
+    token: &str,
+) -> cockatiel_protobuf::Command {
+    command.command_flag = crate::config::normalize_command_token(token);
+    command
+}
+
 /// Classify a raw chat message against the command registry. Runs entirely
 /// synchronously so the std MutexGuard never crosses an await boundary.
-fn classify_command(raw: &str, registry: &CommandRegistry) -> CommandAction {
+#[allow(dead_code)]
+fn classify_command(raw: &str, registry: &CommandRegistry, token: &str) -> CommandAction {
+    classify_command_with_flags(raw, registry, token)
+}
+
+fn classify_command_with_flags(
+    raw: &str,
+    registry: &CommandRegistry,
+    token: &str,
+) -> CommandAction {
     let raw = raw.trim();
     if raw.is_empty() {
         return CommandAction::None;
     }
-    let lower = raw.to_lowercase();
-    if lower == "!help" {
-        return CommandAction::Help(None);
+    let token = crate::config::normalize_command_token(token);
+    // `<token>help` / `<token>help <module>` — token is matched exactly, the
+    // `help` word case-insensitively. A multi-char token needs no separator
+    // (`bothelp`, `bothelp tts`).
+    if let Some(after) = raw.strip_prefix(&token) {
+        if after.eq_ignore_ascii_case("help") {
+            return CommandAction::Help(None);
+        }
+        if after.len() >= 4
+            && after.is_char_boundary(4)
+            && after[..4].eq_ignore_ascii_case("help")
+        {
+            let rest = &after[4..];
+            if rest.chars().next().is_some_and(char::is_whitespace) {
+                let arg = rest.trim().to_string();
+                return CommandAction::Help(if arg.is_empty() { None } else { Some(arg) });
+            }
+        }
     }
-    if lower.starts_with("!help ") {
-        // `!help <module>` — the module name is everything after the token.
-        let arg = raw[6..].trim().to_string();
-        return CommandAction::Help(if arg.is_empty() { None } else { Some(arg) });
+    if let Some(request) = crate::restart_command::parse_restart(raw, &[token.as_str()]) {
+        return CommandAction::Restart {
+            flag: request.flag,
+            target: request.target,
+        };
     }
     let Some(parsed) = parse_command(raw, registry) else {
         return CommandAction::None;
@@ -632,11 +807,17 @@ fn edit_distance(a: &str, b: &str) -> usize {
 /// `user_data` is absent), and neither forwards the message to a module. The
 /// fetch condition in the ingest path is specifically about a *registered
 /// command being attached*, so neither earns a user-db round-trip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IngestCommandOutcome {
     /// A registered command was attached to `chat.command`; the pipeline
     /// routes it to its owning module (plus any catch-alls).
     Attached,
+    /// A `<flag><target> restart` was recognized; it is pending until after
+    /// the user-data enrichment step so the admin/owner gate trusts `UserData`.
+    Restart { flag: String, target: String },
+    /// A `y`/`yes`/`n`/`no` answer to a pending restart confirmation; pending
+    /// until after enrichment so the canonical user id and admin gate are known.
+    RestartConfirmation { confirm: bool },
     /// Nothing was attached: either no command at all, or the engine handled
     /// the message itself (`!help` / the unknown-command apology).
     EngineHandled,
@@ -645,8 +826,18 @@ pub enum IngestCommandOutcome {
 impl IngestCommandOutcome {
     /// Did a *registered* command get attached to the message? The one bit the
     /// fetch decision reads.
-    pub fn command_attached(self) -> bool {
+    pub fn command_attached(&self) -> bool {
         matches!(self, Self::Attached)
+    }
+
+    /// Does this outcome need enriched `user_data` downstream? Attached
+    /// commands need it for actor authorization/attribution; a pending restart
+    /// needs it for the admin/owner gate.
+    pub fn needs_user_data(&self) -> bool {
+        matches!(
+            self,
+            Self::Attached | Self::Restart { .. } | Self::RestartConfirmation { .. }
+        )
     }
 }
 
@@ -660,7 +851,7 @@ impl IngestCommandOutcome {
 /// Fetch if and only if one of the three conditions holds:
 ///
 /// 1. `command_attached` — a *registered* command was attached to the message.
-///    Command modules (reprimand, commend, tts, …) need the actor's roles,
+///    Command modules (demerit, merit, tts, …) need the actor's roles,
 ///    score and canonical id to authorise the action and attribute the rating,
 ///    so the lookup is mandatory on this path. This is why the ingest arm
 ///    classifies the command BEFORE asking this question.
@@ -735,14 +926,37 @@ fn send_to_platforms_allowed(actor_ok: bool, is_proxy: bool, module_ok: bool) ->
 pub async fn handle_command_on_ingest(
     chat: &mut cockatiel_protobuf::ChatMessage,
     registry: &Arc<Mutex<CommandRegistry>>,
+    aliases: &CommandAliases,
     orchestrator: &PipelineOrchestrator,
     ui_state: &Arc<Mutex<EngineState>>,
     discovered_registry: &Arc<Mutex<ModuleRegistry>>,
+    token: &str,
 ) -> IngestCommandOutcome {
+    if let Some(confirm) = crate::restart_command::parse_yes_no(&chat.raw_message) {
+        let has_pending = {
+            let now = std::time::Instant::now();
+            let mut state = ui_state.lock().unwrap();
+            state
+                .pending_restarts
+                .has_pending_for_chat(&chat.platform, &chat.channel_id, now)
+                || state
+                    .pending_mod_confirmations
+                    .has_pending_for_chat(&chat.platform, &chat.channel_id, now)
+        };
+        if has_pending {
+            return IngestCommandOutcome::RestartConfirmation { confirm };
+        }
+    }
+
+    let token = crate::config::normalize_command_token(token);
     let action = {
-        let reg = registry.lock().unwrap();
-        classify_command(&chat.raw_message, &reg)
+        let mut reg = registry.lock().unwrap();
+        // The global token is authoritative: normalize registered flags before
+        // classifying/help/restart so hot reloads apply immediately.
+        reg.set_token(&token);
+        classify_command_with_flags(&chat.raw_message, &reg, &token)
     }; // guard dropped here — before any await.
+    let _ = aliases;
 
     let mut outcome = IngestCommandOutcome::EngineHandled;
     match action {
@@ -757,7 +971,7 @@ pub async fn handle_command_on_ingest(
                     Some(module) => match crate::help::format_module(&reg, &module) {
                         Some(text) => text,
                         None => {
-                            format!("no module named '{module}' — try '!help' to see all modules")
+                            format!("no module named '{module}' — try '{token}help' to see all modules")
                         }
                     },
                     None => crate::help::format_overview(&reg),
@@ -774,6 +988,9 @@ pub async fn handle_command_on_ingest(
                 &reply,
             )
             .await;
+        }
+        CommandAction::Restart { flag, target } => {
+            outcome = IngestCommandOutcome::Restart { flag, target };
         }
         CommandAction::Alert { flag, name } => {
             let who = if chat
@@ -796,10 +1013,10 @@ pub async fn handle_command_on_ingest(
             };
             let reply = match closest {
                 Some(c) => format!(
-                    "{who}, `{flag}{name}` isn't a command — did you mean `{flag}{c}`? (see `!help`)"
+                    "{who}, `{flag}{name}` isn't a command — did you mean `{flag}{c}`? (see `{token}help`)"
                 ),
                 None => format!(
-                    "{who}, `{flag}{name}` isn't a command — try `!help` to see all available commands"
+                    "{who}, `{flag}{name}` isn't a command — try `{token}help` to see all available commands"
                 ),
             };
             engine_reply_to_platform(
@@ -827,6 +1044,50 @@ pub async fn engine_reply_to_platform(
     channel_id: &str,
     msg: &str,
 ) {
+    let _ = engine_reply_to_platform_inner(
+        orchestrator,
+        ui_state,
+        discovered_registry,
+        platform,
+        channel_id,
+        msg,
+        false,
+    )
+    .await;
+}
+
+/// Like [`engine_reply_to_platform`], but waits for each target adapter's
+/// connection writer to flush the reply frame to its socket. Returns `true`
+/// only when there was at least one target and every target flushed/sent.
+pub async fn engine_reply_to_platform_flush(
+    orchestrator: &PipelineOrchestrator,
+    ui_state: &Arc<Mutex<EngineState>>,
+    discovered_registry: &Arc<Mutex<ModuleRegistry>>,
+    platform: &str,
+    channel_id: &str,
+    msg: &str,
+) -> bool {
+    engine_reply_to_platform_inner(
+        orchestrator,
+        ui_state,
+        discovered_registry,
+        platform,
+        channel_id,
+        msg,
+        true,
+    )
+    .await
+}
+
+async fn engine_reply_to_platform_inner(
+    orchestrator: &PipelineOrchestrator,
+    ui_state: &Arc<Mutex<EngineState>>,
+    discovered_registry: &Arc<Mutex<ModuleRegistry>>,
+    platform: &str,
+    channel_id: &str,
+    msg: &str,
+    flush: bool,
+) -> bool {
     let targets = {
         let registry = discovered_registry.lock().unwrap();
         platform_send_targets(&registry, platform)
@@ -839,7 +1100,7 @@ pub async fn engine_reply_to_platform(
                 platform
             ),
         );
-        return;
+        return false;
     }
     let send = cockatiel_protobuf::SendToPlatforms {
         msg: msg.to_string(),
@@ -860,18 +1121,28 @@ pub async fn engine_reply_to_platform(
         module_instance_uuid7: String::new(),
         payload: Some(ModulePayload::SendToPlatforms(send)),
     };
+    let mut all_sent = true;
     for name in targets {
-        let sent = crate::pipeline::send_to_module(
-            &orchestrator.module_senders,
-            &name,
-            container.clone(),
-            "commands",
-        )
-        .await;
+        let sent = if flush {
+            orchestrator
+                .send_to_module_and_flush(&name, container.clone(), "commands")
+                .await
+        } else {
+            crate::pipeline::send_to_module(
+                &orchestrator.module_senders,
+                &name,
+                container.clone(),
+                "commands",
+            )
+            .await
+        };
         if matches!(sent, SendOutcome::Sent) {
-            log_event_broadcast(&ui_state, format!("[Commands] reply '{}' -> {}", name, msg));
+            log_event_broadcast(ui_state, format!("[Commands] reply '{}' -> {}", name, msg));
+        } else {
+            all_sent = false;
         }
     }
+    all_sent
 }
 
 /// The actor id stored inside a block's `"by"` value. The engine stores the
@@ -890,7 +1161,7 @@ fn block_actor_id(by: &serde_json::Value) -> String {
 /// The `UserData.bans` entries implied by a user's `flags` JSON. A `"blocked"`
 /// key becomes one active ban (`unbanned == false`); anything else — or a
 /// malformed/absent flags blob — yields no bans. The ban is the global block:
-/// `commendee_uuid7` is the blocked user, `commender_uuid7` the actor that set
+/// `recipient_uuid7` is the blocked user, `giver_uuid7` the actor that set
 /// it, and `reason` the stored reason.
 pub fn bans_from_flags(user_uuid7: &str, flags: &str) -> Vec<cockatiel_protobuf::Ban> {
     let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(flags)
@@ -905,10 +1176,10 @@ pub fn bans_from_flags(user_uuid7: &str, flags: &str) -> Vec<cockatiel_protobuf:
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let commender_uuid7 = blocked.get("by").map(block_actor_id).unwrap_or_default();
+    let giver_uuid7 = blocked.get("by").map(block_actor_id).unwrap_or_default();
     vec![cockatiel_protobuf::Ban {
-        commender_uuid7,
-        commendee_uuid7: user_uuid7.to_string(),
+        giver_uuid7,
+        recipient_uuid7: user_uuid7.to_string(),
         unbanned: false,
         reason,
         raw_message: String::new(),
@@ -970,6 +1241,90 @@ async fn load_blocked_users(
     Ok(blocked)
 }
 
+/// How often the reachability task refreshes the canonical ban/timeout caches
+/// once the initial load has succeeded.
+const MODERATION_CACHE_REFRESH_SECS: u64 = 30;
+
+/// Load the orchestrator's canonical-ban and timeout caches from the user DB,
+/// atomically replacing both caches on success. Returns `(banned, timeouts)`
+/// counts.
+async fn load_banned_and_timed_out_users(
+    client: &SharedUserDbClient,
+    orchestrator: &PipelineOrchestrator,
+) -> Result<(usize, usize), String> {
+    let banned_ids = client.list_banned_users().await?;
+    let banned: std::collections::HashSet<String> = banned_ids.into_iter().collect();
+    let mut ban_keys: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    if !banned.is_empty() {
+        const PAGE: i32 = 500;
+        let mut offset = 0i32;
+        loop {
+            let resp = client
+                .list_users("", PAGE, offset)
+                .await
+                .map_err(|e| format!("list_users failed: {}", e))?;
+            let returned = resp.users.len() as i32;
+            for user in &resp.users {
+                if banned.contains(&user.uuid7) {
+                    ban_keys.insert(user.uuid7.clone());
+                    for ch in &user.channels {
+                        if !ch.channel_id.trim().is_empty() {
+                            ban_keys.insert(PipelineOrchestrator::blocked_alias_key(
+                                &ch.platform,
+                                &ch.channel_id,
+                            ));
+                        }
+                        if !ch.handle.trim().is_empty() {
+                            ban_keys.insert(PipelineOrchestrator::blocked_alias_key(
+                                &ch.platform,
+                                &ch.handle,
+                            ));
+                        }
+                    }
+                    seen.insert(user.uuid7.clone());
+                }
+            }
+            if returned < PAGE {
+                break;
+            }
+            offset += PAGE;
+        }
+        for uuid in &banned {
+            if !seen.contains(uuid) {
+                ban_keys.insert(uuid.clone());
+            }
+        }
+    }
+
+    let timeouts = client.list_timeouts().await?;
+    let mut timeout_map: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    for record in &timeouts {
+        timeout_map.insert(record.user_uuid7.clone(), record.expires_at);
+        if !record.platform.trim().is_empty() {
+            if !record.channel_id.trim().is_empty() {
+                timeout_map.insert(
+                    PipelineOrchestrator::blocked_alias_key(
+                        &record.platform,
+                        &record.channel_id,
+                    ),
+                    record.expires_at,
+                );
+            }
+            if !record.handle.trim().is_empty() {
+                timeout_map.insert(
+                    PipelineOrchestrator::blocked_alias_key(&record.platform, &record.handle),
+                    record.expires_at,
+                );
+            }
+        }
+    }
+    orchestrator.replace_banned_users(ban_keys);
+    orchestrator.replace_timed_out_users(timeout_map);
+    Ok((banned.len(), timeouts.len()))
+}
+
 /// Donation → score conversion for a USD donation, kept as a thin wrapper over
 /// the currency table so existing callers/tests share one scoring rule.
 pub fn donation_score_delta(amount_micros: i64) -> i32 {
@@ -984,6 +1339,28 @@ async fn award_donation_score(
     chat: &mut cockatiel_protobuf::ChatMessage,
     donation: &crate::pipeline::DonationInfo,
 ) -> Result<(), String> {
+    // Achievement-only donation total, normalized to PPP USD-equivalent
+    // micros. Best-effort and only for a canonical resolved uuid7; a failure
+    // is logged but never drops the donation message or blocks scoring.
+    if uuid::Uuid::parse_str(&chat.user_uuid7).is_ok() {
+        let ppp_micros = currency::current_ppp_micros(
+            donation.amount_micros,
+            &donation.currency,
+        );
+        if ppp_micros > 0 {
+            match client.record_donation_ppp(&chat.user_uuid7, ppp_micros).await {
+                Ok(resp) if !resp.success => eprintln!(
+                    "[donation] record_donation failed for {}: {}",
+                    chat.user_uuid7, resp.error
+                ),
+                Err(e) => eprintln!(
+                    "[donation] record_donation failed for {}: {}",
+                    chat.user_uuid7, e
+                ),
+                _ => {}
+            }
+        }
+    }
     let delta = currency::current_score_delta(donation.amount_micros, &donation.currency);
     if delta <= 0 || chat.user_uuid7.is_empty() {
         return Ok(());
@@ -1035,19 +1412,29 @@ pub async fn enrich_chat_user(
     stream_tracker: &SharedStreamTracker,
     orchestrator: &crate::pipeline::PipelineOrchestrator,
     chat: &mut cockatiel_protobuf::ChatMessage,
-) {
+) -> bool {
     if chat.user_uuid7.is_empty() {
-        return;
+        return false;
     }
     let uid = chat.user_uuid7.clone();
     // The adapter may supply the platform's human display name separately from
     // the stable account id (e.g. Picarto: `n` display name, `u` account id).
-    // Keep it before the user-db record replaces `user_data`.
+    // Keep it and any platform ids before the user-db record replaces `user_data`.
     let adapter_username = chat
         .user_data
         .as_ref()
         .map(|u| u.username.trim().to_string())
         .filter(|u| !u.is_empty());
+    let adapter_platform_ids = chat
+        .user_data
+        .as_ref()
+        .map(|u| u.platform_ids.clone())
+        .unwrap_or_default();
+    let platform_id = adapter_platform_ids
+        .get(&chat.platform)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
     // If the identifier looks like a UUID, look up by uuid; otherwise treat it
     // as a platform handle/channel and resolve via find-by-channel.
     let looks_like_uuid = uid.len() == 36 && uid.chars().filter(|c| *c == '-').count() == 4;
@@ -1058,7 +1445,7 @@ pub async fn enrich_chat_user(
     };
     let resp = match resp {
         Ok(r) => r,
-        Err(_) => return,
+        Err(_) => return false,
     };
     // Found → use it. Not found → CREATE the record so every chatter is tracked
     // (score/rank/message accounting accrues from their first message). Every
@@ -1075,20 +1462,70 @@ pub async fn enrich_chat_user(
                 .map(|ud| ud.username.clone())
                 .filter(|u| !u.is_empty())
                 .unwrap_or_else(|| uid.clone());
-            let channel = crate::user_db_client::proto::ChannelRef {
-                platform: chat.platform.clone(),
-                channel_id: uid.clone(),
-                handle: uid.clone(),
+            let channel = if !platform_id.is_empty() {
+                crate::user_db_client::proto::ChannelRef {
+                    platform: chat.platform.clone(),
+                    channel_id: platform_id.clone(),
+                    handle: username.clone(),
+                }
+            } else {
+                crate::user_db_client::proto::ChannelRef {
+                    platform: chat.platform.clone(),
+                    channel_id: uid.clone(),
+                    handle: uid.clone(),
+                }
             };
             match client.add_user(&username, Some(&channel)).await {
                 Ok(r) => match r.user {
                     Some(u) => u,
-                    None => return,
+                    None => return false,
                 },
-                Err(_) => return,
+                Err(_) => return false,
             }
         }
     };
+
+    // Ensure lookups by the platform's own user id work for existing users too:
+    // add a channel row keyed by the platform id while keeping the existing
+    // handle so @name lookup still resolves the same account.
+    if !platform_id.is_empty() {
+        let has_id_channel = user
+            .channels
+            .iter()
+            .any(|c| c.platform == chat.platform && c.channel_id == platform_id);
+        if !has_id_channel {
+            let handle = user
+                .channels
+                .iter()
+                .find(|c| c.platform == chat.platform && !c.handle.trim().is_empty())
+                .map(|c| c.handle.clone())
+                .or_else(|| (!user.username.trim().is_empty()).then(|| user.username.clone()))
+                .unwrap_or_else(|| uid.clone());
+            let channel = crate::user_db_client::proto::ChannelRef {
+                platform: chat.platform.clone(),
+                channel_id: platform_id,
+                handle,
+            };
+            let _ = client.add_channel(&user.uuid7, Some(&channel)).await;
+        }
+    }
+
+    // Avatar: an adapter may ship the user's platform avatar URL in the
+    // incoming `user_data`. Persist it to the user DB only when it changed
+    // (write-once/update-on-change), then use the resolved URL below. When the
+    // adapter sends nothing, the stored avatar is reused.
+    let incoming_avatar = chat
+        .user_data
+        .as_ref()
+        .map(|ud| ud.avatar_url.trim().to_string())
+        .filter(|a| !a.is_empty());
+    let mut avatar_url = user.avatar_url.clone();
+    if let Some(url) = incoming_avatar {
+        if url != avatar_url {
+            let _ = client.set_avatar(&user.uuid7, &url).await;
+            avatar_url = url;
+        }
+    }
 
     // Name color: check a "name_color" user value (e.g. set by mod tools).
     let mut name_color = String::new();
@@ -1100,24 +1537,49 @@ pub async fn enrich_chat_user(
         }
     }
 
+    // Per-module user config: best-effort; each module's value is forwarded as
+    // its serialized JSON string so consumers can parse only the keys they own.
+    let mut user_config = std::collections::HashMap::new();
+    if let Ok(vr) = client.read_user_value(&user.uuid7, "user_config").await
+        && vr.success
+        && let Some(v) = vr.value
+        && let Ok(serde_json::Value::Object(map)) =
+            serde_json::from_str::<serde_json::Value>(&v.value)
+    {
+        for (module_key, value) in map {
+            if let Ok(serialized) = serde_json::to_string(&value) {
+                user_config.insert(module_key, serialized);
+            }
+        }
+    }
+
     let mut css = std::collections::HashMap::new();
     if !name_color.is_empty() {
         css.insert("color".to_string(), name_color);
     }
+    if !user.accent_color.is_empty() {
+        css.insert("accent_color".to_string(), user.accent_color.clone());
+    }
+    // Presentation metadata web-chat reads. Keys must stay exactly these.
+    if !user.head_background_color.is_empty() {
+        css.insert(
+            "head_background_color".to_string(),
+            user.head_background_color.clone(),
+        );
+    }
+    if !user.message_animation.is_empty() {
+        css.insert(
+            "message_animation".to_string(),
+            user.message_animation.clone(),
+        );
+    }
+    if !avatar_url.is_empty() {
+        css.insert("avatar_url".to_string(), avatar_url.clone());
+    }
     // The numeric rank is 0-1 (numbers are for logic). The display tier NAME
-    // comes from the shared root `rank_chart.json`; platform roles still win
-    // over the mineral ladder.
-    let rank_name = if user.is_owner {
-        "owner".to_string()
-    } else if user.is_admin {
-        "admin".to_string()
-    } else if user.is_moderator {
-        "mod".to_string()
-    } else if user.is_sponsor {
-        "sponsor".to_string()
-    } else {
-        crate::rank_chart::tier_name(user.rank)
-    };
+    // comes from the shared root `rank_chart.json`; platform roles are separate
+    // permission badges and never replace the mineral rank tier.
+    let rank_name = crate::rank_chart::tier_name(user.rank);
     css.insert("rank".to_string(), rank_name);
     // Expose the numeric 0-1 rank so displays/gates can compare numbers without
     // loading the chart (e.g. term-chat's `image_min_rank` numeric gate).
@@ -1126,9 +1588,27 @@ pub async fn enrich_chat_user(
     css.insert("score".to_string(), user.score.to_string());
     // Expose the lifetime total score so displays can show long-term standing.
     css.insert("total_score".to_string(), user.total_score.to_string());
-    // Expose the rating counters so displays can show a reprimand indicator.
-    css.insert("reprimands".to_string(), user.reprimands.to_string());
-    css.insert("commendations".to_string(), user.commendations.to_string());
+    // Expose the rating counters so displays can show a demerit indicator.
+    css.insert("demerits".to_string(), user.demerits.to_string());
+    css.insert("merits".to_string(), user.merits.to_string());
+    // Achievement/badge counts and the equipped badge shelf for displays.
+    css.insert("achievement_count".to_string(), user.achievement_count.to_string());
+    css.insert("badge_count".to_string(), user.badge_count.to_string());
+    let badge_shelf = user
+        .badge_shelf
+        .iter()
+        .map(|b| {
+            serde_json::json!({
+                "slot": b.slot,
+                "unlock_id": b.unlock_id,
+                "name": b.name,
+            })
+        })
+        .collect::<Vec<_>>();
+    css.insert(
+        "badge_shelf".to_string(),
+        serde_json::to_string(&badge_shelf).unwrap_or_else(|_| "[]".to_string()),
+    );
     // Expose the stream streak + combined multiplier for this message's user.
     // `streak` is the consecutive-stream count; `multiplier` is the combined
     // streak x activity factor formatted with one decimal (e.g. "1.4").
@@ -1151,13 +1631,26 @@ pub async fn enrich_chat_user(
     // a message when `UserData.bans` carries an active entry, so a module ban
     // must surface here too: the module may have reported a handle/id that only
     // matches after enrichment (which replaces the adapter identity with the
-    // canonical uuid7). A synthetic ban with no commender records the reason.
+    // canonical uuid7). A synthetic ban with no giver records the reason.
     if orchestrator.has_module_ban_for(&user.uuid7, &user.channels) {
         bans.push(cockatiel_protobuf::Ban {
-            commender_uuid7: String::new(),
-            commendee_uuid7: user.uuid7.clone(),
+            giver_uuid7: String::new(),
+            recipient_uuid7: user.uuid7.clone(),
             unbanned: false,
             reason: "banned by a module".to_string(),
+            raw_message: String::new(),
+            appeals: Vec::new(),
+        });
+    }
+    // Canonical user-DB bans (mod_ban / !ban) are enforced by the engine's
+    // in-memory cache; also surface them in UserData.bans so downstream modules
+    // (notably the block module's appeal flow) see an active ban.
+    if bans.is_empty() && orchestrator.is_identifier_banned("", &user.uuid7) {
+        bans.push(cockatiel_protobuf::Ban {
+            giver_uuid7: String::new(),
+            recipient_uuid7: user.uuid7.clone(),
+            unbanned: false,
+            reason: "banned".to_string(),
             raw_message: String::new(),
             appeals: Vec::new(),
         });
@@ -1179,12 +1672,15 @@ pub async fn enrich_chat_user(
         is_admin: user.is_admin,
         is_owner: user.is_owner,
         bans,
-        commendations: Vec::new(),
+        merits: Vec::new(),
         styling: Some(cockatiel_protobuf::UserStylingTemplate {
             css_properties: css,
         }),
         platform_ids: std::collections::HashMap::new(),
+        avatar_url,
+        user_config,
     });
+    true
 }
 
 /// Manifest permissions the engine keys privileged core behaviour off.
@@ -1249,6 +1745,58 @@ fn is_always_trusted(permissions: &[String]) -> bool {
     // auto-approve now requires the pinned uuid. As a read-only viewer it
     // doesn't need that status: it auto-approves by name like any registered
     // module (modules.json auto_auth), so it reconnects without a prompt.
+}
+
+/// Whether a module should receive the per-second `EngineTick`. The tick is a
+/// UI concern: it reaches the operator's control surfaces (TUI, detached TUI
+/// child, web-control) plus any module declaring control-surface permission or
+/// `capabilities: control`. The named surfaces are matched explicitly so a
+/// web-control that discovery has not indexed is never missed.
+pub(crate) fn is_engine_tick_target(registry: &ModuleRegistry, name: &str) -> bool {
+    if matches!(name, "cockatiel-tui" | "cockatiel-tui-child" | "web-control") {
+        return true;
+    }
+    let declared_control = registry.get(name).is_some_and(|discovered| {
+        discovered.manifest.kind == "tui"
+            || discovered.manifest.capabilities.eq_ignore_ascii_case("control")
+    });
+    if declared_control {
+        return true;
+    }
+    is_control_surface(&effective_permissions(registry, name))
+}
+
+/// Build the `EngineTick` for connected control surfaces from a snapshot of
+/// auth sessions. Pure so it can be unit-tested. Sessions that were never
+/// authenticated, carry no token, or have already shut down are skipped — they
+/// are not live peers and must not appear as "last contact". Duplicate module
+/// names collapse to the most recent activity, and the result is sorted by name
+/// for a stable payload.
+pub(crate) fn build_engine_tick(now_ms: i64, sessions: &[AuthSession]) -> EngineTick {
+    let mut by_name: HashMap<&str, i64> = HashMap::new();
+    for session in sessions {
+        if !session.authenticated
+            || session.auth_token.is_empty()
+            || session.shutdown_at.is_some()
+        {
+            continue;
+        }
+        let last = by_name
+            .entry(session.module_name.as_str())
+            .or_insert(session.last_activity_ms);
+        if session.last_activity_ms > *last {
+            *last = session.last_activity_ms;
+        }
+    }
+    let mut modules: Vec<ModuleLastSeen> = by_name
+        .into_iter()
+        .map(|(module_name, last_seen_ms)| ModuleLastSeen {
+            module_name: module_name.to_string(),
+            last_seen_ms,
+        })
+        .collect();
+    modules.sort_by(|a, b| a.module_name.cmp(&b.module_name));
+    EngineTick { now_ms, modules }
 }
 
 /// True when a socket address is on the loopback interface (127.0.0.1/::1).
@@ -1329,6 +1877,13 @@ pub(crate) fn may_read_other_credentials(permissions: &[String]) -> bool {
 /// Who may write platform-verified identity/roles through `chat_verify_identity`.
 pub(crate) fn may_write_identity(permissions: &[String]) -> bool {
     has_permission(permissions, "identity:write")
+}
+
+/// Who may toggle only the sponsor flag through `chat_set_sponsor` (platform
+/// boost/subscription state). Narrower than `identity:write`: it cannot grant
+/// mod/admin/owner roles.
+pub(crate) fn may_write_sponsor(permissions: &[String]) -> bool {
+    has_permission(permissions, "sponsor:write")
 }
 
 /// Who may relay a signed event broadcast. The control surface keeps its relay
@@ -1548,6 +2103,7 @@ async fn prompt_user_to_allow(
         link,
         input_label: String::new(),
         prompt_type: PromptType::Boolean as i32,
+        fields: Vec::new(),
     };
 
     match broadcast_prompt_and_wait(
@@ -1680,6 +2236,7 @@ async fn handle_audit_flag(
         link: format!("http://localhost:3000/message/{}", flag.message_uuid7),
         input_label: String::new(),
         prompt_type: PromptType::Boolean as i32,
+        fields: Vec::new(),
     };
 
     let outcome = broadcast_prompt_and_wait(
@@ -1769,8 +2326,36 @@ pub async fn broadcast_stage(
     }
 }
 
+/// Resolves when the OS asks the engine to stop (SIGTERM/SIGINT on unix,
+/// Ctrl+C elsewhere) so the accept loop can run the same graceful module
+/// cleanup as `engine_shutdown`.
+async fn wait_for_os_shutdown() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let Ok(mut term) = signal(SignalKind::terminate()) else {
+            return;
+        };
+        let Ok(mut int) = signal(SignalKind::interrupt()) else {
+            return;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    if engine_supervisor::should_supervise() {
+        return engine_supervisor::run().await;
+    }
+
     println!(
         r#"
                          X
@@ -1823,10 +2408,13 @@ cockatiel
 
     let (config_string, config_path) = verify_config().await?;
     let config: Config = serde_json::from_str(&config_string)?;
-    let config_size = fs::metadata(&config_path)?.len() as u32;
+    let config_meta = fs::metadata(&config_path)?;
+    let config_size = config_meta.len() as u32;
+    let config_modified = config_meta.modified().ok();
     let config_state = Arc::new(Mutex::new(ConfigState {
         path: config_path,
         last_size: config_size,
+        last_modified: config_modified,
         config: config.clone(),
         pin: 0,
         jwt_secret: String::new(),
@@ -1889,6 +2477,24 @@ cockatiel
 
     let discovered_registry = Arc::new(Mutex::new(discovered_registry_inner));
 
+    // Reap orphaned module children from a previous run before the reconcile
+    // loop/autostart can launch a fresh copy: a stale web-chat/web-control can
+    // still hold its fixed local ports (9735/9740, 9737/9738). Conservative:
+    // only processes clearly identified as our modules are killed; an unknown
+    // port holder is logged and left alone.
+    {
+        let modules: Vec<(String, PathBuf)> = discovered_registry
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(name, m)| (name.clone(), m.directory.clone()))
+            .collect();
+        let known = stale_processes::known_modules_from(&modules);
+        let data_root = module_paths::data_root();
+        let mut log = |line: String| log_event_broadcast(&ui_state, line);
+        let _ = stale_processes::reap_stale_modules(&data_root, &known, &mut log);
+    }
+
     // Database
     let db_config = DatabaseConfig {
         local_path: PathBuf::from(&config.timeline_database_location),
@@ -1900,6 +2506,9 @@ cockatiel
         )),
         sync_interval_secs: config.timeline_backup_interval_secs,
         local_target_mb: config.timeline_database_target_mb,
+        local_max_mb: config.timeline_database_max_mb,
+        archive_path: Some(PathBuf::from(&config.timeline_archive_location)),
+        archive_interval_hours: config.timeline_archive_interval_hours,
         log_min_severity: config.log_min_severity,
         integrity_check_on_open: config.timeline_integrity_check_on_open,
         integrity_check_on_backup: config.timeline_integrity_check_on_backup,
@@ -1973,6 +2582,10 @@ cockatiel
     // pipeline for targeted command routing.
     let cmd_registry: Arc<Mutex<CommandRegistry>> =
         Arc::new(Mutex::new(CommandRegistry::default()));
+
+    // Persisted module -> `!` command aliases, used only for restart target
+    // resolution when a crashed module's live registration is gone.
+    let command_aliases = CommandAliases::load(&config_state);
 
     // Per-session kill switch: the probe task signals a hung module's
     // connection task to close, so the normal disconnect cleanup runs.
@@ -2083,6 +2696,73 @@ cockatiel
         });
     }
 
+    // 1s engine tick: tell control surfaces how long it has been since each
+    // module was last heard from. This only READS `last_activity_ms`; it never
+    // updates it, so the tick itself is not contact — only inbound containers
+    // reset a module's clock. The tick is sent to control surfaces only (TUI,
+    // detached TUI, web-control); other modules ignore it.
+    {
+        let auth_store = auth_store.clone();
+        let module_senders = Arc::clone(&module_senders);
+        let discovered_registry = Arc::clone(&discovered_registry);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as i64;
+
+                let sessions = auth_store.values();
+                let tick = build_engine_tick(now_ms, &sessions);
+
+                // One target per module name: prefer the newest live session so
+                // an instance UUID/token that is still appearing in the session
+                // table doesn't race a just-reconnected one.
+                let mut targets: HashMap<String, AuthSession> = HashMap::new();
+                {
+                    let registry = discovered_registry.lock().unwrap();
+                    for session in sessions {
+                        if !session.authenticated
+                            || session.auth_token.is_empty()
+                            || session.shutdown_at.is_some()
+                        {
+                            continue;
+                        }
+                        if !is_engine_tick_target(&registry, &session.module_name) {
+                            continue;
+                        }
+                        let newer = targets
+                            .get(&session.module_name)
+                            .is_none_or(|existing| {
+                                session.connected_at.unwrap_or(0)
+                                    > existing.connected_at.unwrap_or(0)
+                            });
+                        if newer {
+                            targets.insert(session.module_name.clone(), session);
+                        }
+                    }
+                }
+
+                for (module_name, session) in targets {
+                    let container = ContainerForModule {
+                        version: 3,
+                        auth_token: session.auth_token.clone(),
+                        module_instance_uuid7: session.instance_uuid7.clone(),
+                        payload: Some(ModulePayload::EngineTick(tick.clone())),
+                    };
+                    let _ = crate::pipeline::send_to_module(
+                        &module_senders,
+                        &module_name,
+                        container,
+                        "engine_tick",
+                    )
+                    .await;
+                }
+            }
+        });
+    }
+
     // Engine log broadcast: `log_event_broadcast` lines are forwarded to all
     // connected modules (UIs) as Log payloads so they surface live in the TUI.
     let (log_tx, mut log_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
@@ -2147,6 +2827,7 @@ cockatiel
             .iter()
             .map(|m| m.name.clone())
             .collect(),
+        input_modules: config.inputs.iter().map(|m| m.name.clone()).collect(),
         ack_timeout_ms: 3000,
         critical_modules: Vec::new(),
     };
@@ -2322,6 +3003,9 @@ cockatiel
             // answers. Until then a failure is retried on the next tick rather
             // than latching an empty cache forever.
             let mut blocked_loaded = false;
+            let mut moderation_caches_loaded = false;
+            let mut last_moderation_counts: Option<(usize, usize)> = None;
+            let mut last_moderation_refresh = std::time::Instant::now();
             loop {
                 let up = tokio::time::timeout(
                     std::time::Duration::from_millis(500),
@@ -2380,6 +3064,52 @@ cockatiel
                                 log_event_broadcast(
                                     &ui_state,
                                     format!("[Block] blocked-user cache not loaded yet: {}", e),
+                                );
+                            }
+                        }
+                    }
+                    if !moderation_caches_loaded {
+                        match load_banned_and_timed_out_users(&block_client, &orchestrator).await {
+                            Ok((bans, timeouts)) => {
+                                moderation_caches_loaded = true;
+                                last_moderation_counts = Some((bans, timeouts));
+                                last_moderation_refresh = std::time::Instant::now();
+                                log_event_broadcast(
+                                    &ui_state,
+                                    format!(
+                                        "[Mod] loaded {} banned user(s) and {} active timeout(s) into the engine cache",
+                                        bans, timeouts
+                                    ),
+                                );
+                            }
+                            Err(e) => {
+                                log_event_broadcast(
+                                    &ui_state,
+                                    format!("[Mod] moderation caches not loaded yet: {}", e),
+                                );
+                            }
+                        }
+                    } else if last_moderation_refresh.elapsed()
+                        >= std::time::Duration::from_secs(MODERATION_CACHE_REFRESH_SECS)
+                    {
+                        last_moderation_refresh = std::time::Instant::now();
+                        match load_banned_and_timed_out_users(&block_client, &orchestrator).await {
+                            Ok((bans, timeouts)) => {
+                                if last_moderation_counts != Some((bans, timeouts)) {
+                                    last_moderation_counts = Some((bans, timeouts));
+                                    log_event_broadcast(
+                                        &ui_state,
+                                        format!(
+                                            "[Mod] refreshed {} banned user(s) and {} active timeout(s) into the engine cache",
+                                            bans, timeouts
+                                        ),
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                log_event_broadcast(
+                                    &ui_state,
+                                    format!("[Mod] moderation cache refresh failed: {}", e),
                                 );
                             }
                         }
@@ -2503,9 +3233,20 @@ cockatiel
         }
 
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(sync_interval);
+            // Tick once a minute: rotation (size/time) needs a responsive cadence
+            // and the WAL checkpoint also wants ~1/min. The legacy full-file
+            // backup (used only when NO archive is configured) still runs on its
+            // own `sync_interval`.
+            const ROTATION_CHECK_SECS: u64 = 60;
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+                ROTATION_CHECK_SECS,
+            ));
             let mut ticks_since_checkpoint = 0u32;
             let mut backup_ok = false;
+            let mut last_backup: Option<std::time::Instant> = None;
+            // The rotation clock starts now so a fresh engine rotates on the
+            // archive interval even if the scratch never fills.
+            let mut last_rotation: Option<std::time::Instant> = Some(std::time::Instant::now());
             // Culling only trims ROWS; turso has no VACUUM, so the file cannot
             // shrink and `over` stays true once crossed. Re-cull at most hourly
             // rather than on every tick (each cull is a full noise scan + DELETE
@@ -2519,15 +3260,37 @@ cockatiel
                 if !db.is_initialized().await {
                     continue;
                 }
-                match db.sync_to_remote().await {
-                    Ok(0) => {} // no backup configured
-                    Ok(_) => {
-                        backup_ok = true;
+                if db.archive_enabled() {
+                    // Rotation archives the scratch into a merged read-mostly
+                    // archive and mirrors the archive to the backup path, so the
+                    // periodic full-file scratch copy is replaced entirely.
+                    match db.rotate_if_due(last_rotation).await {
+                        Ok(Some(n)) => {
+                            last_rotation = Some(std::time::Instant::now());
+                            log_event_broadcast(
+                                &ui_state,
+                                format!("timeline rotated: archived {n} rows; scratch reset"),
+                            );
+                        }
+                        Ok(None) => {}
+                        Err(e) => eprintln!("[Archive] rotation failed: {e}"),
                     }
-                    Err(e) => {
-                        backup_ok = false;
-                        eprintln!("[Sync] Error: {}", e);
+                } else if last_backup
+                    .is_none_or(|t| t.elapsed() >= sync_interval)
+                {
+                    // No archive configured: keep the legacy full-file backup on
+                    // its own (hourly) cadence.
+                    match db.sync_to_remote().await {
+                        Ok(0) => {} // no backup configured
+                        Ok(_) => {
+                            backup_ok = true;
+                        }
+                        Err(e) => {
+                            backup_ok = false;
+                            eprintln!("[Sync] Error: {}", e);
+                        }
                     }
+                    last_backup = Some(std::time::Instant::now());
                 }
                 // Checkpoint the WAL when it exceeds ~5 MB, and also roughly
                 // once a minute, so the log never grows unbounded.
@@ -2672,6 +3435,7 @@ cockatiel
                         .iter()
                         .map(|m| m.name.clone())
                         .collect(),
+                    input_modules: config.inputs.iter().map(|m| m.name.clone()).collect(),
                     ack_timeout_ms: 3000,
                     critical_modules: Vec::new(),
                 };
@@ -2729,6 +3493,10 @@ cockatiel
     // the YouTube adapter's quota banner) and relayed to every module.
     let status_notices: SharedStatusNotices = Arc::new(Mutex::new(HashMap::new()));
 
+    // Generic live events published by modules, keyed by (module, event_id),
+    // relayed to other connected modules and replayed to new connections.
+    let events: SharedEvents = Arc::new(Mutex::new(EventRegistry::new()));
+
     // Self-reported module RAM metrics, keyed by the calling module. Modules
     // may be remote, so only they can measure this; `module_list` exposes the
     // fresh values as `ram_bytes`.
@@ -2745,13 +3513,86 @@ cockatiel
         queries::StreamSchedule::load(std::path::PathBuf::from("stream_schedule.json")),
     ));
 
+    // Latest platform-poll command + adapter reports, brokered between the
+    // events module and the native platform adapters.
+    let platform_polls: SharedPlatformPolls = Arc::new(Mutex::new(PlatformPollStore::new()));
+
     // The engine-owned process supervisor: the control surface drives module
     // lifecycle through it. Empty until the first `module_start`.
     let supervisor: SharedSupervisor = Arc::new(Mutex::new(supervision::ProcessTable::new()));
 
+    // Live command-token watcher: initialize the registry with the configured
+    // token, then poll config.json for changes. On change, rewrite the registry
+    // and push the new token to every connected, authenticated live session as
+    // a reserved `engine_command_token` `DatabaseQueryResult`.
+    {
+        let initial_token = current_command_token(&config_state);
+        cmd_registry.lock().unwrap().set_token(&initial_token);
+        let config_state = Arc::clone(&config_state);
+        let cmd_registry = Arc::clone(&cmd_registry);
+        let auth_store = auth_store.clone();
+        let orchestrator = orchestrator.clone();
+        let ui_state = Arc::clone(&ui_state);
+        tokio::spawn(async move {
+            let mut last_token = initial_token;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                // Force a fresh read: a same-byte-length token edit can keep the
+                // file size unchanged, so the size/mtime gate may miss it.
+                config::refresh_config(&config_state);
+                let configured = get_config(&config_state).command_token;
+                let Some(token) = detect_command_token_change(&last_token, &configured) else {
+                    continue;
+                };
+                last_token = token.clone();
+                cmd_registry.lock().unwrap().set_token(&token);
+                log_event_broadcast(
+                    &ui_state,
+                    format!("[engine] command token changed to {token}"),
+                );
+                push_command_token_to_sessions(
+                    &orchestrator,
+                    &auth_store,
+                    &token,
+                    &ui_state,
+                )
+                .await;
+            }
+        });
+    }
+
     // Manual stream-liveness override (None = auto), for testing live-only
     // automation without a real stream.
     let stream_override: SharedStreamOverride = Arc::new(Mutex::new(None));
+
+    // ── Engine-owned metrics DB (stats.db) ───────────────────────────────
+    // A separate database from the timeline so metric history can be aged out
+    // independently. Self-samples engine + module RSS on a cadence and prunes
+    // old samples; modules can report arbitrary metrics too.
+    let stats_db: crate::stats::SharedStatsDb = {
+        let path = std::path::PathBuf::from(&config.stats_database_location);
+        Arc::new(crate::stats::StatsDb::open(&path, config.stats_retention_hours).await?)
+    };
+    {
+        let stats_db = Arc::clone(&stats_db);
+        let supervisor = Arc::clone(&supervisor);
+        let sample_secs = config.stats_sample_secs.max(5) as u64;
+        tokio::spawn(async move {
+            let mut tick: u64 = 0;
+            loop {
+                let mut pids = { supervisor.lock().unwrap().pids() };
+                pids.insert("engine".to_string(), std::process::id());
+                for (name, bytes) in crate::supervision::sample_process_rss(&pids) {
+                    let _ = stats_db.ingest(&name, "ram", bytes as f32).await;
+                }
+                tick += 1;
+                if tick % 120 == 0 {
+                    let _ = stats_db.prune().await;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(sample_secs)).await;
+            }
+        });
+    }
 
     // Control-surface shutdown signal. Parked at Idle until an accepted
     // `engine_shutdown` request moves it to Requested; the accept loop below
@@ -2760,11 +3601,11 @@ cockatiel
     // TUI is told "yes" before the process goes away — see `queries::ShutdownSignal`.
     let shutdown = queries::ShutdownSignal::new();
 
-    // ── Autostart + live-only supervision ────────────────────────────────
-    // The engine owns module autostart and stream-gated (live_only) lifecycle,
-    // so the control surface can be remote or headless. A single task boots
-    // autostart modules once, then reconciles live_only modules against stream
-    // liveness on the configured cadence.
+    // ── Profile reconcile + control-surface safety net ───────────────────
+    // The engine owns module lifecycle through profiles, so the control surface
+    // can be remote or headless. A single task makes the running set match the
+    // active profile (reserved not_live / currently_live auto-selected by stream
+    // liveness, or a custom override) on the configured cadence.
     {
         let supervisor = Arc::clone(&supervisor);
         let config_state = Arc::clone(&config_state);
@@ -2772,49 +3613,66 @@ cockatiel
         let channel_stats = Arc::clone(&channel_stats);
         let stream_override = Arc::clone(&stream_override);
         let ui_state = Arc::clone(&ui_state);
+        let auth_store = auth_store.clone();
+        let module_registry = module_registry.clone();
         let check_secs = config.stream_live_check_secs.max(1);
         tokio::spawn(async move {
             // Give the accept loop a moment to bind before launching anything.
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 
-            // Boot autostart: modules marked autostart (and NOT live_only) start
-            // once, unconditionally. live_only modules are reconciled below.
-            let boot: Vec<(String, bool, bool)> = {
-                let reg = discovered_registry.lock().unwrap();
-                reg.iter()
-                    .map(|(n, m)| (n.clone(), m.manifest.autostart, m.manifest.live_only))
-                    .collect()
-            };
-            for (name, autostart, live_only) in boot {
-                if autostart && !live_only {
-                    match queries::start_module(&supervisor, &config_state, &discovered_registry, &ui_state, &name) {
-                        Ok(_) => log_event_broadcast(&ui_state, format!("[supervision] autostarted {name}")),
-                        Err(e) => log_event_broadcast(&ui_state, format!("[supervision] autostart {name} failed: {e}")),
+            // Ensure a control surface is active. A "control" module (manifest
+            // `capabilities: "control"`, a `kind: "tui"` module, or one holding
+            // `surface:control`) is how an operator reaches the engine. If none
+            // is running, bring up the browser control surface (web-control) so
+            // the operator can always connect rather than being locked out — the
+            // "no control surface active" default. The TUI is deliberately NOT
+            // auto-launched (it may be the parent that started this engine).
+            {
+                let control: Vec<String> = {
+                    let reg = discovered_registry.lock().unwrap();
+                    reg.iter()
+                        .filter(|(_, m)| {
+                            m.manifest.capabilities == "control"
+                                || m.manifest.kind == "tui"
+                                || m.manifest.permissions.iter().any(|p| p == "surface:control")
+                        })
+                        .map(|(n, _)| n.clone())
+                        .collect()
+                };
+                let any_running = control.iter().any(|n| queries::module_running(&supervisor, n));
+                if !any_running {
+                    let pick = control.iter().find(|n| n.as_str() == "web-control").cloned();
+                    match pick {
+                        Some(name) => {
+                            log_event_broadcast(
+                                &ui_state,
+                                format!("[supervision] no control surface active — starting '{name}' (browser web UI) so you can connect"),
+                            );
+                            if let Err(e) = queries::start_module(&supervisor, &config_state, &discovered_registry, &ui_state, &name, None, false) {
+                                log_event_broadcast(&ui_state, format!("[supervision] control surface '{name}' failed to start: {e}"));
+                            }
+                        }
+                        None => log_event_broadcast(
+                            &ui_state,
+                            "no control surface active and no 'web-control' module is installed — add a control module to manage the engine",
+                        ),
                     }
                 }
             }
 
+            let mut reconcile_state = profiles::ReconcileState::default();
             loop {
                 let any_live = queries::any_stream_live(&channel_stats, &stream_override);
-                let live_only: Vec<String> = {
-                    let reg = discovered_registry.lock().unwrap();
-                    reg.iter()
-                        .filter(|(_, m)| m.manifest.live_only)
-                        .map(|(n, _)| n.clone())
-                        .collect()
-                };
-                for name in live_only {
-                    let running = queries::module_running(&supervisor, &name);
-                    if any_live && !running {
-                        match queries::start_module(&supervisor, &config_state, &discovered_registry, &ui_state, &name) {
-                            Ok(_) => log_event_broadcast(&ui_state, format!("[supervision] stream live → started {name}")),
-                            Err(e) => log_event_broadcast(&ui_state, format!("[supervision] start {name} failed: {e}")),
-                        }
-                    } else if !any_live && running {
-                        queries::stop_module(&supervisor, &name);
-                        log_event_broadcast(&ui_state, format!("[supervision] stream ended → stopped {name}"));
-                    }
-                }
+                profiles::reconcile_tick(
+                    &supervisor,
+                    &auth_store,
+                    &config_state,
+                    &discovered_registry,
+                    &module_registry,
+                    &ui_state,
+                    &mut reconcile_state,
+                    any_live,
+                );
                 tokio::time::sleep(std::time::Duration::from_secs(check_secs as u64)).await;
             }
         });
@@ -2838,17 +3696,31 @@ cockatiel
     // before the (expensive) TLS handshake instead of piling up.
     let conn_sem = Arc::new(tokio::sync::Semaphore::new(bounds.max_connections));
 
-    // A control-surface shutdown request breaks this loop. `accept()` is
-    // cancel-safe and the watch receiver only resolves on a NEW value, so losing
-    // the race to an incoming connection costs nothing.
+    // A control-surface shutdown request or an OS stop signal breaks this loop.
+    // `accept()` is cancel-safe and the watch receiver only resolves on a NEW
+    // value, so losing the race to an incoming connection costs nothing.
+    let (os_shutdown_tx, mut os_shutdown_rx) = oneshot::channel::<()>();
+    tokio::spawn(async move {
+        wait_for_os_shutdown().await;
+        let _ = os_shutdown_tx.send(());
+    });
     let mut shutdown_stage = shutdown.subscribe();
     let mut watching_shutdown = true;
+    let mut shutdown_from_control_surface = false;
     loop {
         let accepted = tokio::select! {
+            _ = &mut os_shutdown_rx => {
+                log_event_broadcast(
+                    &ui_state,
+                    "[engine] OS shutdown signal received — closing the listener",
+                );
+                break;
+            }
             changed = shutdown_stage.changed(), if watching_shutdown => {
                 match changed {
                     // Any stage past Idle releases the exit.
                     Ok(()) if *shutdown_stage.borrow_and_update() != ShutdownStage::Idle => {
+                        shutdown_from_control_surface = true;
                         log_event_broadcast(
                             &ui_state,
                             "[engine] shutdown requested by the control surface — closing the listener",
@@ -2896,12 +3768,16 @@ cockatiel
         let channel_stats = Arc::clone(&channel_stats);
         let stream_override = Arc::clone(&stream_override);
         let status_notices = Arc::clone(&status_notices);
+        let events = Arc::clone(&events);
         let module_metrics = Arc::clone(&module_metrics);
+        let stats_db = Arc::clone(&stats_db);
         let leaderboard = Arc::clone(&leaderboard);
         let stream_schedule = Arc::clone(&stream_schedule);
+        let platform_polls = Arc::clone(&platform_polls);
         let supervisor = Arc::clone(&supervisor);
         let kill_map = Arc::clone(&kill_map);
         let cmd_registry = Arc::clone(&cmd_registry);
+        let command_aliases = command_aliases.clone();
         let pin_gate = pin_gate.clone();
         let shutdown = Arc::clone(&shutdown);
         tokio::spawn(async move {
@@ -2938,12 +3814,16 @@ cockatiel
                         channel_stats,
                         stream_override,
                         status_notices,
+                        events,
                         module_metrics,
+                        stats_db,
                         leaderboard,
                         stream_schedule,
+                        platform_polls,
                         supervisor,
                         kill_map,
                         cmd_registry,
+                        command_aliases,
                         shutdown,
                     )
                     .await
@@ -2977,9 +3857,10 @@ cockatiel
     // be confirmed on the wire before the process goes away — the 5s bound is a
     // backstop, not the plan: the answer is normally written in the very next
     // loop iteration of the connection that asked.
-    if tokio::time::timeout(Duration::from_secs(5), shutdown.wait_answered())
-        .await
-        .is_err()
+    if shutdown_from_control_surface
+        && tokio::time::timeout(Duration::from_secs(5), shutdown.wait_answered())
+            .await
+            .is_err()
     {
         log_event_broadcast(
             &ui_state,
@@ -3034,8 +3915,29 @@ cockatiel
                 format!("[engine] asked {notified} module(s) to shut down"),
             );
         }
-        // Brief grace period so modules can flush/exit before their sockets drop.
-        tokio::time::sleep(Duration::from_millis(800)).await;
+        // Brief grace period so modules can honour the Shutdown payload and
+        // exit before we signal their process groups.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+    // Stop and reap every supervised module child: TERM its process group,
+    // wait the grace period, then KILL any straggler. Without this a module
+    // (notably web-chat / its avatar server) survives as an orphan holding its
+    // ports after the engine exits. Connected-but-unsupervised modules (e.g.
+    // terminal modules launched through an emulator wrapper) got the Shutdown
+    // payload above and are also reaped on the next startup.
+    {
+        let stopped = {
+            let mut sup = supervisor.lock().unwrap();
+            let count = sup.len();
+            sup.stop_all();
+            count
+        };
+        if stopped > 0 {
+            log_event_broadcast(
+                &ui_state,
+                format!("[engine] stopped {stopped} supervised module process(es)"),
+            );
+        }
     }
     // Written as an ordinary shutdown, not a crash: the TUI supervisor sees a
     // clean exit status, and its own restart policy (not this one) decides
@@ -3119,12 +4021,16 @@ async fn handle_connection<S>(
     channel_stats: SharedChannelStats,
     stream_override: SharedStreamOverride,
     status_notices: SharedStatusNotices,
+    events: SharedEvents,
     module_metrics: SharedModuleMetrics,
+    stats_db: crate::stats::SharedStatsDb,
     leaderboard: queries::SharedLeaderboard,
     stream_schedule: queries::SharedStreamSchedule,
+    platform_polls: SharedPlatformPolls,
     supervisor: SharedSupervisor,
     kill_map: Arc<tokio::sync::Mutex<HashMap<String, tokio::sync::watch::Sender<bool>>>>,
     cmd_registry: Arc<Mutex<CommandRegistry>>,
+    command_aliases: CommandAliases,
     shutdown: SharedShutdown,
 ) -> Result<(), Box<dyn std::error::Error>>
 where
@@ -3806,12 +4712,19 @@ where
     let writer_flush = Arc::clone(&shutdown_flush);
     let writer_shutdown = shutdown.clone();
     let writer_timeout = bounds.send_timeout_secs;
+    let writer_outbound_flushes = Arc::clone(&orchestrator.outbound_flushes);
     let (writer_done_tx, mut writer_done_rx) = tokio::sync::oneshot::channel::<()>();
     let writer = tokio::spawn(async move {
         // Dropped when this task exits, resolving `writer_done_rx` so the read
         // loop learns the socket is gone even if it is parked on a read.
         let _keep = writer_done_tx;
         while let Some(outbound) = rx.recv().await {
+            // Internal flush barrier: never encode/write it. Reaching it means
+            // every frame queued before it has already been written.
+            if let Some(id) = crate::pipeline::flush_sentinel_id(&outbound) {
+                crate::pipeline::complete_flush(&writer_outbound_flushes, id);
+                continue;
+            }
             let mut bytes = Vec::new();
             if outbound.encode(&mut bytes).is_err() {
                 continue;
@@ -3830,6 +4743,30 @@ where
         }
         let _ = ws_sink.close().await;
     });
+
+    // Replay the current event registry to this newly connected module so an
+    // event window sees existing events immediately. Each stored event is sent
+    // as a normal EventUpdate container; the writer task is already draining
+    // the channel, so up to the channel capacity can be queued without loss.
+    {
+        let initial_events = events.lock().unwrap().snapshot();
+        let initial_auth_token = auth_store
+            .get(&instance_uuid7)
+            .map(|s| s.auth_token)
+            .unwrap_or_default();
+        for update in initial_events {
+            let frame = ContainerForModule {
+                version: 3,
+                auth_token: initial_auth_token.clone(),
+                module_instance_uuid7: instance_uuid7.clone(),
+                payload: Some(ModulePayload::EventUpdate(update)),
+            };
+            match tokio::time::timeout(Duration::from_millis(500), tx.send(frame)).await {
+                Ok(Ok(())) => {}
+                _ => break,
+            }
+        }
+    }
 
     loop {
         tokio::select! {
@@ -3913,6 +4850,16 @@ where
                             }
                             Some(EnginePayload::MessagePreProcess(ref msg)) => {
                                 let mut enriched = msg.clone();
+                                // Ingest-only side effects (command parsing/replies,
+                                // user-data fetch, donation award, messages_sent) apply
+                                // ONLY to fresh adapter messages (empty uuid7). A
+                                // pre-process module's echo carries the uuid7 the engine
+                                // assigned; re-running ingest on those echoes makes an
+                                // unknown command reply once per echoing module (triple
+                                // replies with catch-all + alerting pre-process modules)
+                                // and double-awards donations/message counts.
+                                let mut confirmation_handled = false;
+                                if msg.message_uuid7.is_empty() {
                                 if let Some(chat) = enriched.raw_message.as_mut() {
                                     // Command parsing FIRST: if the raw message starts
                                     // with a registered flag, attach the parsed Command
@@ -3923,12 +4870,15 @@ where
                                     // complete before the user-data fetch below, because
                                     // whether a command was attached is an input to the
                                     // decision of whether to fetch at all.
+                                    let command_token = current_command_token(&config_state);
                                     let command_outcome = handle_command_on_ingest(
                                         chat,
                                         &cmd_registry,
+                                        &command_aliases,
                                         &orchestrator,
                                         &ui_state,
                                         &discovered_registry,
+                                        &command_token,
                                     )
                                     .await;
                                     // Then enrich the chat message with user data from
@@ -3948,14 +4898,15 @@ where
                                         let cfg = orchestrator.config.lock().await;
                                         let reg = cmd_registry.lock().unwrap();
                                         should_fetch_user_data(
-                                            command_outcome.command_attached(),
+                                            command_outcome.needs_user_data(),
                                             &reg,
                                             &cfg,
                                             &connected,
                                         )
                                     };
+                                    let mut user_data_trusted = false;
                                     if fetch || donation.is_some() {
-                                        enrich_chat_user(
+                                        user_data_trusted = enrich_chat_user(
                                             &user_db_client,
                                             &orchestrator.stream_tracker,
                                             &orchestrator,
@@ -3978,16 +4929,66 @@ where
                                     if !chat.user_uuid7.is_empty() {
                                         let _ = user_db_client.increment_messages_sent(&chat.user_uuid7).await;
                                     }
+                                    match &command_outcome {
+                                        IngestCommandOutcome::Restart { flag, target } => {
+                                            crate::restart_command::handle_restart_command(
+                                                chat,
+                                                user_data_trusted,
+                                                flag,
+                                                target,
+                                                &cmd_registry,
+                                                &command_aliases,
+                                                &discovered_registry,
+                                                &orchestrator,
+                                                &ui_state,
+                                                &supervisor,
+                                                &config_state,
+                                                &auth_store,
+                                            )
+                                            .await;
+                                        }
+                                        IngestCommandOutcome::RestartConfirmation { confirm } => {
+                                            let restart_consumed =
+                                                crate::restart_command::handle_restart_confirmation(
+                                                    chat,
+                                                    user_data_trusted,
+                                                    *confirm,
+                                                    &discovered_registry,
+                                                    &orchestrator,
+                                                    &ui_state,
+                                                    &supervisor,
+                                                    &config_state,
+                                                    &auth_store,
+                                                )
+                                                .await;
+                                            let mod_consumed =
+                                                crate::moderation::handle_mod_confirmation(
+                                                    chat,
+                                                    user_data_trusted,
+                                                    *confirm,
+                                                    &user_db_client,
+                                                    &orchestrator,
+                                                    &ui_state,
+                                                    &discovered_registry,
+                                                )
+                                                .await;
+                                            confirmation_handled = restart_consumed || mod_consumed;
+                                        }
+                                        _ => {}
+                                    }
                                 }
-                                let enriched_container = ContainerForEngine {
-                                    version: container.version,
-                                    auth_token: container.auth_token.clone(),
-                                    module_name: container.module_name.clone(),
-                                    module_instance_uuid7: container.module_instance_uuid7.clone(),
-                                    payload: Some(EnginePayload::MessagePreProcess(enriched)),
-                                };
-                                if let Err(e) = orchestrator.handle_message_from_module(&enriched_container).await {
-                                    log_event_broadcast(&ui_state, format!("Pipeline error: {}", e));
+                                }
+                                if !confirmation_handled {
+                                    let enriched_container = ContainerForEngine {
+                                        version: container.version,
+                                        auth_token: container.auth_token.clone(),
+                                        module_name: container.module_name.clone(),
+                                        module_instance_uuid7: container.module_instance_uuid7.clone(),
+                                        payload: Some(EnginePayload::MessagePreProcess(enriched)),
+                                    };
+                                    if let Err(e) = orchestrator.handle_message_from_module(&enriched_container).await {
+                                        log_event_broadcast(&ui_state, format!("Pipeline error: {}", e));
+                                    }
                                 }
                             }
                             Some(EnginePayload::MessageInProcess(_))
@@ -4149,9 +5150,11 @@ where
                                     channel_stats: &channel_stats,
                                     leaderboard: &leaderboard,
                                     stream_schedule: &stream_schedule,
+                                    platform_polls: &platform_polls,
                                     supervisor: &supervisor,
                                     stream_override: &stream_override,
                                     module_metrics: &module_metrics,
+                                    stats_db: &stats_db,
                                     module_name: &module_name,
                                     instance_uuid7: &instance_uuid7,
                                     tx: &tx,
@@ -4207,9 +5210,11 @@ where
                                     channel_stats: &channel_stats,
                                     leaderboard: &leaderboard,
                                     stream_schedule: &stream_schedule,
+                                    platform_polls: &platform_polls,
                                     supervisor: &supervisor,
                                     stream_override: &stream_override,
                                     module_metrics: &module_metrics,
+                                    stats_db: &stats_db,
                                     module_name: &module_name,
                                     instance_uuid7: &instance_uuid7,
                                     tx: &tx,
@@ -4351,10 +5356,17 @@ where
                                 // opts into the apology reply for unregistered commands
                                 // under this module's flags.
                                 let n = commands.commands.len();
-                                let collisions = cmd_registry
-                                    .lock()
-                                    .unwrap()
-                                    .register(&module_name, commands.clone());
+                                let command_token = current_command_token(&config_state);
+                                let collisions = {
+                                    let mut reg = cmd_registry.lock().unwrap();
+                                    reg.set_token(&command_token);
+                                    reg.register(&module_name, commands.clone())
+                                };
+                                command_aliases.record_commands(
+                                    &module_name,
+                                    &commands,
+                                    &command_token,
+                                );
                                 for c in &collisions {
                                     log_event_broadcast(
                                         &ui_state,
@@ -4379,12 +5391,15 @@ where
                                 // `Command` outside of any chat message. The engine
                                 // routes it to the owning module (delivered as a
                                 // MessagePreProcess carrying the command, origin =
-                                // the sender's module identity). Unregistered commands
-                                // are logged + ignored.
+                                // the sender's module identity). Incoming flags are
+                                // ignored and normalized to the global token.
+                                let command_token = current_command_token(&config_state);
+                                let command = normalize_standalone_command(command, &command_token);
                                 let owner = {
-                                let registry = cmd_registry.lock().unwrap();
-                                registry.owner(&command.command_flag, &command.command_name)
-                            }; // guard dropped before any await
+                                    let mut registry = cmd_registry.lock().unwrap();
+                                    registry.set_token(&command_token);
+                                    registry.owner(&command.command_flag, &command.command_name)
+                                }; // guard dropped before any await
                             if let Some(owner) = owner {
                                     let forward = ContainerForModule {
                                         version: 3,
@@ -4571,6 +5586,103 @@ where
                                     };
                                     for sender in senders {
                                         let _ = sender.try_send(forward.clone());
+                                    }
+                                }
+                            }
+                            Some(EnginePayload::EventUpdate(ref update)) => {
+                                // Generic live event: validate/stamp with the
+                                // authenticated origin, store in the registry,
+                                // and relay the stamped update to every OTHER
+                                // connected module (same try_send relay style
+                                // as Prediction/Poll/Timer updates).
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(0);
+                                let outcome = {
+                                    let mut registry = events.lock().unwrap();
+                                    registry.apply_update(
+                                        &module_name,
+                                        &instance_uuid7,
+                                        update,
+                                        now_ms,
+                                    )
+                                };
+                                match outcome {
+                                    ApplyResult::Rejected(reason) => {
+                                        log_event_validation_once(
+                                            &ui_state,
+                                            &module_name,
+                                            reason,
+                                        );
+                                    }
+                                    ApplyResult::Stale => {}
+                                    ApplyResult::Broadcast(stamped) => {
+                                        let forward = ContainerForModule {
+                                            version: 3,
+                                            auth_token: container.auth_token.clone(),
+                                            module_instance_uuid7: container.module_instance_uuid7.clone(),
+                                            payload: Some(ModulePayload::EventUpdate(stamped)),
+                                        };
+                                        let senders: Vec<tokio::sync::mpsc::Sender<ContainerForModule>> = {
+                                            let senders = orchestrator.module_senders.lock().await;
+                                            senders
+                                                .iter()
+                                                .filter(|(n, _)| n.as_str() != module_name.as_str())
+                                                .map(|(_, s)| s.clone())
+                                                .collect()
+                                        };
+                                        for sender in senders {
+                                            let _ = sender.try_send(forward.clone());
+                                        }
+                                    }
+                                }
+                            }
+                            Some(EnginePayload::EventSync(ref sync)) => {
+                                // Authoritative snapshot for this module
+                                // instance: replace the module's event set,
+                                // relay removals for missing/old-instance
+                                // events and updates for every valid event,
+                                // excluding the origin module.
+                                let now_ms = std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis() as i64)
+                                    .unwrap_or(0);
+                                let result = {
+                                    let mut registry = events.lock().unwrap();
+                                    registry.apply_sync(
+                                        &module_name,
+                                        &instance_uuid7,
+                                        sync,
+                                        now_ms,
+                                    )
+                                };
+                                for reason in &result.rejected {
+                                    log_event_validation_once(
+                                        &ui_state,
+                                        &module_name,
+                                        reason,
+                                    );
+                                }
+                                if !result.broadcasts.is_empty() {
+                                    let senders: Vec<tokio::sync::mpsc::Sender<ContainerForModule>> = {
+                                        let senders = orchestrator.module_senders.lock().await;
+                                        senders
+                                            .iter()
+                                            .filter(|(n, _)| n.as_str() != module_name.as_str())
+                                            .map(|(_, s)| s.clone())
+                                            .collect()
+                                    };
+                                    for stamped in result.broadcasts {
+                                        let forward = ContainerForModule {
+                                            version: 3,
+                                            auth_token: container.auth_token.clone(),
+                                            module_instance_uuid7: container.module_instance_uuid7.clone(),
+                                            payload: Some(ModulePayload::EventUpdate(stamped)),
+                                        };
+                                        for sender in &senders {
+                                            let _ = sender.try_send(forward.clone());
+                                        }
                                     }
                                 }
                             }

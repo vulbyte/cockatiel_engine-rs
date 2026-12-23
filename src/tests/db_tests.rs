@@ -13,6 +13,9 @@ async fn test_db() -> DatabaseManager {
         remote_url: None,
         sync_interval_secs: 15,
         local_target_mb: 50,
+        local_max_mb: 0,
+        archive_path: None,
+        archive_interval_hours: 0,
         log_min_severity: 0.3,
         integrity_check_on_open: false,
         integrity_check_on_backup: false,
@@ -125,6 +128,9 @@ async fn sync_to_remote_writes_a_consistent_reusable_backup() {
         remote_url: Some(backup_path.to_string_lossy().into_owned()),
         sync_interval_secs: 15,
         local_target_mb: 50,
+        local_max_mb: 0,
+        archive_path: None,
+        archive_interval_hours: 0,
         log_min_severity: 0.3,
         integrity_check_on_open: false,
         integrity_check_on_backup: false,
@@ -156,6 +162,9 @@ async fn sync_to_remote_writes_a_consistent_reusable_backup() {
         remote_url: None,
         sync_interval_secs: 15,
         local_target_mb: 50,
+        local_max_mb: 0,
+        archive_path: None,
+        archive_interval_hours: 0,
         log_min_severity: 0.3,
         integrity_check_on_open: false,
         integrity_check_on_backup: false,
@@ -193,6 +202,9 @@ async fn sync_to_remote_creates_a_missing_backup_directory() {
         remote_url: Some(backup_path.to_string_lossy().into_owned()),
         sync_interval_secs: 15,
         local_target_mb: 50,
+        local_max_mb: 0,
+        archive_path: None,
+        archive_interval_hours: 0,
         log_min_severity: 0.3,
         integrity_check_on_open: false,
         integrity_check_on_backup: false,
@@ -709,6 +721,43 @@ async fn a_terminal_write_with_nothing_to_say_is_a_no_op() {
 }
 
 #[tokio::test]
+async fn a_rejected_audit_is_not_a_platform_error() {
+    let db = test_db().await;
+
+    // A genuine pipeline failure: failed with a real reason.
+    let failed = b"genuine-failure-row-00001".to_vec();
+    db.insert_event(&failed, 1, "twitch", &[], "boom", "", "{}")
+        .await
+        .unwrap();
+    db.set_error(&failed, "adapter disconnected").await.unwrap();
+
+    // A moderator rejecting a held message: failed, but tagged as a rejection.
+    let rejected = b"rejected-audit-row-000001".to_vec();
+    db.insert_event(&rejected, 1, "youtube", &[], "held", "", "{}")
+        .await
+        .unwrap();
+    db.mark_audit(&rejected, "out-of-language").await.unwrap();
+    db.release_audit(&rejected, false).await.unwrap();
+
+    let r = row(&db, &rejected).await;
+    assert_eq!(r["pipeline_status"], "failed");
+    assert_eq!(r["error_message"], crate::database::AUDIT_REJECTED_ERROR);
+    assert_eq!(r["flags"], "out-of-language", "the hold reason survives");
+
+    let errors = db
+        .fanout_group_counts(&crate::queries::platform_errors_sql(), "platform")
+        .await
+        .unwrap();
+    assert_eq!(errors, vec![("twitch".to_string(), 1)]);
+
+    let rejections = db
+        .fanout_group_counts(&crate::queries::audit_rejections_sql(), "platform")
+        .await
+        .unwrap();
+    assert_eq!(rejections, vec![("youtube".to_string(), 1)]);
+}
+
+#[tokio::test]
 async fn query_timeline_filters_by_prefix() {
     let db = test_db().await;
     for i in 0..5 {
@@ -761,6 +810,9 @@ async fn concurrent_reads_and_writes_do_not_panic_the_wal() {
         remote_url: None,
         sync_interval_secs: 15,
         local_target_mb: 50,
+        local_max_mb: 0,
+        archive_path: None,
+        archive_interval_hours: 0,
         log_min_severity: 0.3,
         integrity_check_on_open: false,
         integrity_check_on_backup: false,
@@ -816,6 +868,9 @@ async fn partial_reads_are_drained_and_do_not_wedge_the_wal() {
         remote_url: None,
         sync_interval_secs: 15,
         local_target_mb: 50,
+        local_max_mb: 0,
+        archive_path: None,
+        archive_interval_hours: 0,
         log_min_severity: 0.3,
         integrity_check_on_open: false,
         integrity_check_on_backup: false,
@@ -865,6 +920,9 @@ async fn a_panicking_operation_reopens_the_connection() {
         remote_url: None,
         sync_interval_secs: 15,
         local_target_mb: 50,
+        local_max_mb: 0,
+        archive_path: None,
+        archive_interval_hours: 0,
         log_min_severity: 0.3,
         integrity_check_on_open: false,
         integrity_check_on_backup: false,
@@ -914,6 +972,9 @@ async fn reopen_local_produces_a_working_connection() {
         remote_url: None,
         sync_interval_secs: 15,
         local_target_mb: 50,
+        local_max_mb: 0,
+        archive_path: None,
+        archive_interval_hours: 0,
         log_min_severity: 0.3,
         integrity_check_on_open: false,
         integrity_check_on_backup: false,
@@ -1132,4 +1193,86 @@ async fn delete_timeline_before_scopes_to_cutoff_and_spares_audit_rows() {
         .unwrap();
     let v: serde_json::Value = serde_json::from_str(&audits).unwrap();
     assert_eq!(v.as_array().unwrap().len(), 1);
+}
+
+/// A file-backed timeline DB (WAL semantics actually apply), plus its temp dir.
+async fn file_db(prefix: &str) -> (DatabaseManager, PathBuf) {
+    let dir = std::env::temp_dir().join(format!("{}-{}", prefix, uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = DatabaseManager::new(DatabaseConfig {
+        local_path: dir.join("timeline.db"),
+        remote_url: None,
+        sync_interval_secs: 15,
+        local_target_mb: 50,
+        local_max_mb: 0,
+        archive_path: None,
+        archive_interval_hours: 0,
+        log_min_severity: 0.3,
+        integrity_check_on_open: false,
+        integrity_check_on_backup: false,
+        integrity_check_min_mb: 0,
+    });
+    db.initialize().await.unwrap();
+    db.take_round_trips();
+    (db, dir)
+}
+
+/// A turso panic on a public read path (now run inside `contained`) must be
+/// caught and returned as an error, not unwind the caller. The next read must
+/// reopen the poisoned connection and still see the committed row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_panic_on_a_contained_read_is_caught_and_reopened() {
+    let (db, dir) = file_db("ckt-contained").await;
+    let uuid = uuid::Uuid::now_v7().as_bytes().to_vec();
+    db.insert_event(&uuid, 1, "twitch", &[], "contained", "", "{}")
+        .await
+        .unwrap();
+
+    let err = db.force_panic_in_contained_read().await;
+    assert!(err.is_err(), "containment must return an error, not unwind");
+
+    let json = db
+        .get_event_as_json(&uuid)
+        .await
+        .unwrap()
+        .expect("the row must survive the reopen");
+    let v: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(v["raw_message"], "contained");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A read that errors mid-decode must drain its `Rows` before returning, or it
+/// leaks turso's single WAL read transaction and every later read fails. Seed a
+/// queued row whose uuid7 is an INTEGER (the strict `get::<Vec<u8>>` in
+/// `get_incomplete` cannot decode it), then prove the next reads still work.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_mid_decode_error_does_not_wedge_the_next_read() {
+    let (db, dir) = file_db("ckt-decode").await;
+    db.exec_raw(
+        "INSERT INTO timeline_events (uuid7, raw_message, pipeline_status) \
+         VALUES (12345, 'bad', 'queued')",
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        db.get_incomplete().await.is_err(),
+        "the INTEGER uuid7 row must fail the BLOB decode"
+    );
+
+    // If the aborted read had left the read tx open, these would fail/panic.
+    let uuid = uuid::Uuid::now_v7().as_bytes().to_vec();
+    db.insert_event(&uuid, 1, "twitch", &[], "after", "", "{}")
+        .await
+        .unwrap();
+    assert!(db.get_event_as_json(&uuid).await.unwrap().is_some());
+    let timeline = db
+        .query_timeline(None, Some(1), Some("twitch"), None, None, None, None, None, None, 10, 0)
+        .await
+        .unwrap();
+    let v: serde_json::Value = serde_json::from_str(&timeline).unwrap();
+    assert_eq!(v.as_array().unwrap().len(), 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

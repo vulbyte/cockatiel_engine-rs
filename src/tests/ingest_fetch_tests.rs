@@ -15,6 +15,7 @@ use crate::cockatiel_protobuf::container_for_module::Payload as ModulePayload;
 use crate::cockatiel_protobuf::{
     ChatMessage, Command, Commands, ContainerForEngine, ContainerForModule, MessagePreProcess,
 };
+use crate::command_aliases::CommandAliases;
 use crate::command_registry::CommandRegistry;
 use crate::database::{DatabaseConfig, DatabaseManager};
 use crate::module_manager::ModuleRegistry;
@@ -47,6 +48,7 @@ fn registry_with_commands() -> CommandRegistry {
                 command_flag: "!".into(),
                 command_description: "read chat out loud".into(),
                 command_flags: vec![flag("p")],
+                raw_args: String::new(),
             }],
             alert_on_unknown_command: true,
         },
@@ -69,6 +71,24 @@ fn registry_with_catch_all() -> CommandRegistry {
 
 fn names(list: &[&str]) -> Vec<String> {
     list.iter().map(|s| s.to_string()).collect()
+}
+
+fn empty_command_aliases() -> CommandAliases {
+    let dir = std::env::temp_dir().join(format!("ckt-ingest-alias-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("config.json");
+    let content = r#"{"timeline_database_location":"./x.db","timeline_database_backup_location":"./y.db","port":9734}"#;
+    std::fs::write(&path, content).unwrap();
+    let cfg: crate::config::Config = serde_json::from_str(content).unwrap();
+    let state = Arc::new(Mutex::new(crate::config::ConfigState {
+        path,
+        last_size: 0,
+        last_modified: None,
+        config: cfg,
+        pin: 0,
+        jwt_secret: String::new(),
+    }));
+    CommandAliases::load(&state)
 }
 
 /// A pipeline config with the given post-process (output display) modules.
@@ -99,6 +119,9 @@ async fn test_db() -> DatabaseManager {
         remote_url: None,
         sync_interval_secs: 15,
         local_target_mb: 50,
+        local_max_mb: 0,
+        archive_path: None,
+        archive_interval_hours: 0,
         log_min_severity: 0.3,
         integrity_check_on_open: false,
         integrity_check_on_backup: false,
@@ -308,9 +331,11 @@ async fn command_is_parsed_before_the_fetch_decision() {
     let outcome = handle_command_on_ingest(
         &mut c,
         &registry,
+        &empty_command_aliases(),
         &orchestrator,
         &ui_state,
         &empty_discovered_registry(),
+        "!",
     )
     .await;
     assert_eq!(outcome, IngestCommandOutcome::Attached);
@@ -341,9 +366,11 @@ async fn plain_message_attaches_nothing_and_skips_the_fetch() {
     let outcome = handle_command_on_ingest(
         &mut c,
         &registry,
+        &empty_command_aliases(),
         &orchestrator,
         &ui_state,
         &empty_discovered_registry(),
+        "!",
     )
     .await;
     assert_eq!(outcome, IngestCommandOutcome::EngineHandled);
@@ -377,9 +404,11 @@ async fn help_and_apology_are_engine_handled_not_attached() {
     let help_outcome = handle_command_on_ingest(
         &mut help,
         &registry,
+        &empty_command_aliases(),
         &orchestrator,
         &ui_state,
         &empty_discovered_registry(),
+        "!",
     )
     .await;
     assert_eq!(help_outcome, IngestCommandOutcome::EngineHandled);
@@ -397,9 +426,11 @@ async fn help_and_apology_are_engine_handled_not_attached() {
     let bogus_outcome = handle_command_on_ingest(
         &mut bogus,
         &registry,
+        &empty_command_aliases(),
         &orchestrator,
         &ui_state,
         &empty_discovered_registry(),
+        "!",
     )
     .await;
     assert_eq!(bogus_outcome, IngestCommandOutcome::EngineHandled);
@@ -411,6 +442,126 @@ async fn help_and_apology_are_engine_handled_not_attached() {
         &cfg,
         &[]
     ));
+}
+
+/// A `!<target> restart` is classified as a pending engine-handled restart: it
+/// attaches no command, and it DOES need user-data enrichment so the admin/owner
+/// gate later reads trusted `UserData`.
+#[tokio::test]
+async fn restart_is_pending_engine_handled_and_needs_user_data() {
+    let db = test_db().await;
+    let registry = Arc::new(Mutex::new(registry_with_commands()));
+    let orchestrator = test_orchestrator(db, PipelineConfig::default(), &registry).await;
+    let ui_state = Arc::new(Mutex::new(EngineState::new()));
+    let cfg = cfg_with_post_process(&[]);
+
+    let mut c = chat("!tts restart");
+    let outcome = handle_command_on_ingest(
+        &mut c,
+        &registry,
+        &empty_command_aliases(),
+        &orchestrator,
+        &ui_state,
+        &empty_discovered_registry(),
+        "!",
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        IngestCommandOutcome::Restart {
+            flag: "!".to_string(),
+            target: "tts".to_string()
+        }
+    );
+    assert!(!outcome.command_attached());
+    assert!(outcome.needs_user_data());
+    assert!(c.command.is_none());
+    assert!(should_fetch_user_data(
+        outcome.needs_user_data(),
+        &registry.lock().unwrap(),
+        &cfg,
+        &[]
+    ));
+    // Engine-handled non-command messages still skip the fetch.
+    assert!(!IngestCommandOutcome::EngineHandled.needs_user_data());
+}
+
+/// A pending restart confirmation makes an exact y/n reply engine-handled and
+/// enrichment-worthy, while ordinary y/n chat without a pending entry is not.
+#[tokio::test]
+async fn pending_confirmation_yes_no_needs_user_data_only_when_pending() {
+    use crate::restart_command::PendingRestart;
+
+    let db = test_db().await;
+    let registry = Arc::new(Mutex::new(registry_with_commands()));
+    let orchestrator = test_orchestrator(db, PipelineConfig::default(), &registry).await;
+    let ui_state = Arc::new(Mutex::new(EngineState::new()));
+
+    // No pending entry: `y` is ordinary chat, not a confirmation.
+    let mut ordinary = chat("y");
+    let outcome = handle_command_on_ingest(
+        &mut ordinary,
+        &registry,
+        &empty_command_aliases(),
+        &orchestrator,
+        &ui_state,
+        &empty_discovered_registry(),
+        "!",
+    )
+    .await;
+    assert_eq!(outcome, IngestCommandOutcome::EngineHandled);
+    assert!(!outcome.needs_user_data());
+
+    // With a pending entry on this platform/channel, `y` is a confirmation.
+    let now = std::time::Instant::now();
+    ui_state
+        .lock()
+        .unwrap()
+        .pending_restarts
+        .insert(
+            "twitch",
+            "chan-1",
+            PendingRestart {
+                module: "tts-service".to_string(),
+                flag: "!".to_string(),
+                user_id: "some_chatter".to_string(),
+                expires_at: now + std::time::Duration::from_secs(60),
+            },
+            now,
+        );
+    let mut confirm = chat("YES");
+    let outcome = handle_command_on_ingest(
+        &mut confirm,
+        &registry,
+        &empty_command_aliases(),
+        &orchestrator,
+        &ui_state,
+        &empty_discovered_registry(),
+        "!",
+    )
+    .await;
+    assert_eq!(
+        outcome,
+        IngestCommandOutcome::RestartConfirmation { confirm: true }
+    );
+    assert!(!outcome.command_attached());
+    assert!(outcome.needs_user_data());
+    assert!(confirm.command.is_none());
+
+    // A different channel is not affected by the pending entry.
+    let mut other_channel = chat("n");
+    other_channel.channel_id = "chan-2".to_string();
+    let outcome = handle_command_on_ingest(
+        &mut other_channel,
+        &registry,
+        &empty_command_aliases(),
+        &orchestrator,
+        &ui_state,
+        &empty_discovered_registry(),
+        "!",
+    )
+    .await;
+    assert_eq!(outcome, IngestCommandOutcome::EngineHandled);
 }
 
 // ───────────────────── a skipped fetch does not stop routing ─────────────────
@@ -502,9 +653,11 @@ async fn plain_message_reaches_a_catch_all_and_completes() {
     let outcome = handle_command_on_ingest(
         &mut c,
         &registry,
+        &empty_command_aliases(),
         &orchestrator,
         &ui_state,
         &empty_discovered_registry(),
+        "!",
     )
     .await;
     // The catch-all means the fetch is NOT skipped — the message is enriched.
@@ -582,9 +735,11 @@ async fn attached_command_still_routes_with_the_command_attached() {
         handle_command_on_ingest(
             &mut c,
             &registry,
+            &empty_command_aliases(),
             &orchestrator,
             &ui_state,
             &empty_discovered_registry(),
+            "!",
         )
         .await,
         IngestCommandOutcome::Attached
@@ -646,8 +801,8 @@ fn banned_chat(raw: &str, command_name: Option<&str>) -> ChatMessage {
         uuid: "u-1".to_string(),
         username: "blocked_user".to_string(),
         bans: vec![crate::cockatiel_protobuf::Ban {
-            commender_uuid7: "mod-1".to_string(),
-            commendee_uuid7: "u-1".to_string(),
+            giver_uuid7: "mod-1".to_string(),
+            recipient_uuid7: "u-1".to_string(),
             unbanned: false,
             reason: "spam".to_string(),
             raw_message: String::new(),
@@ -660,6 +815,7 @@ fn banned_chat(raw: &str, command_name: Option<&str>) -> ChatMessage {
         command_flag: "!".to_string(),
         command_description: String::new(),
         command_flags: vec![],
+        raw_args: String::new(),
     });
     c
 }
@@ -752,8 +908,8 @@ fn bans_from_flags_reads_the_blocked_key() {
     let bans = crate::bans_from_flags("u-1", flags);
     assert_eq!(bans.len(), 1);
     assert!(!bans[0].unbanned);
-    assert_eq!(bans[0].commendee_uuid7, "u-1");
-    assert_eq!(bans[0].commender_uuid7, "mod-1");
+    assert_eq!(bans[0].recipient_uuid7, "u-1");
+    assert_eq!(bans[0].giver_uuid7, "mod-1");
     assert_eq!(bans[0].reason, "spam");
 
     assert!(crate::bans_from_flags("u-1", "{}").is_empty());
@@ -762,7 +918,7 @@ fn bans_from_flags_reads_the_blocked_key() {
 
     // A bare-string actor is used as-is.
     let bans = crate::bans_from_flags("u-1", r#"{"blocked":{"reason":"r","by":"mod-2"}}"#);
-    assert_eq!(bans[0].commender_uuid7, "mod-2");
+    assert_eq!(bans[0].giver_uuid7, "mod-2");
 }
 
 // ─────────────── the engine-side cache closes the un-enriched gap ───────────
@@ -813,6 +969,7 @@ async fn cached_blocked_user_appeal_is_allowed_through() {
         command_flag: "!".to_string(),
         command_description: String::new(),
         command_flags: vec![],
+        raw_args: String::new(),
     });
     assert!(
         orchestrator

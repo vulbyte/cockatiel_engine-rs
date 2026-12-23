@@ -1,4 +1,4 @@
-//! `!help` rendering.
+//! `<token>help` rendering.
 //!
 //! The output is deliberately Markdown-shaped (headings, ordered lists and
 //! two-space-continued list items) so Discord and other Markdown-aware clients
@@ -7,12 +7,17 @@
 use crate::cockatiel_protobuf::{Flag, FlagLimitType};
 use crate::command_registry::CommandRegistry;
 
-/// Render the `!help` overview: every module with its commands, each numbered.
+/// Render the `<token>help` overview: every module with its commands, each numbered.
 pub fn format_overview(registry: &CommandRegistry) -> String {
+    let token = registry.token();
     let mut lines = vec!["## Commands".to_string(), String::new()];
     let by_module = registry.commands_by_module();
     if by_module.is_empty() {
         lines.push("_No commands are available yet._".to_string());
+        lines.push(String::new());
+        lines.push(format!(
+            "Admins/owners can restart a supervised module with `{token}<module-or-command> restart`."
+        ));
         return lines.join("\n");
     }
     for (module, commands) in by_module {
@@ -31,18 +36,23 @@ pub fn format_overview(registry: &CommandRegistry) -> String {
     while lines.last().is_some_and(|l| l.is_empty()) {
         lines.pop();
     }
+    lines.push(String::new());
+    lines.push(format!(
+        "Admins/owners can restart a supervised module with `{token}<module-or-command> restart`."
+    ));
     lines.join("\n")
 }
 
-/// Render `!help <module>`: the module's commands, each with its flags and
+/// Render `<token>help <module>`: the module's commands, each with its flags and
 /// inferred value types.
 pub fn format_module(registry: &CommandRegistry, module: &str) -> Option<String> {
+    let token = registry.token();
     let commands = registry
         .commands_by_module()
         .into_iter()
         .find(|(m, _)| m.eq_ignore_ascii_case(module))
         .map(|(_, cmds)| cmds)?;
-    let mut lines = vec![format!("## `!help {module}`"), String::new()];
+    let mut lines = vec![format!("## `{token}help {module}`"), String::new()];
     for c in &commands {
         lines.push(format!("### `{}{}`", c.command_flag, c.command_name));
         if !c.command_description.is_empty() {
@@ -62,7 +72,7 @@ pub fn format_module(registry: &CommandRegistry, module: &str) -> Option<String>
         }
         lines.push(String::new());
     }
-    lines.push("Use `!help` to list every command.".to_string());
+    lines.push(format!("Use `{token}help` to list every command."));
     Some(lines.join("\n"))
 }
 
@@ -119,6 +129,7 @@ mod tests {
                             flag("l", "bet on the left", 0, 0.0, 0.0, vec![]),
                             flag("r", "bet on the right", 0, 0.0, 0.0, vec![]),
                         ],
+                        raw_args: String::new(),
                     },
                     Command {
                         command_name: "poll".into(),
@@ -128,6 +139,7 @@ mod tests {
                             flag("p", "the poll prompt", 1, 0.0, 0.0, vec![]),
                             flag("h", "hide live counts", 0, 0.0, 0.0, vec![]),
                         ],
+                        raw_args: String::new(),
                     },
                 ],
                 alert_on_unknown_command: true,
@@ -144,6 +156,7 @@ mod tests {
                         flag("voice", "which voice", 3, 0.0, 10.0, vec![]),
                         flag("side", "which side", 2, 0.0, 0.0, vec!["l", "r"]),
                     ],
+                    raw_args: String::new(),
                 }],
                 alert_on_unknown_command: false,
             },
@@ -182,5 +195,20 @@ mod tests {
     fn empty_registry_overview_is_graceful() {
         let r = CommandRegistry::default();
         assert!(format_overview(&r).contains("_No commands are available yet._"));
+    }
+
+    #[test]
+    fn custom_token_is_used_in_examples_and_headings() {
+        let r = registry();
+        let mut r = r;
+        r.set_token("?");
+        let overview = format_overview(&r);
+        assert!(overview.contains("`?pred`"), "{overview}");
+        assert!(overview.contains("`?<module-or-command> restart`"), "{overview}");
+        assert!(!overview.contains("`!pred`"), "{overview}");
+        let detail = format_module(&r, "tts").unwrap();
+        assert!(detail.starts_with("## `?help tts`"), "{detail}");
+        assert!(detail.contains("### `?tts`"), "{detail}");
+        assert!(detail.contains("Use `?help` to list every command."), "{detail}");
     }
 }

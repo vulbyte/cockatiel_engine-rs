@@ -192,7 +192,7 @@ user:
       uuid: null,
       ttsBans: [], // times they've been restricted from using tts (ie non-english, spam, etc)
       channelBans: [], // when banned and why
-      conduct_score: 0, // -5 is the worst, 5 is the best, calculated at init or when a commendment or misconduct is added. ranks are in the following order (worst to best):
+      conduct_score: 0, // -5 is the worst, 5 is the best, calculated at init or when a merit or misconduct is added. ranks are in the following order (worst to best):
       /*	opal		- 1.5x score multiplier
 				obsidian	- can send gifs
 				diamond 	- 1.2x score multiplier
@@ -204,7 +204,7 @@ user:
 				concrete	- user now automatically hidden from chat (not dashboard tho)
 				dirt		- no chat customization perms
 				trash		- 0.5x score multiplier */
-      commendments: {
+      merits: {
         community: [], // welcoming, helpful, inclusivity, etc
         engagement: [], // hype, constructive feedback, good chatting, etc
         support: [], //the only thing one can buy
@@ -253,7 +253,7 @@ user:
               chatUserStats: {
                 styling: null,
                 chatUsername: { styling: null },
-                chatUserCommendations: { styling: null },
+                chatUserMerits: { styling: null },
               },
             },
           },
@@ -426,7 +426,7 @@ this also would set an equivelant rate for messages.  such as a message after sc
 ### pre-requisits:
 1. [cargo and the rustc](https://rust-lang.org/tools/install/)
 
-### recommendations:
+### remerits:
 1. enable terminal colors for easier reading [here's a stackexchange of suggestions]{https://unix.stackexchange.com/questions/148/colorizing-your-terminal-and-shell-environment}
 
 ### permission requirements:

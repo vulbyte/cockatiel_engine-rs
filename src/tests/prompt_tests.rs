@@ -25,6 +25,7 @@ fn forwarded_module_prompt_preserves_link_and_instructions() {
         link: "https://example.test/youtube/setup".into(),
         input_label: "Authorization code".into(),
         prompt_type: PromptType::Credential as i32,
+        fields: Vec::new(),
     };
 
     let source = ContainerForEngine {

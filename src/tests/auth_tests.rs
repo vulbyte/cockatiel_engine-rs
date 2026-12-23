@@ -1,12 +1,66 @@
 //! Authentication / authorization tests: loopback owner perms, identity gates
 //! (control surface / test runner / credential read), and JWT name-trust.
 
-use crate::auth::{AuthStore, generate_auth_token};
+use crate::auth::{AuthSession, AuthStore, generate_auth_token};
 use crate::{
-    compose_rejection_broadcast, compose_rejection_record, is_always_trusted, is_control_surface,
-    is_loopback_addr, is_test_runner, may_broadcast, may_read_other_credentials,
-    may_write_identity, userdb_actor_perm,
+    build_engine_tick, compose_rejection_broadcast, compose_rejection_record, is_always_trusted,
+    is_control_surface, is_loopback_addr, is_test_runner, may_broadcast,
+    may_read_other_credentials, may_write_identity, may_write_sponsor, userdb_actor_perm,
 };
+
+fn session(module_name: &str, token: &str, authenticated: bool, last_activity_ms: i64) -> AuthSession {
+    AuthSession {
+        module_name: module_name.to_string(),
+        instance_uuid7: format!("{module_name}-uuid"),
+        auth_token: token.to_string(),
+        position: "input".to_string(),
+        priority: 1,
+        authenticated,
+        connected_at: Some(last_activity_ms),
+        shutdown_at: None,
+        last_activity_ms,
+        last_probe_at_ms: 0,
+        probe_deadline_ms: 0,
+        unresponsive: false,
+        peer_loopback: true,
+        socket_token: 1,
+    }
+}
+
+#[test]
+fn engine_tick_includes_only_live_authenticated_sessions() {
+    let sessions = vec![
+        session("cockatiel-tui", "tok", true, 1_000),
+        session("dead", "", true, 2_000),
+        session("unauthed", "tok", false, 3_000),
+    ];
+    let mut shutdown = session("gone", "tok", true, 4_000);
+    shutdown.shutdown_at = Some(4_100);
+    let mut sessions = sessions;
+    sessions.push(shutdown);
+
+    let tick = build_engine_tick(9_999, &sessions);
+    assert_eq!(tick.now_ms, 9_999);
+    assert_eq!(tick.modules.len(), 1);
+    assert_eq!(tick.modules[0].module_name, "cockatiel-tui");
+    assert_eq!(tick.modules[0].last_seen_ms, 1_000);
+}
+
+#[test]
+fn engine_tick_dedupes_by_name_and_keeps_newest_activity() {
+    let sessions = vec![
+        session("web-control", "tok-a", true, 5_000),
+        session("cockatiel-tui", "tok-b", true, 7_000),
+        session("web-control", "tok-c", true, 9_000),
+    ];
+    let tick = build_engine_tick(10_000, &sessions);
+    assert_eq!(tick.modules.len(), 2);
+    // Sorted by module name; duplicate collapsed to the max timestamp.
+    assert_eq!(tick.modules[0].module_name, "cockatiel-tui");
+    assert_eq!(tick.modules[0].last_seen_ms, 7_000);
+    assert_eq!(tick.modules[1].module_name, "web-control");
+    assert_eq!(tick.modules[1].last_seen_ms, 9_000);
+}
 
 #[test]
 fn loopback_grants_owner_perm() {
@@ -90,7 +144,7 @@ fn credential_read_gate() {
         "credentials:read-others".to_string()
     ]));
     assert!(!may_read_other_credentials(&["platform:twitch".to_string()]));
-    assert!(!may_read_other_credentials(&["chat:reprimand".to_string()]));
+    assert!(!may_read_other_credentials(&["chat:demerit".to_string()]));
 }
 
 /// Identity writes and event broadcasts are permission-gated; the control
@@ -100,6 +154,10 @@ fn identity_write_and_broadcast_permissions() {
     assert!(may_write_identity(&["identity:write".to_string()]));
     assert!(!may_write_identity(&["surface:control".to_string()]));
     assert!(!may_write_identity(&[]));
+    // Sponsor-only writes use a narrower permission than identity:write.
+    assert!(may_write_sponsor(&["sponsor:write".to_string()]));
+    assert!(!may_write_sponsor(&["identity:write".to_string()]));
+    assert!(!may_write_sponsor(&[]));
 
     assert!(may_broadcast(
         &["broadcast:prediction".to_string()],

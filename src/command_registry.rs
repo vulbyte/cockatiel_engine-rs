@@ -13,6 +13,12 @@
 // which is what routing consults on every ingest.
 use crate::cockatiel_protobuf::{Command, Commands, Flag};
 
+/// Reserved `DatabaseQueryResult` push query id the engine sends to connected
+/// modules/adapters when the global `command_token` changes live. Its
+/// `result_blob` is JSON `{"command_token":"<normalized>"}`, letting modules
+/// update live in addition to the launch-time env / `engine_info` value.
+pub const COMMAND_TOKEN_QUERY: &str = "engine_command_token";
+
 #[derive(Debug, Clone, Default)]
 pub struct ModuleCommandReg {
     pub commands: Vec<Command>,
@@ -33,22 +39,76 @@ pub struct CommandCollision {
     pub new_owner: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct CommandRegistry {
     /// (flag, command_name) -> module that subscribed to it.
     index: std::collections::HashMap<(String, String), String>,
     /// module name -> its registration.
     modules: std::collections::HashMap<String, ModuleCommandReg>,
+    /// The engine-owned global command token. Every registered command's flag
+    /// is normalized to this value; modules/adapters never own the prefix.
+    token: String,
+}
+
+impl Default for CommandRegistry {
+    fn default() -> Self {
+        Self {
+            index: std::collections::HashMap::new(),
+            modules: std::collections::HashMap::new(),
+            token: crate::config::normalize_command_token("!"),
+        }
+    }
 }
 
 impl CommandRegistry {
+    /// The current global command token (always normalized/non-empty).
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    /// Change the global command token, rewriting every stored command's
+    /// `command_flag` and rebuilding the lookup index. Invalid/empty tokens
+    /// fall back to `"!"`. Safe to call on every ingest/registration; it is a
+    /// no-op (beyond re-normalizing) when the token didn't change.
+    pub fn set_token(&mut self, token: &str) {
+        let token = crate::config::normalize_command_token(token);
+        if self.token == token && self.modules.values().all(|reg| {
+            reg.commands.iter().all(|c| c.command_flag == token)
+        }) {
+            return;
+        }
+        self.token = token;
+        for reg in self.modules.values_mut() {
+            for cmd in &mut reg.commands {
+                cmd.command_flag = self.token.clone();
+            }
+        }
+        self.rebuild_index();
+    }
+
+    fn rebuild_index(&mut self) {
+        self.index.clear();
+        for (module, reg) in &self.modules {
+            for cmd in &reg.commands {
+                self.index.insert(
+                    (cmd.command_flag.clone(), cmd.command_name.clone()),
+                    module.clone(),
+                );
+            }
+        }
+    }
+
     /// (Re)register a module's command set. Replaces any prior registration
-    /// for the same module.
+    /// for the same module. Module-provided `command_flag` values are ignored:
+    /// every command is normalized to the registry's global token.
     ///
     /// Returns any `(flag, command_name)` pairs this registration claimed from a
     /// DIFFERENT module (last-writer-wins overwrites). The caller should log
     /// these as warnings so collisions are visible rather than silent.
-    pub fn register(&mut self, module: &str, commands: Commands) -> Vec<CommandCollision> {
+    pub fn register(&mut self, module: &str, mut commands: Commands) -> Vec<CommandCollision> {
+        for cmd in &mut commands.commands {
+            cmd.command_flag = self.token.clone();
+        }
         self.index.retain(|_, owner| owner != module);
         let reg = ModuleCommandReg {
             commands: commands.commands.clone(),
@@ -81,9 +141,43 @@ impl CommandRegistry {
             .cloned()
     }
 
+    /// Every module registered for a specific `(flag, command)`. Adapters on
+    /// different platforms deliberately share `!ban`/`!timeout`/`!kick`, so
+    /// routing must fan out to all of them; each adapter filters by its own
+    /// `chat.platform`.
+    pub fn owners(&self, flag: &str, name: &str) -> Vec<String> {
+        let mut out: Vec<String> = self
+            .modules
+            .iter()
+            .filter(|(_, reg)| {
+                reg.commands
+                    .iter()
+                    .any(|c| c.command_flag == flag && c.command_name == name)
+            })
+            .map(|(module, _)| module.clone())
+            .collect();
+        out.sort();
+        out
+    }
+
+    /// Case-insensitive `(flag, command)` owner lookup (used by engine-level
+    /// commands like `!<command> restart` where the user's casing is free).
+    pub fn owner_case_insensitive(&self, flag: &str, name: &str) -> Option<String> {
+        self.index.iter().find_map(|((f, n), owner)| {
+            (f.eq_ignore_ascii_case(flag) && n.eq_ignore_ascii_case(name))
+                .then(|| owner.clone())
+        })
+    }
+
     /// Does any registered command use this flag prefix (e.g. `!`)?
     pub fn flag_known(&self, flag: &str) -> bool {
         self.index.keys().any(|(f, _)| f == flag)
+    }
+
+    /// The engine's global command token, as the flag-prefix list. Modules
+    /// cannot introduce additional prefixes.
+    pub fn flags(&self) -> Vec<String> {
+        vec![self.token.clone()]
     }
 
     /// The command names registered under `flag` (for a "did you mean" hint).
@@ -217,7 +311,7 @@ pub struct ParsedCommand {
     /// The command with parsed Flag values attached (embedded in command_flags).
     pub command: Command,
     /// Everything after the command + flags (the message/args, trimmed).
-    /// Consumed by the command modules (e.g. reprimand's target + reason).
+    /// Consumed by the command modules (e.g. demerit's target + reason).
     #[allow(dead_code)]
     pub args: String,
 }
@@ -258,6 +352,7 @@ pub fn parse_command(raw: &str, registry: &CommandRegistry) -> Option<ParsedComm
     let mut args: Vec<String> = Vec::new();
 
     let rest = rest.trim();
+    let raw_args = rest.to_string();
     if !rest.is_empty() {
         let tokens: Vec<String> = rest.split_whitespace().map(|p| p.to_string()).collect();
         let mut i = 0;
@@ -312,6 +407,7 @@ pub fn parse_command(raw: &str, registry: &CommandRegistry) -> Option<ParsedComm
                 .command_description(&flag, name)
                 .unwrap_or_default(),
             command_flags: parsed_flags,
+            raw_args,
         },
         args: args.join(" "),
     })
@@ -348,21 +444,23 @@ mod tests {
                         value: String::new(),
                     },
                 ],
+                raw_args: String::new(),
             }],
             alert_on_unknown_command: true,
         };
         r.register("tts-service", tts);
-        // reprimand module registers `!reprimand` (no flags) — not alerting.
-        let reprimand = Commands {
+        // demerit module registers `!demerit` (no flags) — not alerting.
+        let demerit = Commands {
             commands: vec![Command {
-                command_name: "reprimand".into(),
+                command_name: "demerit".into(),
                 command_flag: "!".into(),
-                command_description: "reprimand a user".into(),
+                command_description: "demerit a user".into(),
                 command_flags: vec![],
+                raw_args: String::new(),
             }],
             alert_on_unknown_command: false,
         };
-        r.register("reprimand", reprimand);
+        r.register("demerit", demerit);
         r
     }
 
@@ -391,10 +489,10 @@ mod tests {
     }
 
     #[test]
-    fn parses_reprimand_with_mention_and_reason() {
+    fn parses_demerit_with_mention_and_reason() {
         let r = sample_registry();
-        let p = parse_command("!reprimand @user saying offensive things", &r).unwrap();
-        assert_eq!(p.command.command_name, "reprimand");
+        let p = parse_command("!demerit @user saying offensive things", &r).unwrap();
+        assert_eq!(p.command.command_name, "demerit");
         assert!(p.command.command_flags.is_empty());
         assert_eq!(p.args, "@user saying offensive things");
     }
@@ -421,6 +519,66 @@ mod tests {
     }
 
     #[test]
+    fn raw_args_preserves_exact_trailing_text() {
+        let mut r = sample_registry();
+        r.register(
+            "roll",
+            Commands {
+                commands: vec![Command {
+                    command_name: "roll".into(),
+                    command_flag: "!".into(),
+                    command_description: "roll dice".into(),
+                    command_flags: vec![],
+                    raw_args: String::new(),
+                }],
+                alert_on_unknown_command: false,
+            },
+        );
+        assert_eq!(
+            parse_command("!roll d20", &r).unwrap().command.raw_args,
+            "d20"
+        );
+        assert_eq!(
+            parse_command("!demerit @user saying offensive things", &r)
+                .unwrap()
+                .command
+                .raw_args,
+            "@user saying offensive things"
+        );
+        assert_eq!(
+            parse_command("!tts -p 2 hello world", &r)
+                .unwrap()
+                .command
+                .raw_args,
+            "-p 2 hello world"
+        );
+        assert_eq!(parse_command("!fish", &r).unwrap().command.raw_args, "");
+    }
+
+    #[test]
+    fn raw_args_with_custom_token() {
+        let mut r = CommandRegistry::default();
+        r.set_token("?");
+        r.register(
+            "fish-service",
+            Commands {
+                commands: vec![Command {
+                    command_name: "fish".into(),
+                    command_flag: "!".into(),
+                    command_description: "fish".into(),
+                    command_flags: vec![],
+                    raw_args: String::new(),
+                }],
+                alert_on_unknown_command: false,
+            },
+        );
+        let p = parse_command("?fish cast", &r).unwrap();
+        assert_eq!(p.command.command_flag, "?");
+        assert_eq!(p.command.command_name, "fish");
+        assert_eq!(p.command.raw_args, "cast");
+    }
+
+    #[test]
     fn non_flag_message_is_none() {
         let r = sample_registry();
         assert!(parse_command("hello world", &r).is_none());
@@ -439,7 +597,7 @@ mod tests {
         );
         assert_eq!(r.catch_alls(), vec!["catch-all-mod".to_string()]);
         assert_eq!(r.owner("!", "tts").unwrap(), "tts-service");
-        assert_eq!(r.owner("!", "reprimand").unwrap(), "reprimand");
+        assert_eq!(r.owner("!", "demerit").unwrap(), "demerit");
         assert_eq!(r.all_commands().len(), 2);
     }
 
@@ -454,6 +612,7 @@ mod tests {
                     command_flag: "!".into(),
                     command_description: String::new(),
                     command_flags: vec![],
+                    raw_args: String::new(),
                 }],
                 alert_on_unknown_command: false,
             },
@@ -474,6 +633,7 @@ mod tests {
                     command_flag: "!".into(),
                     command_description: String::new(),
                     command_flags: vec![],
+                    raw_args: String::new(),
                 }],
                 alert_on_unknown_command: true,
             },
@@ -501,6 +661,7 @@ mod tests {
                     command_flag: "!".into(),
                     command_description: String::new(),
                     command_flags: vec![],
+                    raw_args: String::new(),
                 }],
                 alert_on_unknown_command: false,
             },
@@ -523,6 +684,7 @@ mod tests {
             command_flag: "!".into(),
             command_description: String::new(),
             command_flags: vec![],
+            raw_args: String::new(),
         };
         // A registered command -> owner + catch-all.
         let targets = command_recipients(Some(&cmd), &r, &stage).unwrap();

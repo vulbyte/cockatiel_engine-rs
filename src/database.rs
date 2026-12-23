@@ -1,12 +1,20 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 use turso::Value;
 use uuid::Uuid;
 
 pub const SCHEMA_VERSION: i32 = 1;
+
+/// `error_message` marker written when a moderator rejects a held message.
+///
+/// A rejection is a deliberate operator decision, not a pipeline failure, so it
+/// is stored as `failed` (the row is terminal and must leave the audit queue)
+/// but tagged with this exact message. Stats/cleanup can then tell it apart
+/// from a genuine failure whose `error_message` carries the real reason.
+pub const AUDIT_REJECTED_ERROR: &str = "audit rejected";
 
 const CREATE_TIMELINE_EVENTS: &str = "
 CREATE TABLE IF NOT EXISTS timeline_events (
@@ -78,12 +86,56 @@ CREATE TABLE IF NOT EXISTS stream_streaks (
     streak_count INTEGER NOT NULL DEFAULT 0
 )";
 
+/// Every `timeline_events` column in schema order, for a generic row copy
+/// (rotation moves terminal rows to the archive and surviving rows to a fresh
+/// scratch). Keep in sync with `CREATE_TIMELINE_EVENTS`.
+const TIMELINE_COLS: [&str; 18] = [
+    "uuid7",
+    "schema_version",
+    "event_type",
+    "platform",
+    "raw_data",
+    "raw_message",
+    "command",
+    "flags",
+    "data_blob",
+    "user_uuid7",
+    "processed_message",
+    "error_message",
+    "pre_process_completed_at",
+    "in_process_completed_at",
+    "post_process_completed_at",
+    "persisted_at",
+    "pipeline_status",
+    "synced_at",
+];
+
+/// The comma-joined column list for SELECT/INSERT built at startup.
+const TIMELINE_COLUMNS: &str =
+    "uuid7, schema_version, event_type, platform, raw_data, raw_message, command, \
+     flags, data_blob, user_uuid7, processed_message, error_message, \
+     pre_process_completed_at, in_process_completed_at, post_process_completed_at, \
+     persisted_at, pipeline_status, synced_at";
+
+/// Rows with a terminal status are never updated again and are safe to archive.
+/// Everything else — in-flight (`queued`/`processing`) and held-for-review
+/// (`audit`) — must survive a rotation.
+const ROTATE_ARCHIVE_PREDICATE: &str = "pipeline_status IN ('complete','failed','dropped')";
+const ROTATE_SURVIVING_PREDICATE: &str = "pipeline_status IN ('queued','processing','audit')";
+
 #[derive(Debug, Clone)]
 pub struct DatabaseConfig {
     pub local_path: PathBuf,
     pub remote_url: Option<String>,
     pub sync_interval_secs: u32,
     pub local_target_mb: u32,
+    /// Hard cap (MB) for the scratch DB. At 80% of this (or the archive
+    /// interval) the scratch rotates into the archive.
+    pub local_max_mb: u32,
+    /// Where rotated data is archived (a single merged, read-mostly DB).
+    pub archive_path: Option<PathBuf>,
+    /// Rotate the scratch into the archive at least this often (hours).
+    pub archive_interval_hours: u32,
     /// Minimum log severity (0.0–1.0) persisted to the timeline. Events below
     /// this never reach the timeline DB (they still stream to the TUI/log file).
     pub log_min_severity: f32,
@@ -498,6 +550,19 @@ impl Drop for LocalGuard<'_> {
 pub struct DatabaseManager {
     config: DatabaseConfig,
     local: Arc<Mutex<Option<turso::Connection>>>,
+    /// The merged, read-mostly archive connection (lazily opened). Rows that the
+    /// scratch has rotated out live here. `None` when no archive is configured
+    /// or it has not been opened yet.
+    archive: Arc<Mutex<Option<turso::Connection>>>,
+    /// Serializes use of the shared archive connection. Cloning the connection
+    /// does not clone turso's read-transaction state: two archive queries
+    /// running at once hit the same "cannot start a new read tx" WAL panic as
+    /// the scratch, so every cached-archive operation holds this for its whole
+    /// query (the `archive` Mutex above only guards lazy-open).
+    archive_op: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes rotations so two ticks can never rotate concurrently, and so a
+    /// rotation's scratch swap is atomic with respect to other rotations.
+    rotate_lock: Arc<tokio::sync::Mutex<()>>,
     /// Set (during unwinding) when an operation panicked while holding `local`.
     /// The next [`Self::locked`] replaces the connection before handing it out.
     needs_reopen: Arc<AtomicBool>,
@@ -511,11 +576,88 @@ pub struct DatabaseManager {
     round_trips: Arc<std::sync::atomic::AtomicUsize>,
 }
 
+/// Build the timeline list SQL + bound args shared by the scratch and archive
+/// variants of [`DatabaseManager::query_timeline`]. LIMIT/OFFSET are inlined as
+/// literals (turso 0.1.5 fails on bound LIMIT/OFFSET); both are clamped i32, so
+/// formatting them cannot inject.
+fn build_timeline_query(
+    timeline_id_uuid7: Option<&[u8]>,
+    event_type: Option<i32>,
+    platform: Option<&str>,
+    user_uuid7: Option<&str>,
+    kind: Option<&str>,
+    command: Option<&str>,
+    raw_prefix: Option<&str>,
+    since_ms: Option<i64>,
+    pipeline_status: Option<&str>,
+    limit: i32,
+    offset: i32,
+) -> (String, Vec<Value>) {
+    let mut limit = if limit <= 0 { 100 } else { limit.min(500) };
+    let mut offset = offset.max(0);
+
+    let mut sql = String::from(
+        "SELECT uuid7, event_type, platform, raw_message, command, flags, data_blob, \
+         user_uuid7, processed_message, error_message, persisted_at, pipeline_status \
+         FROM timeline_events WHERE 1=1",
+    );
+    let mut args: Vec<Value> = Vec::new();
+
+    if let Some(id) = timeline_id_uuid7 {
+        sql.push_str(" AND uuid7 = ?");
+        args.push(Value::Blob(id.to_vec()));
+        // A single-event fetch ignores pagination.
+        limit = 1;
+        offset = 0;
+    }
+    if let Some(et) = event_type {
+        sql.push_str(" AND event_type = ?");
+        args.push(Value::Integer(et as i64));
+    }
+    if let Some(p) = platform {
+        sql.push_str(" AND platform = ?");
+        args.push(Value::Text(p.to_string()));
+    }
+    if let Some(u) = user_uuid7 {
+        sql.push_str(" AND user_uuid7 = ?");
+        args.push(Value::Text(u.to_string()));
+    }
+    if let Some(k) = kind {
+        sql.push_str(" AND flags LIKE ?");
+        args.push(Value::Text(format!("%{}%", k)));
+    }
+    if let Some(cmd) = command {
+        sql.push_str(" AND command = ?");
+        args.push(Value::Text(cmd.to_string()));
+    }
+    if let Some(prefix) = raw_prefix {
+        sql.push_str(" AND raw_message LIKE ?");
+        args.push(Value::Text(format!("{}%", prefix)));
+    }
+    if let Some(ts) = since_ms {
+        sql.push_str(" AND persisted_at >= ?");
+        args.push(Value::Integer(ts));
+    }
+    if let Some(ps) = pipeline_status {
+        sql.push_str(" AND pipeline_status = ?");
+        args.push(Value::Text(ps.to_string()));
+    }
+    sql.push_str(&format!(
+        " ORDER BY persisted_at DESC LIMIT {} OFFSET {}",
+        limit, offset
+    ));
+
+    (sql, args)
+}
+
 impl DatabaseManager {
     pub fn new(config: DatabaseConfig) -> Self {
         Self {
             config,
             local: Arc::new(Mutex::new(None)),
+            archive: Arc::new(Mutex::new(None)),
+            archive_op: Arc::new(tokio::sync::Mutex::new(())),
+            rotate_lock: Arc::new(tokio::sync::Mutex::new(())),
             needs_reopen: Arc::new(AtomicBool::new(false)),
             #[cfg(test)]
             round_trips: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
@@ -601,6 +743,33 @@ impl DatabaseManager {
     pub async fn force_panic_while_locked(&self) {
         let _guard = self.locked().await;
         panic!("simulated turso panic while holding the DB lock");
+    }
+
+    /// Test-only: panic inside a `contained` operation while holding the DB lock,
+    /// simulating a turso panic on one of the public read paths. The containment
+    /// wrapper must turn it into an error instead of unwinding the caller.
+    #[cfg(test)]
+    pub async fn force_panic_in_contained_read(&self) -> Result<(), String> {
+        self.contained(async {
+            let _guard = self.locked().await;
+            panic!("simulated turso panic inside a contained read");
+            #[allow(unreachable_code)]
+            Ok(())
+        })
+        .await
+    }
+
+    /// Test-only: run an arbitrary statement (e.g. to seed a row with an
+    /// unexpected column type) through the same panic-containing path.
+    #[cfg(test)]
+    pub async fn exec_raw(&self, sql: &str) -> Result<(), Box<dyn std::error::Error>> {
+        self.contained(async {
+            let conn = self.locked().await;
+            let conn = conn.as_ref().ok_or("Local database not initialized")?;
+            conn.execute(sql, ()).await?;
+            Ok(())
+        })
+        .await
     }
 
     /// True when a backup DB path is configured (and thus a backup is usable).
@@ -789,6 +958,12 @@ impl DatabaseManager {
         // file aside so the open below creates a fresh DB.
         self.integrity_gate_on_open().await;
 
+        // First boot with an archive configured: adopt the existing scratch as
+        // the initial archive (preserving history) so the scratch starts fresh
+        // and bounded. Runs after the integrity gate, so a clean scratch is what
+        // gets adopted.
+        self.migrate_existing_scratch_to_archive().await;
+
         // Open the local DB (the write buffer / queue). If it still cannot be
         // opened, try a verified-clean backup, then fall back to moving the
         // unusable file aside.
@@ -887,6 +1062,51 @@ impl DatabaseManager {
             .unwrap_or(0)
     }
 
+    /// Drain a [`turso::Rows`] to `Done`, returning the first drain error. Used
+    /// on the error path so an aborted read cannot leak turso's single WAL read
+    /// transaction (the next read would then panic).
+    async fn drain_rows(&self, rows: &mut turso::Rows) -> Result<(), String> {
+        loop {
+            match rows.next().await {
+                Ok(Some(_)) => {}
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    // A failed drain can leave the read tx open; force a reopen
+                    // before this connection is used again.
+                    self.needs_reopen.store(true, Ordering::SeqCst);
+                    return Err(format!("row drain failed: {}", e));
+                }
+            }
+        }
+    }
+
+    /// Collect every remaining row through `f`, always draining the `Rows` to
+    /// `Done`. If `f` fails (e.g. a column has an unexpected type) the rest of
+    /// the rows are still drained best-effort before the error is returned, so
+    /// an early exit cannot leave the WAL read transaction open.
+    async fn collect_rows<T, F>(&self, rows: &mut turso::Rows, mut f: F) -> Result<Vec<T>, String>
+    where
+        F: FnMut(&turso::Row) -> Result<T, String>,
+    {
+        let mut out = Vec::new();
+        loop {
+            match rows.next().await {
+                Ok(Some(row)) => match f(&row) {
+                    Ok(v) => out.push(v),
+                    Err(e) => {
+                        let _ = self.drain_rows(rows).await;
+                        return Err(e);
+                    }
+                },
+                Ok(None) => return Ok(out),
+                Err(e) => {
+                    self.needs_reopen.store(true, Ordering::SeqCst);
+                    return Err(format!("row read failed: {}", e));
+                }
+            }
+        }
+    }
+
     pub async fn insert_event(
         &self,
         uuid7: &[u8],
@@ -897,25 +1117,28 @@ impl DatabaseManager {
         command: &str,
         flags: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
-        let conn = self.locked().await;
-        let conn = conn.as_ref().ok_or("Local database not initialized")?;
+        self.contained(async {
+            let conn = self.locked().await;
+            let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
-        conn.execute(
-            "INSERT INTO timeline_events (uuid7, schema_version, event_type, platform, raw_data, raw_message, command, flags, pipeline_status)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued')",
-            turso::params![
-                uuid7,
-                SCHEMA_VERSION,
-                event_type,
-                platform,
-                raw_data,
-                raw_message,
-                command,
-                flags,
-            ],
-        ).await?;
+            conn.execute(
+                "INSERT INTO timeline_events (uuid7, schema_version, event_type, platform, raw_data, raw_message, command, flags, pipeline_status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'queued')",
+                turso::params![
+                    uuid7,
+                    SCHEMA_VERSION,
+                    event_type,
+                    platform,
+                    raw_data,
+                    raw_message,
+                    command,
+                    flags,
+                ],
+            ).await?;
 
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     /// The one write that ENDS a message: the final processed text, the audio,
@@ -949,6 +1172,7 @@ impl DatabaseManager {
         outcome: &PipelineOutcome,
         result: &PipelineResult,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.contained(async {
         let now = Self::now_ms();
         let mut sets: Vec<String> = Vec::new();
         let mut args: Vec<Value> = Vec::new();
@@ -1061,6 +1285,8 @@ impl DatabaseManager {
         conn.execute(&sql, args).await?;
 
         Ok(())
+        })
+        .await
     }
 
     /// Insert a timeline archival event that is already 'complete' and marked
@@ -1077,6 +1303,7 @@ impl DatabaseManager {
         raw_message: &str,
         flags: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
@@ -1099,6 +1326,8 @@ impl DatabaseManager {
         ).await?;
 
         Ok(())
+        })
+        .await
     }
 
     /// Record a score delta as a lightweight `command='score'` timeline event so
@@ -1113,6 +1342,7 @@ impl DatabaseManager {
         delta: i32,
         reason: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
@@ -1133,6 +1363,8 @@ impl DatabaseManager {
         .await?;
 
         Ok(())
+        })
+        .await
     }
 
     /// One user's timeline activity over a time window, as `(persisted_at,
@@ -1145,8 +1377,40 @@ impl DatabaseManager {
         since_ms: i64,
         until_ms: i64,
     ) -> Result<Vec<(i64, i32, String, String)>, String> {
-        let conn = self.locked().await;
-        let conn = conn.as_ref().ok_or("Local database not initialized")?;
+        self.contained(async {
+            let conn = self.locked().await;
+            let conn = conn.as_ref().ok_or("Local database not initialized")?;
+            self.user_activity_rows_on(conn, user_uuid7, since_ms, until_ms)
+                .await
+        })
+        .await
+    }
+
+    /// [`Self::user_activity_rows`] against the merged archive (read-mostly).
+    pub async fn user_activity_rows_archive(
+        &self,
+        user_uuid7: &str,
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<Vec<(i64, i32, String, String)>, String> {
+        self.contained(async {
+            let _archive_op = self.archive_op.lock().await;
+            let Some(conn) = self.archive_conn().await.map_err(|e| e.to_string())? else {
+                return Ok(Vec::new());
+            };
+            self.user_activity_rows_on(&conn, user_uuid7, since_ms, until_ms)
+                .await
+        })
+        .await
+    }
+
+    async fn user_activity_rows_on(
+        &self,
+        conn: &turso::Connection,
+        user_uuid7: &str,
+        since_ms: i64,
+        until_ms: i64,
+    ) -> Result<Vec<(i64, i32, String, String)>, String> {
         let mut rows = conn
             .query(
                 "SELECT persisted_at, event_type, command, flags FROM timeline_events \
@@ -1157,24 +1421,67 @@ impl DatabaseManager {
             )
             .await
             .map_err(|e| format!("user_activity query failed: {}", e))?;
-        let mut out = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .await
-            .map_err(|e| format!("user_activity row read failed: {}", e))?
-        {
+        self.collect_rows(&mut rows, |row| {
             let persisted_at: i64 = row.get(0).unwrap_or(0);
             let event_type: i32 = row.get(1).unwrap_or(0);
             let command: Option<String> = row.get(2).ok();
             let flags: Option<String> = row.get(3).ok();
-            out.push((
+            Ok((
                 persisted_at,
                 event_type,
                 command.unwrap_or_default(),
                 flags.unwrap_or_default(),
-            ));
+            ))
+        })
+        .await
+    }
+
+    /// Most recent persisted chat-message timestamp for a user, checking both
+    /// the scratch DB and the archive (whichever has the later event).
+    pub async fn last_message_at_ms(&self, user_uuid7: &str) -> Result<Option<i64>, String> {
+        if user_uuid7.trim().is_empty() {
+            return Ok(None);
         }
-        Ok(out)
+        let local = self
+            .contained(async {
+                let conn = self.locked().await;
+                let conn = conn.as_ref().ok_or("Local database not initialized")?;
+                self.last_message_at_ms_on(conn, user_uuid7).await
+            })
+            .await?;
+        let archived = self
+            .contained(async {
+                let _archive_op = self.archive_op.lock().await;
+                let Some(conn) = self.archive_conn().await.map_err(|e| e.to_string())? else {
+                    return Ok(None);
+                };
+                self.last_message_at_ms_on(&conn, user_uuid7).await
+            })
+            .await
+            .unwrap_or(None);
+        Ok(match (local, archived) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        })
+    }
+
+    async fn last_message_at_ms_on(
+        &self,
+        conn: &turso::Connection,
+        user_uuid7: &str,
+    ) -> Result<Option<i64>, String> {
+        let mut rows = conn
+            .query(
+                "SELECT MAX(persisted_at) FROM timeline_events \
+                 WHERE user_uuid7 = ?1 AND event_type = 1 AND persisted_at IS NOT NULL",
+                turso::params![user_uuid7],
+            )
+            .await
+            .map_err(|e| format!("last_message query failed: {}", e))?;
+        match rows.next().await.map_err(|e| format!("last_message row failed: {}", e))? {
+            Some(row) => Ok(row.get::<Option<i64>>(0).unwrap_or(None)),
+            None => Ok(None),
+        }
     }
 
     pub async fn update_stage_completed(
@@ -1182,6 +1489,7 @@ impl DatabaseManager {
         uuid7: &[u8],
         stage: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.contained(async {
         let field = match stage {
             "pre_process" => "pre_process_completed_at",
             "in_process" => "in_process_completed_at",
@@ -1198,6 +1506,8 @@ impl DatabaseManager {
         conn.execute(&sql, turso::params![now, uuid7]).await?;
 
         Ok(())
+        })
+        .await
     }
 
     pub async fn set_pipeline_status(
@@ -1205,6 +1515,7 @@ impl DatabaseManager {
         uuid7: &[u8],
         status: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
@@ -1215,6 +1526,8 @@ impl DatabaseManager {
         .await?;
 
         Ok(())
+        })
+        .await
     }
 
     pub async fn set_error(
@@ -1222,6 +1535,7 @@ impl DatabaseManager {
         uuid7: &[u8],
         error: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
@@ -1231,6 +1545,8 @@ impl DatabaseManager {
         ).await?;
 
         Ok(())
+        })
+        .await
     }
 
     pub async fn set_processed_message(
@@ -1238,6 +1554,7 @@ impl DatabaseManager {
         uuid7: &[u8],
         processed: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
@@ -1248,6 +1565,8 @@ impl DatabaseManager {
         .await?;
 
         Ok(())
+        })
+        .await
     }
 
     pub async fn set_user_uuid(
@@ -1255,6 +1574,7 @@ impl DatabaseManager {
         uuid7: &[u8],
         user_uuid: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
@@ -1265,6 +1585,8 @@ impl DatabaseManager {
         .await?;
 
         Ok(())
+        })
+        .await
     }
 
     pub async fn set_data_blob(
@@ -1272,6 +1594,7 @@ impl DatabaseManager {
         uuid7: &[u8],
         data: &[u8],
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
@@ -1282,6 +1605,8 @@ impl DatabaseManager {
         .await?;
 
         Ok(())
+        })
+        .await
     }
 
     pub async fn set_flags(
@@ -1289,6 +1614,7 @@ impl DatabaseManager {
         uuid7: &[u8],
         flags: &str,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
@@ -1299,6 +1625,8 @@ impl DatabaseManager {
         .await?;
 
         Ok(())
+        })
+        .await
     }
 
     /// Store rendered audio on a message: the bytes go in `data_blob` and the
@@ -1387,24 +1715,8 @@ impl DatabaseManager {
         .await
     }
 
-    pub async fn set_command(
-        &self,
-        uuid7: &[u8],
-        command: &str,
-    ) -> Result<(), Box<dyn std::error::Error>> {
-        let conn = self.locked().await;
-        let conn = conn.as_ref().ok_or("Local database not initialized")?;
-
-        conn.execute(
-            "UPDATE timeline_events SET command = ?1 WHERE uuid7 = ?2",
-            turso::params![command, uuid7],
-        )
-        .await?;
-
-        Ok(())
-    }
-
     pub async fn mark_synced(&self, uuid7s: &[Vec<u8>]) -> Result<(), Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
         let now = Self::now_ms();
@@ -1418,6 +1730,8 @@ impl DatabaseManager {
         }
 
         Ok(())
+        })
+        .await
     }
 
     pub async fn get_next_queued(&self) -> Result<Option<Vec<u8>>, Box<dyn std::error::Error>> {
@@ -1444,6 +1758,7 @@ impl DatabaseManager {
     }
 
     pub async fn get_incomplete(&self) -> Result<Vec<Vec<u8>>, Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
@@ -1452,13 +1767,16 @@ impl DatabaseManager {
             (),
         ).await?;
 
-        let mut results = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let uuid7: Vec<u8> = row.get(0)?;
-            results.push(uuid7);
-        }
+        let results = self
+            .collect_rows(&mut rows, |row| {
+                row.get::<Vec<u8>>(0)
+                    .map_err(|e| format!("get_incomplete row decode failed: {}", e))
+            })
+            .await?;
 
         Ok(results)
+        })
+        .await
     }
 
     pub async fn get_unsynced_count(&self) -> Result<i32, Box<dyn std::error::Error>> {
@@ -1545,6 +1863,7 @@ impl DatabaseManager {
     /// Query timeline events by filter. `None`/empty filters mean "any". Only
     /// read-only SQL is built, from a fixed set of columns, with bound
     /// parameters — never string-concatenated input. Returns JSON rows.
+    #[allow(clippy::too_many_arguments)]
     pub async fn query_timeline(
         &self,
         timeline_id_uuid7: Option<&[u8]>,
@@ -1559,116 +1878,117 @@ impl DatabaseManager {
         limit: i32,
         offset: i32,
     ) -> Result<String, String> {
-        let conn = self.locked().await;
-        let conn = conn.as_ref().ok_or("Local database not initialized")?;
+        self.contained(async {
+            let conn = self.locked().await;
+            let conn = conn.as_ref().ok_or("Local database not initialized")?;
+            let (sql, args) = build_timeline_query(
+                timeline_id_uuid7,
+                event_type,
+                platform,
+                user_uuid7,
+                kind,
+                command,
+                raw_prefix,
+                since_ms,
+                pipeline_status,
+                limit,
+                offset,
+            );
+            self.collect_timeline_rows(conn, &sql, args).await
+        })
+        .await
+    }
 
-        let mut limit = if limit <= 0 { 100 } else { limit.min(500) };
-        let mut offset = offset.max(0);
+    /// [`Self::query_timeline`] against the merged archive (read-mostly). Returns
+    /// an empty array when no archive is configured.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn query_timeline_archive(
+        &self,
+        timeline_id_uuid7: Option<&[u8]>,
+        event_type: Option<i32>,
+        platform: Option<&str>,
+        user_uuid7: Option<&str>,
+        kind: Option<&str>,
+        command: Option<&str>,
+        raw_prefix: Option<&str>,
+        since_ms: Option<i64>,
+        pipeline_status: Option<&str>,
+        limit: i32,
+        offset: i32,
+    ) -> Result<String, String> {
+        self.contained(async {
+            let _archive_op = self.archive_op.lock().await;
+            let Some(conn) = self.archive_conn().await.map_err(|e| e.to_string())? else {
+                return Ok("[]".to_string());
+            };
+            let (sql, args) = build_timeline_query(
+                timeline_id_uuid7,
+                event_type,
+                platform,
+                user_uuid7,
+                kind,
+                command,
+                raw_prefix,
+                since_ms,
+                pipeline_status,
+                limit,
+                offset,
+            );
+            self.collect_timeline_rows(&conn, &sql, args).await
+        })
+        .await
+    }
 
-        // Base select over the fixed timeline columns.
-        let mut sql = String::from(
-            "SELECT uuid7, event_type, platform, raw_message, command, flags, data_blob, \
-             user_uuid7, processed_message, error_message, persisted_at, pipeline_status \
-             FROM timeline_events WHERE 1=1",
-        );
-        let mut args: Vec<Value> = Vec::new();
-
-        if let Some(id) = timeline_id_uuid7 {
-            sql.push_str(" AND uuid7 = ?");
-            args.push(Value::Blob(id.to_vec()));
-            // A single-event fetch ignores pagination.
-            limit = 1;
-            offset = 0;
-        }
-        if let Some(et) = event_type {
-            sql.push_str(" AND event_type = ?");
-            args.push(Value::Integer(et as i64));
-        }
-        if let Some(p) = platform {
-            sql.push_str(" AND platform = ?");
-            args.push(Value::Text(p.to_string()));
-        }
-        if let Some(u) = user_uuid7 {
-            sql.push_str(" AND user_uuid7 = ?");
-            args.push(Value::Text(u.to_string()));
-        }
-        if let Some(k) = kind {
-            // `kind` lives inside the flags blob; match it with a LIKE on the
-            // JSON-ish text, safe because the pattern is bound, not injected.
-            sql.push_str(" AND flags LIKE ?");
-            args.push(Value::Text(format!("%{}%", k)));
-        }
-        if let Some(cmd) = command {
-            sql.push_str(" AND command = ?");
-            args.push(Value::Text(cmd.to_string()));
-        }
-        if let Some(prefix) = raw_prefix {
-            sql.push_str(" AND raw_message LIKE ?");
-            args.push(Value::Text(format!("{}%", prefix)));
-        }
-        if let Some(ts) = since_ms {
-            sql.push_str(" AND persisted_at >= ?");
-            args.push(Value::Integer(ts));
-        }
-        if let Some(ps) = pipeline_status {
-            sql.push_str(" AND pipeline_status = ?");
-            args.push(Value::Text(ps.to_string()));
-        }
-        // LIMIT/OFFSET are inlined as literals rather than bound: turso 0.1.5
-        // fails to step a query whose LIMIT/OFFSET are parameters
-        // (`Parse error: MustBeInt`). Both are i32 already clamped above, so
-        // formatting them cannot inject.
-        sql.push_str(&format!(
-            " ORDER BY persisted_at DESC LIMIT {} OFFSET {}",
-            limit, offset
-        ));
-
+    /// Collect timeline rows into the JSON shape the timeline viewer expects.
+    async fn collect_timeline_rows(
+        &self,
+        conn: &turso::Connection,
+        sql: &str,
+        args: Vec<Value>,
+    ) -> Result<String, String> {
         let mut rows = conn
-            .query(sql.as_str(), turso::params_from_iter(args))
+            .query(sql, turso::params_from_iter(args))
             .await
             .map_err(|e| format!("timeline query failed: {}", e))?;
 
-        let mut out = Vec::new();
-        while let Some(row) = rows
-            .next()
-            .await
-            .map_err(|e| format!("row read failed: {}", e))?
-        {
-            let uuid7: Option<Vec<u8>> = row.get(0).ok();
-            let event_type: i32 = row.get(1).unwrap_or(0);
-            let platform: Option<String> = row.get(2).ok();
-            let raw_message: String = row.get(3).unwrap_or_default();
-            let command: Option<String> = row.get(4).ok();
-            let flags: Option<String> = row.get(5).ok();
-            let data_blob: Option<Vec<u8>> = row.get(6).ok();
-            let user_uuid7: Option<String> = row.get(7).ok();
-            let processed_message: Option<String> = row.get(8).ok();
-            let error_message: Option<String> = row.get(9).ok();
-            let persisted_at: Option<i64> = row.get(10).ok();
-            let pipeline_status: Option<String> = row.get(11).ok();
+        let out = self
+            .collect_rows(&mut rows, |row| {
+                let uuid7: Option<Vec<u8>> = row.get(0).ok();
+                let event_type: i32 = row.get(1).unwrap_or(0);
+                let platform: Option<String> = row.get(2).ok();
+                let raw_message: String = row.get(3).unwrap_or_default();
+                let command: Option<String> = row.get(4).ok();
+                let flags: Option<String> = row.get(5).ok();
+                let data_blob: Option<Vec<u8>> = row.get(6).ok();
+                let user_uuid7: Option<String> = row.get(7).ok();
+                let processed_message: Option<String> = row.get(8).ok();
+                let error_message: Option<String> = row.get(9).ok();
+                let persisted_at: Option<i64> = row.get(10).ok();
+                let pipeline_status: Option<String> = row.get(11).ok();
 
-            let id_hex = uuid7
-                .as_deref()
-                .and_then(|b| uuid::Uuid::from_slice(b).ok())
-                .map(|u| u.to_string())
-                .unwrap_or_default();
-            out.push(serde_json::json!({
-                "timeline_id_uuid7": id_hex,
-                "event_type": event_type,
-                "platform": platform,
-                "raw_message": raw_message,
-                "command": command,
-                "flags": flags,
-                "data_blob": data_blob,
-                "user_uuid7": user_uuid7,
-                "processed_message": processed_message,
-                "error_message": error_message,
-                "persisted_at": persisted_at,
-                "pipeline_status": pipeline_status,
-            }));
-        }
+                let id_hex = uuid7
+                    .as_deref()
+                    .and_then(|b| uuid::Uuid::from_slice(b).ok())
+                    .map(|u| u.to_string())
+                    .unwrap_or_default();
+                Ok(serde_json::json!({
+                    "timeline_id_uuid7": id_hex,
+                    "event_type": event_type,
+                    "platform": platform,
+                    "raw_message": raw_message,
+                    "command": command,
+                    "flags": flags,
+                    "data_blob": data_blob,
+                    "user_uuid7": user_uuid7,
+                    "processed_message": processed_message,
+                    "error_message": error_message,
+                    "persisted_at": persisted_at,
+                    "pipeline_status": pipeline_status,
+                }))
+            })
+            .await?;
 
-        Ok(serde_json::to_string(&out).map_err(|e| format!("json encode failed: {}", e))?)
+        serde_json::to_string(&out).map_err(|e| format!("json encode failed: {}", e))
     }
 
     /// Execute an arbitrary read-only SQL query and return results as JSON.
@@ -1690,16 +2010,33 @@ impl DatabaseManager {
         let run = async {
             let guard = self.locked().await;
             let conn = guard.as_ref().ok_or("Local database not initialized")?;
-            let mut stmt = conn.prepare(sql).await?;
-            let columns: Vec<String> = stmt
-                .columns()
-                .iter()
-                .map(|c| c.name().to_string())
-                .collect();
-            let mut rows = stmt.query(()).await?;
-            let mut results = Vec::new();
+            self.query_json(conn, sql).await
+        };
+        self.contained(run).await
+    }
 
-            while let Some(row) = rows.next().await? {
+    /// Like [`Self::execute_query`] but against the merged archive (read-mostly).
+    /// Returns an empty array when no archive is configured.
+    pub async fn execute_query_archive(&self, sql: &str) -> Result<String, String> {
+        let run = async {
+            let _archive_op = self.archive_op.lock().await;
+            let Some(conn) = self.archive_conn().await.map_err(|e| e.to_string())? else {
+                return Ok("[]".to_string());
+            };
+            self.query_json(&conn, sql).await
+        };
+        self.contained(run).await
+    }
+
+    /// Run a read-only SQL query on `conn` and return rows as a JSON array of
+    /// objects (column name -> value).
+    async fn query_json(&self, conn: &turso::Connection, sql: &str) -> Result<String, String> {
+        let mut stmt = conn.prepare(sql).await.map_err(|e| e.to_string())?;
+        let columns: Vec<String> = stmt.columns().iter().map(|c| c.name().to_string()).collect();
+        let mut rows = stmt.query(()).await.map_err(|e| e.to_string())?;
+
+        let results = self
+            .collect_rows(&mut rows, |row| {
                 let mut map = serde_json::Map::new();
                 let col_count = row.column_count();
                 for i in 0..col_count {
@@ -1707,7 +2044,9 @@ impl DatabaseManager {
                         .get(i)
                         .cloned()
                         .unwrap_or_else(|| format!("col_{}", i));
-                    let val = row.get_value(i)?;
+                    let val = row
+                        .get_value(i)
+                        .map_err(|e| format!("query_json column decode failed: {}", e))?;
                     match val {
                         Value::Integer(n) => {
                             map.insert(name, serde_json::Value::Number(n.into()));
@@ -1733,15 +2072,131 @@ impl DatabaseManager {
                         }
                     }
                 }
-                results.push(serde_json::Value::Object(map));
-            }
+                Ok(serde_json::Value::Object(map))
+            })
+            .await?;
 
-            Ok(serde_json::to_string(&results)?)
-        };
-        self.contained(run)
-            .await
-            .map_err(|e: Box<dyn std::error::Error>| e.to_string())
+        serde_json::to_string(&results).map_err(|e| format!("json encode failed: {}", e))
     }
+
+    /// Fan out a single aggregate SQL query across the scratch and the archive,
+    /// summing an integer `n` column from each. Correct for `COUNT(*)`-style
+    /// queries where the two partitions are disjoint (rotation never overlaps).
+    pub async fn fanout_sum(&self, sql: &str) -> Result<i64, String> {
+        let local = self.execute_query(sql).await.unwrap_or_else(|_| "[]".into());
+        let archive = self.execute_query_archive(sql).await.unwrap_or_else(|_| "[]".into());
+        let mut total = 0i64;
+        for part in [local, archive] {
+            if let Some(arr) = serde_json::from_str::<serde_json::Value>(&part)
+                .ok()
+                .and_then(|v| v.as_array().cloned())
+            {
+                for row in arr {
+                    if let Some(n) = row.get("n").and_then(|x| x.as_i64()) {
+                        total += n;
+                    }
+                }
+            }
+        }
+        Ok(total)
+    }
+
+    /// Fan out a `GROUP BY <col>` count query across the scratch and archive,
+    /// merging the per-key counts. Returns `[(key, count), ...]`.
+    pub async fn fanout_group_counts(
+        &self,
+        sql: &str,
+        key_col: &str,
+    ) -> Result<Vec<(String, i64)>, String> {
+        let mut totals: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
+        for part in [self.execute_query(sql).await, self.execute_query_archive(sql).await] {
+            let Ok(v) = part.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).map_err(|e| e.to_string())) else {
+                continue;
+            };
+            let Some(arr) = v.as_array() else { continue };
+            for row in arr {
+                let key = row.get(key_col).and_then(|k| k.as_str()).unwrap_or("").to_string();
+                let n = row.get("n").and_then(|x| x.as_i64()).unwrap_or(0);
+                *totals.entry(key).or_insert(0) += n;
+            }
+        }
+        Ok(totals.into_iter().collect())
+    }
+
+    /// Fan out `COUNT(DISTINCT user_uuid7)` across the scratch and archive by
+    /// unioning the distinct user ids (a user may appear in both partitions).
+    pub async fn fanout_distinct_users(&self) -> Result<i64, String> {
+        const SQL: &str = "SELECT DISTINCT user_uuid7 FROM timeline_events WHERE user_uuid7 != '' AND user_uuid7 IS NOT NULL AND pipeline_status != 'audit'";
+        let mut set: std::collections::HashSet<String> = std::collections::HashSet::new();
+        for part in [self.execute_query(SQL).await, self.execute_query_archive(SQL).await] {
+            let Ok(v) =
+                part.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).map_err(|e| e.to_string()))
+            else {
+                continue;
+            };
+            if let Some(arr) = v.as_array() {
+                for row in arr {
+                    if let Some(u) = row.get("user_uuid7").and_then(|x| x.as_str()) {
+                        set.insert(u.to_string());
+                    }
+                }
+            }
+        }
+        Ok(set.len() as i64)
+    }
+
+    /// Fan out a `SELECT MIN(<col>) AS m ...` query: the minimum across both
+    /// partitions.
+    pub async fn fanout_min(&self, sql: &str) -> Result<Option<i64>, String> {
+        let mut min: Option<i64> = None;
+        for part in [self.execute_query(sql).await, self.execute_query_archive(sql).await] {
+            let Ok(v) =
+                part.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).map_err(|e| e.to_string()))
+            else {
+                continue;
+            };
+            if let Some(arr) = v.as_array() {
+                for row in arr {
+                    if let Some(m) = row.get("m").and_then(|x| x.as_i64()) {
+                        min = Some(min.map_or(m, |cur| cur.min(m)));
+                    }
+                }
+            }
+        }
+        Ok(min)
+    }
+
+    /// Fan out a `(bucket, platform) -> COUNT(*)` chart query, merging the two
+    /// partitions by summing `n` per (bucket, platform).
+    pub async fn fanout_chart(&self, sql: &str) -> Result<Vec<serde_json::Value>, String> {
+        let mut merged: std::collections::BTreeMap<(i64, String), i64> =
+            std::collections::BTreeMap::new();
+        for part in [self.execute_query(sql).await, self.execute_query_archive(sql).await] {
+            let Ok(v) =
+                part.and_then(|s| serde_json::from_str::<serde_json::Value>(&s).map_err(|e| e.to_string()))
+            else {
+                continue;
+            };
+            if let Some(arr) = v.as_array() {
+                for row in arr {
+                    let bucket = row.get("bucket").and_then(|x| x.as_i64()).unwrap_or(0);
+                    let platform = row
+                        .get("platform")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let n = row.get("n").and_then(|x| x.as_i64()).unwrap_or(0);
+                    *merged.entry((bucket, platform)).or_insert(0) += n;
+                }
+            }
+        }
+        let mut out = Vec::new();
+        for ((bucket, platform), n) in merged {
+            out.push(serde_json::json!({"bucket": bucket, "platform": platform, "n": n}));
+        }
+        Ok(out)
+    }
+
 
     /// Mark every 'processing' row as failed with the given reason. Returns the
     /// number of rows updated.
@@ -1765,6 +2220,7 @@ impl DatabaseManager {
         &self,
         reason: &str,
     ) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
@@ -1774,6 +2230,8 @@ impl DatabaseManager {
         ).await?;
 
         Ok(result as u32)
+        })
+        .await
     }
 
     /// Load a queued row's content by uuid7, if it is still `pipeline_status =
@@ -1828,6 +2286,7 @@ impl DatabaseManager {
     /// `FromValue for Vec<u8>` only accepts BLOB and `String` only TEXT, so
     /// neither alone is safe) — use `get_value` and decode both.
     pub async fn get_queued_uuids(&self) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
@@ -1836,18 +2295,22 @@ impl DatabaseManager {
             (),
         ).await?;
 
-        let mut results = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let uuid7: turso::Value = row.get_value(0)?;
-            let uuid = match uuid7 {
-                turso::Value::Text(t) => t,
-                turso::Value::Blob(b) => String::from_utf8_lossy(&b).to_string(),
-                _ => continue,
-            };
-            results.push(uuid);
-        }
+        let results = self
+            .collect_rows(&mut rows, |row| {
+                let uuid7 = row
+                    .get_value(0)
+                    .map_err(|e| format!("get_queued_uuids row decode failed: {}", e))?;
+                Ok(match uuid7 {
+                    turso::Value::Text(t) => Some(t),
+                    turso::Value::Blob(b) => Some(String::from_utf8_lossy(&b).to_string()),
+                    _ => None,
+                })
+            })
+            .await?;
 
-        Ok(results)
+        Ok(results.into_iter().flatten().collect())
+        })
+        .await
     }
 
     /// Normalize uuid7 storage to BLOB. Historical rows (e.g. direct SQL
@@ -1859,6 +2322,7 @@ impl DatabaseManager {
     pub async fn normalize_uuid_storage(
         &self,
     ) -> Result<u32, Box<dyn std::error::Error + Send + Sync>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
@@ -1868,16 +2332,20 @@ impl DatabaseManager {
                 (),
             )
             .await?;
-        let mut text_uuids: Vec<String> = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let v: turso::Value = row.get_value(0)?;
-            if let turso::Value::Text(t) = v {
-                text_uuids.push(t);
-            }
-        }
+        let text_uuids = self
+            .collect_rows(&mut rows, |row| {
+                let v = row
+                    .get_value(0)
+                    .map_err(|e| format!("normalize_uuid_storage row decode failed: {}", e))?;
+                Ok(match v {
+                    turso::Value::Text(t) => Some(t),
+                    _ => None,
+                })
+            })
+            .await?;
 
         let mut normalized = 0u32;
-        for u in text_uuids {
+        for u in text_uuids.into_iter().flatten() {
             // Match the TEXT row by string; set the same bytes as a BLOB.
             conn.execute(
                 "UPDATE timeline_events SET uuid7 = ?1 WHERE uuid7 = ?2 AND typeof(uuid7) = 'text'",
@@ -1887,6 +2355,8 @@ impl DatabaseManager {
             normalized += 1;
         }
         Ok(normalized)
+        })
+        .await
     }
 
     // ── Stream streaks ─────────────────────────────────────────────────
@@ -1897,6 +2367,7 @@ impl DatabaseManager {
     pub async fn load_stream_streaks(
         &self,
     ) -> Result<Vec<(String, String, i64)>, Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
 
@@ -1907,18 +2378,27 @@ impl DatabaseManager {
             )
             .await?;
 
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let uuid7: String = row.get(0)?;
-            let last_stream_uuid: Option<String> = row.get(1)?;
-            let streak_count: Option<i64> = row.get(2)?;
-            out.push((
-                uuid7,
-                last_stream_uuid.unwrap_or_default(),
-                streak_count.unwrap_or(0),
-            ));
-        }
+        let out = self
+            .collect_rows(&mut rows, |row| {
+                let uuid7: String = row
+                    .get(0)
+                    .map_err(|e| format!("load_stream_streaks uuid7 decode failed: {}", e))?;
+                let last_stream_uuid: Option<String> = row
+                    .get(1)
+                    .map_err(|e| format!("load_stream_streaks last_stream_uuid decode failed: {}", e))?;
+                let streak_count: Option<i64> = row
+                    .get(2)
+                    .map_err(|e| format!("load_stream_streaks streak_count decode failed: {}", e))?;
+                Ok((
+                    uuid7,
+                    last_stream_uuid.unwrap_or_default(),
+                    streak_count.unwrap_or(0),
+                ))
+            })
+            .await?;
         Ok(out)
+        })
+        .await
     }
 
     /// Upsert one user's streak after a stream closes.
@@ -1928,6 +2408,7 @@ impl DatabaseManager {
         last_stream_uuid: &str,
         streak_count: i64,
     ) -> Result<(), Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
         // turso 0.1.5 rejects `INSERT OR REPLACE` / `ON CONFLICT` ("ON CONFLICT
@@ -1944,6 +2425,8 @@ impl DatabaseManager {
         )
         .await?;
         Ok(())
+        })
+        .await
     }
 
     // ── Audit (held-for-review messages) ───────────────────────────────
@@ -2031,6 +2514,7 @@ impl DatabaseManager {
         limit: i32,
         offset: i32,
     ) -> Result<Vec<serde_json::Value>, Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
         let limit = if limit <= 0 { 100 } else { limit };
@@ -2045,49 +2529,69 @@ impl DatabaseManager {
             )
             .await?;
 
-        let mut out = Vec::new();
-        while let Some(row) = rows.next().await? {
-            let uuid7: Vec<u8> = row.get(0)?;
-            let platform: Option<String> = row.get(1)?;
-            let raw_message: String = row.get(2)?;
-            let user_uuid7: Option<String> = row.get(3)?;
-            let flags: Option<String> = row.get(4)?;
-            let persisted_at: Option<i64> = row.get(5)?;
-            out.push(serde_json::json!({
-                "uuid7": String::from_utf8_lossy(&uuid7).to_string(),
-                "platform": platform,
-                "raw_message": raw_message,
-                "user_uuid7": user_uuid7,
-                "reason": flags,
-                "persisted_at": persisted_at,
-            }));
-        }
+        let out = self
+            .collect_rows(&mut rows, |row| {
+                let uuid7: Vec<u8> = row
+                    .get(0)
+                    .map_err(|e| format!("list_audit uuid7 decode failed: {}", e))?;
+                let platform: Option<String> = row
+                    .get(1)
+                    .map_err(|e| format!("list_audit platform decode failed: {}", e))?;
+                let raw_message: String = row
+                    .get(2)
+                    .map_err(|e| format!("list_audit raw_message decode failed: {}", e))?;
+                let user_uuid7: Option<String> = row
+                    .get(3)
+                    .map_err(|e| format!("list_audit user_uuid7 decode failed: {}", e))?;
+                let flags: Option<String> = row
+                    .get(4)
+                    .map_err(|e| format!("list_audit flags decode failed: {}", e))?;
+                let persisted_at: Option<i64> = row
+                    .get(5)
+                    .map_err(|e| format!("list_audit persisted_at decode failed: {}", e))?;
+                Ok(serde_json::json!({
+                    "uuid7": String::from_utf8_lossy(&uuid7).to_string(),
+                    "platform": platform,
+                    "raw_message": raw_message,
+                    "user_uuid7": user_uuid7,
+                    "reason": flags,
+                    "persisted_at": persisted_at,
+                }))
+            })
+            .await?;
         Ok(out)
+        })
+        .await
     }
 
     /// Release an audited message. approve=true resubmits it into the timeline
-    /// as a normal ('complete') message; approve=false marks it 'failed'.
+    /// as a normal ('complete') message; approve=false marks it 'failed' and
+    /// tags it with [`AUDIT_REJECTED_ERROR`] so it is distinguishable from a
+    /// genuine pipeline failure.
     pub async fn release_audit(
         &self,
         uuid7: &[u8],
         approve: bool,
     ) -> Result<bool, Box<dyn std::error::Error>> {
+        self.contained(async {
         let conn = self.locked().await;
         let conn = conn.as_ref().ok_or("Local database not initialized")?;
         if approve {
             conn.execute(
-                "UPDATE timeline_events SET pipeline_status = 'complete', persisted_at = ?2 WHERE uuid7 = ?1 AND pipeline_status = 'audit'",
+                "UPDATE timeline_events SET pipeline_status = 'complete', error_message = NULL, persisted_at = ?2 WHERE uuid7 = ?1 AND pipeline_status = 'audit'",
                 turso::params![uuid7, Self::now_ms()],
             )
             .await?;
         } else {
             conn.execute(
-                "UPDATE timeline_events SET pipeline_status = 'failed' WHERE uuid7 = ?1 AND pipeline_status = 'audit'",
-                turso::params![uuid7],
+                "UPDATE timeline_events SET pipeline_status = 'failed', error_message = ?2 WHERE uuid7 = ?1 AND pipeline_status = 'audit'",
+                turso::params![uuid7, AUDIT_REJECTED_ERROR],
             )
             .await?;
         }
         Ok(true)
+        })
+        .await
     }
 
     /// Write a consistent snapshot of the local DB to the configured backup path.
@@ -2238,6 +2742,268 @@ impl DatabaseManager {
         // Drain to `Done` so the read transaction is not left open.
         while rows.next().await?.is_some() {}
         Ok(count)
+    }
+
+    /// Whether an archive path is configured (rotation is enabled).
+    pub fn archive_enabled(&self) -> bool {
+        self.config
+            .archive_path
+            .as_ref()
+            .map(|p| !p.as_os_str().is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Ensure the archive directory exists.
+    fn ensure_archive_parent(&self) {
+        let Some(parent) = self.config.archive_path.as_ref().and_then(|p| p.parent()) else {
+            return;
+        };
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+
+    /// Open (and cache) the archive connection. Returns `None` when no archive is
+    /// configured.
+    async fn archive_conn(
+        &self,
+    ) -> Result<Option<turso::Connection>, Box<dyn std::error::Error + Send + Sync>> {
+        let Some(path) = self.config.archive_path.clone() else {
+            return Ok(None);
+        };
+        if path.as_os_str().is_empty() {
+            return Ok(None);
+        }
+        self.ensure_archive_parent();
+        {
+            let mut archive = self.archive.lock().await;
+            if archive.is_none() {
+                let conn = Self::open_local(&path).await?;
+                *archive = Some(conn);
+            }
+            Ok(archive.clone())
+        }
+    }
+
+    /// First boot with an archive configured: if the scratch already holds a
+    /// history (the archive file does not exist yet), adopt the whole scratch as
+    /// the initial archive so it is preserved and the scratch starts fresh and
+    /// bounded. Idempotent — a no-op once the archive exists or the scratch is
+    /// missing.
+    async fn migrate_existing_scratch_to_archive(&self) {
+        if !self.archive_enabled() {
+            return;
+        }
+        let archive = self.config.archive_path.as_ref().unwrap();
+        if archive.is_file() {
+            return; // archive already exists — nothing to migrate
+        }
+        if !self.config.local_path.is_file() {
+            return; // no scratch yet (fresh install)
+        }
+        self.ensure_archive_parent();
+        if let Err(e) = std::fs::rename(&self.config.local_path, archive) {
+            eprintln!(
+                "[Database] could not migrate existing timeline DB into the archive: {e}"
+            );
+            return;
+        }
+        println!(
+            "[Database] migrated existing timeline DB into the archive at {}",
+            archive.display()
+        );
+    }
+
+    /// Whether the scratch should rotate now: its file has reached 80% of the cap,
+    /// or the archive interval has elapsed since the last rotation. A time-based
+    /// rotation of a still-tiny scratch is skipped so an idle engine doesn't
+    /// churn daily.
+    pub fn should_rotate(&self, last_rotation: Option<Instant>) -> bool {
+        if !self.archive_enabled() {
+            return false;
+        }
+        let size = self.db_size_bytes();
+        let cap = (self.config.local_max_mb as u64) * 1024 * 1024;
+        let size_due = cap > 0 && size >= (cap * 4) / 5;
+        if size_due {
+            return true;
+        }
+        let interval = Duration::from_secs(self.config.archive_interval_hours as u64 * 3600);
+        let time_due = last_rotation
+            .map(|t| t.elapsed() >= interval)
+            .unwrap_or(false);
+        // Only rotate on time when there is something meaningful to archive.
+        time_due && size >= 5 * 1024 * 1024
+    }
+
+    /// Rotate the scratch into the archive when [`Self::should_rotate`] says so.
+    /// Returns `Ok(Some(n))` when a rotation ran (n rows archived), `Ok(None)`
+    /// when no rotation was due.
+    pub async fn rotate_if_due(
+        &self,
+        last_rotation: Option<Instant>,
+    ) -> Result<Option<u64>, Box<dyn std::error::Error + Send + Sync>> {
+        if !self.should_rotate(last_rotation) {
+            return Ok(None);
+        }
+        let n = self.rotate_to_archive().await?;
+        Ok(Some(n))
+    }
+
+    /// Rotate the scratch into the archive, mirror the archive to the backup
+    /// location, and replace the scratch with a fresh file that holds only the
+    /// rows that could not be archived (in-flight and held-for-review). Returns
+    /// the number of rows archived.
+    ///
+    /// Data safety: terminal rows are archived first from a frozen snapshot of
+    /// the old scratch, then the archive is mirrored, and only then is the old
+    /// scratch deleted — so a crash at any point never loses data.
+    pub async fn rotate_to_archive(
+        &self,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        self.contained(async {
+        let _guard = self.rotate_lock.lock().await;
+        let Some(archive_path) = self.config.archive_path.clone() else {
+            return Ok(0);
+        };
+        if archive_path.as_os_str().is_empty() {
+            return Ok(0);
+        }
+
+        // Phase 1 — swap the scratch (brief): collect the rows that must survive
+        // (in-flight + held), then move the old file aside and start a fresh
+        // scratch holding only those rows. This is the only part that pauses
+        // writes, and it is short because surviving rows are few.
+        let old_path = {
+            let mut old = self.config.local_path.clone();
+            let name = format!(
+                "{}.rotate.{}",
+                old.file_name().and_then(|s| s.to_str()).unwrap_or("db"),
+                Self::now_ms()
+            );
+            old.set_file_name(name);
+            old
+        };
+        let surviving = {
+            let mut guard = self.locked().await;
+            let conn = guard.as_ref().ok_or("Local database not initialized")?;
+            let sql = format!(
+                "SELECT {TIMELINE_COLUMNS} FROM timeline_events WHERE {ROTATE_SURVIVING_PREDICATE}"
+            );
+            let mut rows = conn.query(&sql, ()).await?;
+            let out = self
+                .collect_rows(&mut rows, |row| {
+                    let mut vals = Vec::with_capacity(TIMELINE_COLS.len());
+                    for i in 0..TIMELINE_COLS.len() {
+                        vals.push(
+                            row.get_value(i)
+                                .map_err(|e| format!("rotate_surviving decode failed: {}", e))?,
+                        );
+                    }
+                    Ok(vals)
+                })
+                .await?;
+            drop(rows);
+            // Drop the connection (closes the file) while still holding the lock,
+            // then swap the file and install a fresh scratch.
+            *guard = None;
+            out
+        };
+
+        // Move the old scratch aside, then open a fresh one in its place.
+        std::fs::rename(&self.config.local_path, &old_path)?;
+        let fresh = Self::open_local(&self.config.local_path).await?;
+        if !surviving.is_empty() {
+            let insert_sql = Self::insert_columns_sql();
+            for vals in &surviving {
+                fresh
+                    .execute(&insert_sql, turso::params_from_iter(vals.clone()))
+                    .await?;
+            }
+        }
+        {
+            let mut guard = self.local.lock().await;
+            *guard = Some(fresh);
+        }
+
+        // Phase 2 — archive the terminal rows from the frozen old scratch. This
+        // runs against a now-immutable file on its own connection, so it does not
+        // block writes.
+        let archived = self.archive_from(&old_path).await?;
+
+        // Phase 3 — mirror the (now larger) archive to the backup location.
+        self.mirror_archive(&archive_path).await?;
+
+        // Phase 4 — the archived data is mirrored; the old scratch is no longer
+        // needed.
+        let _ = std::fs::remove_file(&old_path);
+
+        Ok(archived)
+        })
+        .await
+    }
+
+    /// Copy every terminal row from `src_path` into the configured archive,
+    /// returning the number of rows archived.
+    async fn archive_from(
+        &self,
+        src_path: &std::path::Path,
+    ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
+        let src = Self::open_local(src_path).await?;
+        let _archive_op = self.archive_op.lock().await;
+        let archive = self.archive_conn().await?.ok_or("archive not configured")?;
+        let sql = format!(
+            "SELECT {TIMELINE_COLUMNS} FROM timeline_events WHERE {ROTATE_ARCHIVE_PREDICATE}"
+        );
+        let mut rows = src.query(&sql, ()).await?;
+        let insert_sql = Self::insert_columns_sql();
+        let mut count = 0u64;
+        while let Some(row) = rows.next().await? {
+            let mut vals = Vec::with_capacity(TIMELINE_COLS.len());
+            for i in 0..TIMELINE_COLS.len() {
+                vals.push(row.get_value(i)?);
+            }
+            archive
+                .execute(&insert_sql, turso::params_from_iter(vals))
+                .await?;
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// `INSERT INTO timeline_events (<cols>) VALUES (?1..?18)`.
+    fn insert_columns_sql() -> String {
+        let placeholders = (1..=TIMELINE_COLS.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("INSERT INTO timeline_events ({TIMELINE_COLUMNS}) VALUES ({placeholders})")
+    }
+
+    /// Copy the archive file to the backup location (atomic tmp + rename). This
+    /// is the "mirror": the archive is the merged source of truth and the backup
+    /// is a byte-for-byte copy for disaster recovery.
+    async fn mirror_archive(
+        &self,
+        archive_path: &std::path::Path,
+    ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        let Some(bp) = self.config.remote_url.as_deref() else {
+            return Ok(());
+        };
+        if bp.trim().is_empty() {
+            return Ok(());
+        }
+        Self::ensure_backup_parent(bp);
+        let tmp = format!("{bp}.tmp");
+        let _ = std::fs::remove_file(&tmp);
+        tokio::fs::copy(archive_path, &tmp).await?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        }
+        std::fs::rename(&tmp, bp)?;
+        Ok(())
     }
 
     /// Cull low-value lifecycle noise (module connect/disconnect/log rows) from

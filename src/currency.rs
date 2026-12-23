@@ -122,6 +122,23 @@ impl CurrencyTable {
         })
     }
 
+    /// Normalize an amount into PPP-adjusted millionths of a USD-equivalent
+    /// unit, always using the PPP rate regardless of the configured basis.
+    fn ppp_micros(&self, amount_micros: i64, currency: &str) -> i64 {
+        let rate = self.rate_for(currency).ppp_usd_per_unit as f64;
+        if !rate.is_finite() || rate <= 0.0 {
+            return 0;
+        }
+        let normalized = amount_micros as f64 * rate;
+        if !normalized.is_finite() || normalized <= 0.0 {
+            0
+        } else if normalized >= i64::MAX as f64 {
+            i64::MAX
+        } else {
+            normalized.round() as i64
+        }
+    }
+
     fn delta(&self, amount_micros: i64, currency: &str, basis: &str) -> i32 {
         let rate = self.rate_for(currency);
         let selected = if basis.eq_ignore_ascii_case("ppp") {
@@ -179,6 +196,15 @@ pub fn init(path: impl AsRef<Path>, basis: &str) {
 pub fn current_score_delta(amount_micros: i64, currency: &str) -> i32 {
     let table = global_table().read().unwrap();
     table.delta(amount_micros, currency, &table.basis)
+}
+
+/// Normalize a donation into PPP-adjusted millionths of a USD-equivalent unit
+/// using the current global table. Always uses the PPP column, independent of
+/// the table's configured scoring basis; negative amounts clamp to zero and
+/// overflow saturates at `i64::MAX`.
+pub fn current_ppp_micros(amount_micros: i64, currency: &str) -> i64 {
+    let table = global_table().read().unwrap();
+    table.ppp_micros(amount_micros, currency)
 }
 
 /// Apply a Frankfurter-style `rates` map (units per USD) to the known
@@ -359,5 +385,39 @@ mod tests {
     fn current_score_delta_handles_uninitialised_global() {
         // Before init the global table is the built-in default (PPP basis).
         assert_eq!(current_score_delta(1_000_000, "USD"), 1_000);
+    }
+
+    #[test]
+    fn current_ppp_micros_normalizes_with_ppp_regardless_of_basis() {
+        // 100 KES with a 0.01 USD PPP rate = 1.00 USD = 1_000_000 micros.
+        // The table is configured for FX with a different FX rate; the
+        // achievement normalization must ignore both.
+        let mut table = CurrencyTable::defaults();
+        table.rates.insert(
+            "KES".to_string(),
+            CurrencyRate {
+                fx_usd_per_unit: 0.007,
+                ppp_usd_per_unit: 0.01,
+            },
+        );
+        table.basis = "fx".to_string();
+        let dir = std::env::temp_dir().join(format!("ckt-currency-ppp-{}", uuid::Uuid::now_v7()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rates.json");
+        table.save(&path);
+        init(&path, "fx");
+
+        assert_eq!(current_ppp_micros(100_000_000, "KES"), 1_000_000);
+        assert_eq!(current_ppp_micros(100_000_000, "kes"), 1_000_000);
+        // Scoring keeps its basis-dependent behavior and is unaffected.
+        assert_eq!(current_score_delta(100_000_000, "KES"), 700);
+        // Flipping the table to PPP changes scoring but not the normalization.
+        init(&path, "ppp");
+        assert_eq!(current_score_delta(100_000_000, "KES"), 1_000);
+        assert_eq!(current_ppp_micros(100_000_000, "KES"), 1_000_000);
+        // Negative clamps to zero; overflow saturates.
+        assert_eq!(current_ppp_micros(-100_000_000, "KES"), 0);
+        assert_eq!(current_ppp_micros(i64::MAX, "USD"), i64::MAX);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

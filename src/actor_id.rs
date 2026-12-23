@@ -1,11 +1,11 @@
 //! The engine's own actor identity: the giver stamped on operator-issued
-//! commendations and reprimands.
+//! merits and demerits.
 //!
 //! The id is built only from uuid-safe characters (`[0-9a-f-]`) so it can be
 //! stored wherever a uuid7 is expected. It carries the build commit (stamped by
 //! `build.rs`), the epoch milliseconds at issue, the numeric crate version and a
 //! fixed `c0c` suffix. The timestamp makes every issued id unique, which
-//! intentionally sidesteps the user-db's per-giver 24h reprimand cooldown for
+//! intentionally sidesteps the user-db's per-giver 24h demerit cooldown for
 //! operator actions.
 
 use crate::stream_rewards::now_ms;

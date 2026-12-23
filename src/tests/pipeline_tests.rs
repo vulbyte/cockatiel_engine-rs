@@ -13,8 +13,9 @@ use crate::cockatiel_protobuf::{
 use crate::command_registry::CommandRegistry;
 use crate::database::{DatabaseConfig, DatabaseManager};
 use crate::pipeline::{
-    DonationInfo, PendingAck, PipelineConfig, PipelineOrchestrator, PipelineStage, SendOutcome,
-    add_donation_css, send_to_module,
+    DonationInfo, FLUSH_SENTINEL_PREFIX, PendingAck, PipelineConfig, PipelineMessage,
+    PipelineOrchestrator, PipelineStage, SendOutcome, add_donation_css, complete_flush,
+    flush_sentinel, flush_sentinel_id, send_to_module, send_to_module_and_flush,
 };
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -32,6 +33,9 @@ pub(super) async fn test_db() -> DatabaseManager {
         remote_url: None,
         sync_interval_secs: 15,
         local_target_mb: 50,
+        local_max_mb: 0,
+        archive_path: None,
+        archive_interval_hours: 0,
         log_min_severity: 0.3,
         integrity_check_on_open: false,
         integrity_check_on_backup: false,
@@ -73,6 +77,7 @@ pub(super) fn wired_orchestrator(
             pre_process_modules: pre_process.iter().map(|m| m.to_string()).collect(),
             in_process_modules: in_process.iter().map(|m| m.to_string()).collect(),
             post_process_modules: post_process.iter().map(|m| m.to_string()).collect(),
+            input_modules: Vec::new(),
             ack_timeout_ms: 3000,
             critical_modules: Vec::new(),
         },
@@ -255,6 +260,175 @@ async fn send_outcome_dropped_when_channel_is_full() {
     assert_eq!(outcome, SendOutcome::Dropped);
 }
 
+#[test]
+fn flush_sentinel_round_trips_id_and_rejects_real_frames() {
+    let sentinel = flush_sentinel(42);
+    assert_eq!(sentinel.version, 3);
+    assert!(sentinel.auth_token.is_empty());
+    assert!(sentinel.payload.is_none());
+    assert_eq!(flush_sentinel_id(&sentinel), Some(42));
+
+    // Real containers (including ones with an empty payload) are not sentinels.
+    assert_eq!(flush_sentinel_id(&dummy_container()), None);
+
+    let mut with_payload = flush_sentinel(7);
+    with_payload.payload = Some(ModulePayload::AuthVerify(
+        crate::cockatiel_protobuf::AuthVerify {
+            cur_auth: String::new(),
+        },
+    ));
+    assert_eq!(flush_sentinel_id(&with_payload), None);
+
+    let mut with_auth = flush_sentinel(8);
+    with_auth.auth_token = "secret".to_string();
+    assert_eq!(flush_sentinel_id(&with_auth), None);
+
+    let mut wrong_version = flush_sentinel(9);
+    wrong_version.version = 2;
+    assert_eq!(flush_sentinel_id(&wrong_version), None);
+
+    let mut malformed = flush_sentinel(0);
+    malformed.module_instance_uuid7 = format!("{FLUSH_SENTINEL_PREFIX}not-a-number");
+    assert_eq!(flush_sentinel_id(&malformed), None);
+    malformed.module_instance_uuid7 = "__cockatiel_flush__".to_string();
+    assert_eq!(flush_sentinel_id(&malformed), None);
+}
+
+#[tokio::test]
+async fn flush_send_returns_sent_only_after_the_sentinel_is_completed() {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<ContainerForModule>(8);
+    let senders = Arc::new(tokio::sync::Mutex::new(HashMap::from([(
+        "mod".to_string(),
+        tx,
+    )])));
+    let flushes: Arc<
+        std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
+    > = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    let real = ContainerForModule {
+        version: 3,
+        auth_token: "token".to_string(),
+        module_instance_uuid7: "instance".to_string(),
+        payload: None,
+    };
+    let senders_task = Arc::clone(&senders);
+    let flushes_task = Arc::clone(&flushes);
+    let seq_task = Arc::clone(&seq);
+    let task = tokio::spawn(async move {
+        send_to_module_and_flush(
+            &senders_task,
+            &flushes_task,
+            &seq_task,
+            "mod",
+            real,
+            "test",
+            Duration::from_secs(2),
+        )
+        .await
+    });
+
+    // The real frame lands first, then the sentinel on the same FIFO channel.
+    let first = rx.recv().await.expect("real frame");
+    assert_eq!(first.auth_token, "token");
+    let sentinel = rx.recv().await.expect("sentinel");
+    let id = flush_sentinel_id(&sentinel).expect("sentinel frame");
+    assert_eq!(flushes.lock().unwrap().len(), 1);
+
+    // Until the writer reaches the sentinel, the sender has not reported Sent.
+    tokio::task::yield_now().await;
+    assert!(
+        !task.is_finished(),
+        "flush send must wait for the writer to reach the sentinel"
+    );
+
+    complete_flush(&flushes, id);
+    let outcome = task.await.unwrap();
+    assert_eq!(outcome, SendOutcome::Sent);
+    assert!(
+        flushes.lock().unwrap().is_empty(),
+        "completing a flush must remove its map entry"
+    );
+    assert_eq!(seq.load(std::sync::atomic::Ordering::Relaxed), 1);
+}
+
+#[tokio::test]
+async fn flush_send_not_connected_without_leaking_for_missing_or_closed_module() {
+    let flushes: Arc<
+        std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
+    > = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let empty: Arc<
+        tokio::sync::Mutex<HashMap<String, tokio::sync::mpsc::Sender<ContainerForModule>>>,
+    > = Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+
+    let outcome = send_to_module_and_flush(
+        &empty,
+        &flushes,
+        &seq,
+        "ghost",
+        dummy_container(),
+        "test",
+        Duration::from_millis(50),
+    )
+    .await;
+    assert_eq!(outcome, SendOutcome::NotConnected);
+    assert!(flushes.lock().unwrap().is_empty());
+
+    let (tx, rx) = tokio::sync::mpsc::channel::<ContainerForModule>(4);
+    drop(rx);
+    let closed = Arc::new(tokio::sync::Mutex::new(HashMap::from([(
+        "mod".to_string(),
+        tx,
+    )])));
+    let outcome = send_to_module_and_flush(
+        &closed,
+        &flushes,
+        &seq,
+        "mod",
+        dummy_container(),
+        "test",
+        Duration::from_millis(50),
+    )
+    .await;
+    assert_eq!(outcome, SendOutcome::NotConnected);
+    assert!(
+        flushes.lock().unwrap().is_empty(),
+        "a failed send must not leak a flush barrier"
+    );
+}
+
+#[tokio::test]
+async fn flush_send_timeout_returns_dropped_and_cleans_up_the_barrier() {
+    // Capacity fits both the real frame and sentinel; the receiver never drains
+    // and never completes the flush, so the wait times out.
+    let (tx, _rx) = tokio::sync::mpsc::channel::<ContainerForModule>(8);
+    let senders = Arc::new(tokio::sync::Mutex::new(HashMap::from([(
+        "mod".to_string(),
+        tx,
+    )])));
+    let flushes: Arc<
+        std::sync::Mutex<HashMap<u64, tokio::sync::oneshot::Sender<()>>>,
+    > = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let seq = Arc::new(std::sync::atomic::AtomicU64::new(0));
+
+    let outcome = send_to_module_and_flush(
+        &senders,
+        &flushes,
+        &seq,
+        "mod",
+        dummy_container(),
+        "test",
+        Duration::from_millis(40),
+    )
+    .await;
+    assert_eq!(outcome, SendOutcome::Dropped);
+    assert!(
+        flushes.lock().unwrap().is_empty(),
+        "a timed-out flush must remove its map entry"
+    );
+}
+
 #[tokio::test]
 async fn recover_one_drains_a_stranded_queued_message() {
     let db = test_db().await;
@@ -390,6 +564,73 @@ async fn a_message_through_the_whole_chain_costs_three_database_calls() {
 
 /// A hold is the operator's queue item: the chain stops at it and the row is
 /// never flipped to 'complete'.
+#[tokio::test]
+async fn a_commanded_message_persists_its_command_in_the_ingest_write() {
+    let db = test_db().await;
+    // A stalled pre-process module keeps the message in flight so the count
+    // covers ingest only, not the terminal write.
+    let (orchestrator, _rx) = wired_orchestrator(db.clone(), &["pre"], &[], &[]);
+    let uuid7 = "0198aabb-0000-7000-8000-000000000123".to_string();
+    let msg = |command: Option<String>| PipelineMessage {
+        uuid7: uuid7.clone(),
+        raw_message: "!foo bar".into(),
+        platform: "twitch".into(),
+        event_type: 1,
+        command,
+        flags: None,
+        parsed_command: None,
+        channel_id: String::new(),
+        user_uuid7: String::new(),
+        user_data: None,
+        raw_data: Vec::new(),
+    };
+
+    orchestrator
+        .insert_and_start(msg(Some("!foo".into())))
+        .await
+        .unwrap();
+    let commanded_calls = db.take_round_trips();
+    let r = row(&db, &uuid7).await;
+    assert_eq!(r["command"], "!foo");
+    let _ = db.take_round_trips(); // the row read above is not part of ingest
+
+    let plain_id = "0198aabb-0000-7000-8000-000000000124".to_string();
+    let mut plain = msg(None);
+    plain.uuid7 = plain_id;
+    orchestrator.insert_and_start(plain).await.unwrap();
+    assert_eq!(
+        db.take_round_trips(),
+        commanded_calls,
+        "the command must ride along in insert_event, not cost an extra UPDATE"
+    );
+}
+
+#[test]
+fn pipeline_stage_names_are_distinct_and_describe_the_stage() {
+    for (stage, want) in [
+        (PipelineStage::Inserted, "queued"),
+        (PipelineStage::PreProcessing, "pre_process"),
+        (PipelineStage::InProcessing, "in_process"),
+        (PipelineStage::PostProcessing, "post_process"),
+        (PipelineStage::Complete, "complete"),
+        (PipelineStage::Failed, "failed"),
+    ] {
+        assert_eq!(stage.as_str(), want);
+    }
+    let all: std::collections::BTreeSet<&str> = [
+        PipelineStage::Inserted,
+        PipelineStage::PreProcessing,
+        PipelineStage::InProcessing,
+        PipelineStage::PostProcessing,
+        PipelineStage::Complete,
+        PipelineStage::Failed,
+    ]
+    .iter()
+    .map(|s| s.as_str())
+    .collect();
+    assert_eq!(all.len(), 6, "stage names must not collide");
+}
+
 #[tokio::test]
 async fn an_audit_held_message_is_neither_advanced_nor_completed() {
     let db = test_db().await;
@@ -732,6 +973,20 @@ fn the_orchestrator_writes_nothing_per_stage() {
 }
 
 #[tokio::test]
+async fn disconnected_modules_report_not_connected() {
+    let db = test_db().await;
+    let (orchestrator, receivers) = wired_orchestrator(db, &["pre"], &["mid"], &[]);
+    assert!(orchestrator.is_module_connected("pre").await);
+    assert!(orchestrator.is_module_connected("mid").await);
+    assert!(!orchestrator.is_module_connected("ghost").await);
+    drop(receivers);
+    assert!(
+        !orchestrator.is_module_connected("pre").await,
+        "a closed sender slot must count as disconnected"
+    );
+}
+
+#[tokio::test]
 async fn permit_module_gate_semantics() {
     // Build a bare orchestrator (no user-db wired). This exercises the gate's
     // fast paths and the degraded-mode behavior; the actual deduction + rank
@@ -883,6 +1138,7 @@ async fn a_command_scoped_post_process_module_is_skipped_for_plain_messages() {
                     command_flag: "!".into(),
                     command_description: String::new(),
                     command_flags: vec![],
+                    raw_args: String::new(),
                 }],
                 alert_on_unknown_command: false,
             },
@@ -938,6 +1194,7 @@ async fn a_plain_message_skips_a_command_scoped_post_process_module() {
                     command_flag: "!".into(),
                     command_description: String::new(),
                     command_flags: vec![],
+                    raw_args: String::new(),
                 }],
                 alert_on_unknown_command: false,
             },
@@ -994,6 +1251,7 @@ async fn a_command_reaches_post_process_displays_and_its_owner_but_not_a_foreign
             command_flag: "!".into(),
             command_description: String::new(),
             command_flags: vec![],
+            raw_args: String::new(),
         });
     }
     orchestrator
@@ -1023,6 +1281,7 @@ fn command_set(name: &str) -> crate::cockatiel_protobuf::Commands {
             command_flag: "!".into(),
             command_description: String::new(),
             command_flags: vec![],
+            raw_args: String::new(),
         }],
         alert_on_unknown_command: false,
     }
@@ -1309,6 +1568,7 @@ async fn duplicate_connection_shadow_cannot_evict_live_slot() {
             pre_process_modules: vec![],
             in_process_modules: vec![],
             post_process_modules: vec![],
+            input_modules: vec![],
             ack_timeout_ms: 3000,
             critical_modules: vec![],
         },
@@ -1593,4 +1853,79 @@ fn send_to_platforms_authorization_policy() {
     // A module whose own authority gate admits the actor may send (e.g. a
     // public module replying to an ordinary user).
     assert!(allowed(false, false, true));
+}
+
+fn auth_session(
+    module_name: &str,
+    instance_uuid7: &str,
+    token: &str,
+    authenticated: bool,
+    shutdown_at: Option<i64>,
+) -> crate::auth::AuthSession {
+    crate::auth::AuthSession {
+        module_name: module_name.to_string(),
+        instance_uuid7: instance_uuid7.to_string(),
+        auth_token: token.to_string(),
+        position: "input".to_string(),
+        priority: 1,
+        authenticated,
+        connected_at: Some(1_000),
+        shutdown_at,
+        last_activity_ms: 1_000,
+        last_probe_at_ms: 0,
+        probe_deadline_ms: 0,
+        unresponsive: false,
+        peer_loopback: true,
+        socket_token: 1,
+    }
+}
+
+#[tokio::test]
+async fn command_token_update_pushes_to_connected_authenticated_live_sessions() {
+    use crate::auth::AuthStore;
+    use crate::pipeline::PipelineOrchestrator as Orch;
+    use crate::EngineState;
+    use std::sync::Mutex as StdMutex;
+
+    let db = test_db().await;
+    let orchestrator: Orch = PipelineOrchestrator::new(
+        db,
+        PipelineConfig::default(),
+        Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        Arc::new(StdMutex::new(CommandRegistry::default())),
+    );
+    let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+    orchestrator
+        .module_senders
+        .lock()
+        .await
+        .insert("twitch-adapter".to_string(), tx);
+
+    let auth = AuthStore::new("secret".to_string());
+    auth.insert(auth_session(
+        "twitch-adapter",
+        "adapter-instance",
+        "adapter-jwt",
+        true,
+        None,
+    ));
+    // Unauthenticated, shut down and missing-sender sessions are skipped.
+    auth.insert(auth_session("unauthed", "u1", "tok", false, None));
+    auth.insert(auth_session("shutdown", "u2", "tok", true, Some(123)));
+    auth.insert(auth_session("not-connected", "u3", "tok", true, None));
+
+    let ui_state = Arc::new(StdMutex::new(EngineState::new()));
+    crate::push_command_token_to_sessions(&orchestrator, &auth, "?", &ui_state).await;
+
+    let container = rx.try_recv().expect("token update must be pushed");
+    assert_eq!(container.auth_token, "adapter-jwt");
+    assert_eq!(container.module_instance_uuid7, "adapter-instance");
+    let Some(ModulePayload::DatabaseQueryResult(r)) = container.payload else {
+        panic!("expected DatabaseQueryResult payload");
+    };
+    assert_eq!(r.query_id, crate::command_registry::COMMAND_TOKEN_QUERY);
+    assert!(r.success);
+    let blob: serde_json::Value = serde_json::from_slice(&r.result_blob).unwrap();
+    assert_eq!(blob["command_token"], "?");
+    assert!(rx.try_recv().is_err(), "only the connected session receives a push");
 }

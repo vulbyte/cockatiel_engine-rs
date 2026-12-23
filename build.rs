@@ -7,7 +7,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     //
     // We also stamp the build commit into the binary so the engine's actor id
     // (`actor_id::cockatiel_actor_id`) names the exact revision that issued a
-    // commendation/reprimand. `unknown` keeps the build alive outside a git
+    // merit/demerit. `unknown` keeps the build alive outside a git
     // checkout.
     let git = Command::new("git")
         .args(["rev-parse", "--short", "HEAD"])

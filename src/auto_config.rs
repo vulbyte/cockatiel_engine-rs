@@ -43,7 +43,7 @@ const DEFAULT_BIND_IP: &str = "127.0.0.1";
 /// auto-configuration and TUI-side registration agree on placement.
 fn config_list_key(capabilities: &str) -> &'static str {
     match capabilities {
-        "input" | "inputs" | "connection" => "inputs",
+        "input" | "inputs" | "connection" | "control" => "inputs",
         "preprocess" => "preprocessModules",
         "inprocess" => "inprocessModules",
         "postprocess" | "output" | "outputs" | "display" => "postprocessModules",
@@ -61,7 +61,7 @@ fn config_list_key(capabilities: &str) -> &'static str {
 /// `config_list_key`'s default placement.
 fn process_position_value(capabilities: &str) -> i32 {
     match capabilities {
-        "input" | "inputs" | "connection" => 4,
+        "input" | "inputs" | "connection" | "control" => 4,
         "preprocess" => 1,
         "inprocess" => 2,
         "postprocess" | "output" | "outputs" | "display" => 3,
@@ -349,6 +349,7 @@ mod tests {
         assert_eq!(process_position_value("input"), 4);
         assert_eq!(process_position_value("inputs"), 4);
         assert_eq!(process_position_value("connection"), 4);
+        assert_eq!(process_position_value("control"), 4);
         assert_eq!(process_position_value("preprocess"), 1);
         assert_eq!(process_position_value("inprocess"), 2);
         assert_eq!(process_position_value("postprocess"), 3);
@@ -427,6 +428,7 @@ mod tests {
         let state = Arc::new(Mutex::new(ConfigState {
             path,
             last_size: content.len() as u32,
+            last_modified: None,
             config,
             pin: 0,
             jwt_secret: String::new(),

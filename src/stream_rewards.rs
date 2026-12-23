@@ -133,18 +133,22 @@ impl StreamTracker {
     }
 
     /// Record a user's presence in the current stream (no-op if none is open).
-    pub fn note_attendance(&mut self, user: &str, now: i64) {
+    /// Returns `true` when this is the user's first attendance in this stream,
+    /// so callers can push the (idempotent) record to the user DB once.
+    pub fn note_attendance(&mut self, user: &str, now: i64) -> bool {
         if self.current_stream_uuid.is_none() || user.is_empty() {
-            return;
+            return false;
         }
         match self.attendance.get_mut(user) {
             Some((_, last)) => {
                 if now > *last {
                     *last = now;
                 }
+                false
             }
             None => {
                 self.attendance.insert(user.to_string(), (now, now));
+                true
             }
         }
     }
@@ -282,5 +286,16 @@ mod tests {
         let (count, combined) = t.multiplier("alice", 2_000);
         assert_eq!(count, 0);
         approx(combined, 1.0);
+    }
+
+    #[test]
+    fn note_attendance_reports_first_in_stream_only() {
+        let mut t = StreamTracker::new();
+        assert!(!t.note_attendance("alice", 1_000), "no stream open");
+        t.open_stream(1_000);
+        assert!(t.note_attendance("alice", 1_100), "first attendance");
+        assert!(!t.note_attendance("alice", 1_500), "repeat attendance");
+        assert!(t.note_attendance("bob", 1_200), "different user first");
+        assert!(!t.note_attendance("", 1_300), "empty user ignored");
     }
 }

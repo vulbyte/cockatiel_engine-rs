@@ -4,6 +4,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
+    time::SystemTime,
 };
 use uuid::Uuid;
 
@@ -15,7 +16,30 @@ pub struct Config {
     /// the file passes the 5 MB floor and reaches 95% of this target.
     #[serde(default = "default_timeline_target_mb")]
     pub timeline_database_target_mb: u32,
+    /// Hard cap (MB) for the scratch timeline DB. At 80% of this size (or after
+    /// `timeline_archive_interval_hours`, whichever is first) the scratch is
+    /// rotated into the archive. Defaults to 100 MB; operators tune it per their
+    /// chat volume.
+    #[serde(default = "default_timeline_max_mb")]
+    pub timeline_database_max_mb: u32,
+    /// Where rotated timeline data is archived: a single, merged, read-mostly
+    /// DB that grows as the scratch rotates into it. Defaults to
+    /// `./archive/cockatiel_archive.db` (relative to the engine CWD).
+    #[serde(default = "default_timeline_archive_location")]
+    pub timeline_archive_location: String,
+    /// Rotate the scratch DB into the archive at least this often (hours), even
+    /// if it has not yet reached 80% of `timeline_database_max_mb`. Defaults to
+    /// 24 (daily).
+    #[serde(default = "default_timeline_archive_interval_hours")]
+    pub timeline_archive_interval_hours: u32,
     pub port: u16,
+
+    /// Global engine-owned chat command token (default `"!"`). The engine
+    /// matches this exact prefix on ingest, normalizes module command flags to
+    /// it, and tells modules/adapters via `engine_info` and
+    /// `COCKATIEL_COMMAND_TOKEN`. Hot-reloaded on every ingest/registration.
+    #[serde(default = "default_command_token")]
+    pub command_token: String,
 
     #[serde(default)]
     pub inputs: Vec<ModuleEntry>,
@@ -108,8 +132,11 @@ pub struct Config {
     pub timeline_integrity_check_on_open: bool,
 
     /// Verify a timeline snapshot with `PRAGMA quick_check` before promoting it
-    /// over the last-known-good backup. Defaults to true: a corrupt live DB can
-    /// then never overwrite a healthy backup.
+    /// over the last-known-good backup. Defaults to false: the deep check runs
+    /// at startup only. With a grown (multi-GB) timeline DB, a per-snapshot
+    /// `quick_check` walks the whole file on every backup — doubling an already
+    /// heavy full-file copy. A corrupt live DB is still caught at startup
+    /// (`timeline_integrity_check_on_open`), which is the cheap place to do it.
     #[serde(default = "default_timeline_integrity_check_on_backup")]
     pub timeline_integrity_check_on_backup: bool,
 
@@ -179,6 +206,413 @@ pub struct Config {
     /// them when every stream ends, polling at this cadence. Defaults to 30.
     #[serde(default = "default_stream_live_check_secs")]
     pub stream_live_check_secs: u32,
+
+    /// Engine-owned metrics database location (`stats.db`). Separate from the
+    /// timeline DB so metric history can be aged out independently.
+    #[serde(default = "default_stats_location")]
+    pub stats_database_location: String,
+
+    /// How long metric samples are retained, in hours. Default 168 (7 days).
+    #[serde(default = "default_stats_retention_hours")]
+    pub stats_retention_hours: u32,
+
+    /// Seconds between the engine's own metric self-samples (RAM). Default 30.
+    #[serde(default = "default_stats_sample_secs")]
+    pub stats_sample_secs: u32,
+
+    /// Post-reply grace (milliseconds) before a chat-driven restart stops and
+    /// relaunches the module, letting a platform adapter drain its outbound
+    /// queue. Defaults to 200.
+    #[serde(default = "default_restart_grace_ms")]
+    pub restart_grace_ms: u64,
+
+    /// Seconds a chat restart waits for a graceful protocol `Shutdown` to
+    /// disconnect the module before killing its child. Defaults to 2.
+    #[serde(default = "default_restart_shutdown_timeout_secs")]
+    pub restart_shutdown_timeout_secs: u32,
+
+    /// Extra settle seconds after killing a tracked child whose socket cleanup
+    /// lags, before deciding it is still connected. Defaults to 1.
+    #[serde(default = "default_restart_child_settle_secs")]
+    pub restart_child_settle_secs: u32,
+
+    /// Seconds after a non-building relaunch before reporting that the module
+    /// exited before connecting. Defaults to 2.
+    #[serde(default = "default_restart_early_fail_settle_secs")]
+    pub restart_early_fail_settle_secs: u32,
+
+    /// Seconds a chat restart waits for a freshly launched module to connect.
+    /// Defaults to 60.
+    #[serde(default = "default_restart_direct_timeout_secs")]
+    pub restart_direct_timeout_secs: u32,
+
+    /// Seconds a chat restart waits for a freshly rebuilt module to connect.
+    /// Defaults to 600.
+    #[serde(default = "default_restart_build_timeout_secs")]
+    pub restart_build_timeout_secs: u32,
+
+    /// Seconds an in-use module restart confirmation stays valid, and the
+    /// window shown in the confirmation prompt. Defaults to 60.
+    #[serde(default = "default_restart_confirm_timeout_secs")]
+    pub restart_confirm_timeout_secs: u32,
+
+    /// Seconds a manual-restart hold keeps profile reconcile away from a module
+    /// (refreshed while waiting for a rebuild). Defaults to 120.
+    #[serde(default = "default_restart_hold_secs")]
+    pub restart_hold_secs: u32,
+
+    /// Engine-owned module profiles: named sets of modules the reconcile loop
+    /// starts/stops to match the active profile. See [`ProfilesConfig`].
+    #[serde(default)]
+    pub profiles: ProfilesConfig,
+}
+
+/// One module profile: a short display abbreviation, a display color, and the
+/// module set. Deserializes from either the legacy bare array of module names
+/// (empty abbreviation/color, filled in later) or the current object form, so
+/// older `config.json` files upgrade in place.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ProfileDef {
+    /// Short label shown in the profiles column instead of a fixed 3 letters.
+    pub abbr: String,
+    /// Display color, `#rrggbb`.
+    pub color: String,
+    pub modules: Vec<String>,
+}
+
+impl Default for ProfileDef {
+    fn default() -> Self {
+        Self { abbr: String::new(), color: String::new(), modules: Vec::new() }
+    }
+}
+
+impl<'de> Deserialize<'de> for ProfileDef {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            LegacyList(Vec<String>),
+            Def {
+                #[serde(default)]
+                abbr: String,
+                #[serde(default)]
+                color: String,
+                #[serde(default)]
+                modules: Vec<String>,
+            },
+        }
+        Ok(match Raw::deserialize(deserializer)? {
+            Raw::LegacyList(modules) => ProfileDef { abbr: String::new(), color: String::new(), modules },
+            Raw::Def { abbr, color, modules } => ProfileDef { abbr, color, modules },
+        })
+    }
+}
+
+/// Engine-owned module profiles.
+///
+/// A profile is a named set of modules. The reconcile loop runs exactly the
+/// active profile's set: modules in it that are not running are started, and
+/// modules running that are not in it are stopped (control surfaces excepted, so
+/// the operator can never lock themselves out). `not_live` and `currently_live`
+/// are reserved and auto-selected by stream liveness; `custom` holds
+/// operator-created profiles. `active` is the manual override: `"auto"` follows
+/// liveness, any other value must name a custom profile.
+#[derive(Debug, Serialize, Deserialize, Clone)]
+pub struct ProfilesConfig {
+    /// `"auto"` follows stream liveness; otherwise a custom profile name.
+    #[serde(default = "default_active_profile")]
+    pub active: String,
+    /// Whether the first-run seed from module manifests has happened. Keeps a
+    /// deliberately-cleared profile set from being re-seeded on every boot.
+    #[serde(default)]
+    pub initialized: bool,
+    #[serde(default)]
+    pub not_live: ProfileDef,
+    #[serde(default)]
+    pub currently_live: ProfileDef,
+    /// Operator-created profiles, keyed by name. `BTreeMap` keeps name order
+    /// stable so the UI and prune output are deterministic.
+    #[serde(default)]
+    pub custom: std::collections::BTreeMap<String, ProfileDef>,
+    /// One-time migration marker: adapters used to be force-run (and stripped
+    /// from profiles). Set once after re-adding them to the reserved profiles so
+    /// an operator's later removal is respected on every subsequent boot.
+    #[serde(default)]
+    pub adapters_profile_migrated: bool,
+}
+
+impl Default for ProfilesConfig {
+    fn default() -> Self {
+        Self {
+            active: default_active_profile(),
+            initialized: false,
+            not_live: ProfileDef { abbr: NOT_LIVE_ABBR.into(), color: NOT_LIVE_COLOR.into(), modules: Vec::new() },
+            currently_live: ProfileDef { abbr: CUR_LIVE_ABBR.into(), color: CUR_LIVE_COLOR.into(), modules: Vec::new() },
+            custom: std::collections::BTreeMap::new(),
+            adapters_profile_migrated: false,
+        }
+    }
+}
+
+/// Profile names the engine owns; they cannot be created, renamed or deleted.
+pub const RESERVED_PROFILES: [&str; 2] = ["not_live", "currently_live"];
+
+/// Default display styles for the reserved profiles.
+pub const NOT_LIVE_ABBR: &str = "off";
+/// Dark blue for the not-live profile.
+pub const NOT_LIVE_COLOR: &str = "#1e3a8a";
+pub const CUR_LIVE_ABBR: &str = "live";
+/// Red for the live profile.
+pub const CUR_LIVE_COLOR: &str = "#dc2626";
+/// Shipped defaults that predate the blue/red scheme; migrated on load so
+/// existing configs pick up the new colors without overriding custom choices.
+const LEGACY_NOT_LIVE_COLOR: &str = "#6b7280";
+const LEGACY_CUR_LIVE_COLOR: &str = "#22c55e";
+
+fn default_active_profile() -> String {
+    "auto".to_string()
+}
+
+/// The default abbreviation for a custom profile: the first three characters of
+/// its name (falling back to "new").
+fn default_abbr(name: &str) -> String {
+    let a: String = name.chars().take(3).collect();
+    if a.trim().is_empty() { "new".to_string() } else { a }
+}
+
+/// A random `#rrggbb` color derived from a fresh UUIDv7.
+fn random_hex_color() -> String {
+    let b = Uuid::now_v7().into_bytes();
+    format!("#{:02x}{:02x}{:02x}", b[0], b[1], b[2])
+}
+
+/// Normalize user input to `#rrggbb`: accept `#rgb`/`rgb`/`rrggbb`, expand short
+/// form, lowercase. Rejects anything non-hex.
+pub fn normalize_hex_color(input: &str) -> Result<String, String> {
+    let s = input.trim().trim_start_matches('#').to_ascii_lowercase();
+    let (r, g, b) = match s.len() {
+        3 => (
+            format!("{}{}", &s[0..1], &s[0..1]),
+            format!("{}{}", &s[1..2], &s[1..2]),
+            format!("{}{}", &s[2..3], &s[2..3]),
+        ),
+        6 => (s[0..2].to_string(), s[2..4].to_string(), s[4..6].to_string()),
+        _ => return Err(format!("invalid color '{input}' (expected #rrggbb)")),
+    };
+    if !r.chars().chain(g.chars()).chain(b.chars()).all(|c| c.is_ascii_hexdigit()) {
+        return Err(format!("invalid color '{input}' (expected #rrggbb)"));
+    }
+    Ok(format!("#{r}{g}{b}"))
+}
+
+/// Trim an abbreviation to a short, sane label (max 8 chars); empty means "use
+/// the default for this profile".
+pub fn sanitize_abbr(input: &str) -> String {
+    input.trim().chars().take(8).collect()
+}
+
+impl ProfilesConfig {
+    pub fn is_reserved(name: &str) -> bool {
+        RESERVED_PROFILES.contains(&name)
+    }
+
+    /// Every profile name in display order: reserved first, then custom.
+    pub fn names(&self) -> Vec<String> {
+        let mut v: Vec<String> = RESERVED_PROFILES.iter().map(|s| s.to_string()).collect();
+        v.extend(self.custom.keys().cloned());
+        v
+    }
+
+    /// The full definition for `name`, or `None` when it does not exist.
+    pub fn def(&self, name: &str) -> Option<&ProfileDef> {
+        match name {
+            "not_live" => Some(&self.not_live),
+            "currently_live" => Some(&self.currently_live),
+            other => self.custom.get(other),
+        }
+    }
+
+    /// Mutable definition for `name` (reserved or custom).
+    pub fn def_mut(&mut self, name: &str) -> Option<&mut ProfileDef> {
+        match name {
+            "not_live" => Some(&mut self.not_live),
+            "currently_live" => Some(&mut self.currently_live),
+            other => self.custom.get_mut(other),
+        }
+    }
+
+    /// The module list for `name`, or `None` when it does not exist.
+    pub fn modules(&self, name: &str) -> Option<&[String]> {
+        self.def(name).map(|d| d.modules.as_slice())
+    }
+
+    /// The effective active profile: the manual override when it still exists,
+    /// otherwise the liveness-derived reserved profile.
+    pub fn active_name(&self, any_live: bool) -> String {
+        if self.active != "auto" && self.custom.contains_key(&self.active) {
+            return self.active.clone();
+        }
+        if any_live {
+            "currently_live".to_string()
+        } else {
+            "not_live".to_string()
+        }
+    }
+
+    /// The set of module names that should be running under the active profile.
+    pub fn desired_modules(&self, any_live: bool) -> std::collections::HashSet<String> {
+        let name = self.active_name(any_live);
+        self.modules(&name)
+            .map(|m| m.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Every profile that contains `module`, in display order.
+    pub fn containing(&self, module: &str) -> Vec<String> {
+        self.names()
+            .into_iter()
+            .filter(|n| {
+                self.modules(n)
+                    .map(|m| m.iter().any(|x| x == module))
+                    .unwrap_or(false)
+            })
+            .collect()
+    }
+
+    /// Fill any missing display style: reserved profiles get their fixed
+    /// `off`/`live` defaults, custom profiles get a name-derived abbreviation and
+    /// a random color. Returns whether anything changed.
+    pub fn normalize_styles(&mut self) -> bool {
+        let mut changed = false;
+        let mut fill = |def: &mut ProfileDef, abbr: &str, color: &str| {
+            if def.abbr.trim().is_empty() {
+                def.abbr = abbr.to_string();
+                changed = true;
+            }
+            if def.color.trim().is_empty() {
+                def.color = color.to_string();
+                changed = true;
+            }
+        };
+        fill(&mut self.not_live, NOT_LIVE_ABBR, NOT_LIVE_COLOR);
+        fill(&mut self.currently_live, CUR_LIVE_ABBR, CUR_LIVE_COLOR);
+        // Migrate the older gray/green defaults to the current blue/red scheme.
+        // A color the operator changed to anything else is left untouched.
+        if self.not_live.color.eq_ignore_ascii_case(LEGACY_NOT_LIVE_COLOR) {
+            self.not_live.color = NOT_LIVE_COLOR.to_string();
+            changed = true;
+        }
+        if self.currently_live.color.eq_ignore_ascii_case(LEGACY_CUR_LIVE_COLOR) {
+            self.currently_live.color = CUR_LIVE_COLOR.to_string();
+            changed = true;
+        }
+        for (name, def) in self.custom.iter_mut() {
+            if def.abbr.trim().is_empty() {
+                def.abbr = default_abbr(name);
+                changed = true;
+            }
+            if def.color.trim().is_empty() {
+                def.color = random_hex_color();
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    /// One-time: re-add adapters to the reserved profiles (they used to be
+    /// force-run and stripped out). Runs once, then the operator's edits win.
+    pub fn restore_adapters_once(
+        &mut self,
+        adapters: &std::collections::HashSet<String>,
+    ) -> bool {
+        if self.adapters_profile_migrated {
+            return false;
+        }
+        self.adapters_profile_migrated = true;
+        if adapters.is_empty() {
+            return true;
+        }
+        for list in [&mut self.not_live.modules, &mut self.currently_live.modules] {
+            for a in adapters {
+                if !list.contains(a) {
+                    list.push(a.clone());
+                }
+            }
+            list.sort();
+            list.dedup();
+        }
+        true
+    }
+
+    /// Remove any module name not in `known` from every profile. Returns
+    /// whether anything changed (so the caller only persists on real edits).
+    pub fn prune_unknown(&mut self, known: &std::collections::HashSet<String>) -> bool {
+        let mut changed = false;
+        let mut keep = |v: &mut Vec<String>| {
+            let before = v.len();
+            v.retain(|n| known.contains(n));
+            changed |= v.len() != before;
+        };
+        keep(&mut self.not_live.modules);
+        keep(&mut self.currently_live.modules);
+        for def in self.custom.values_mut() {
+            keep(&mut def.modules);
+        }
+        changed
+    }
+
+    /// Remove the given module names (adapters) from every profile. Adapters
+    /// always run and are never part of a profile's start/stop set. Returns
+    /// whether anything changed.
+    pub fn exclude_modules(&mut self, excluded: &std::collections::HashSet<String>) -> bool {
+        let mut changed = false;
+        let mut keep = |v: &mut Vec<String>| {
+            let before = v.len();
+            v.retain(|n| !excluded.contains(n));
+            changed |= v.len() != before;
+        };
+        keep(&mut self.not_live.modules);
+        keep(&mut self.currently_live.modules);
+        for def in self.custom.values_mut() {
+            keep(&mut def.modules);
+        }
+        changed
+    }
+
+    /// First-run seed from module manifests: `not_live` is the always-on set
+    /// (`autostart && !live_only`); `currently_live` is that set plus every
+    /// `live_only` module (the full set that should run while live). No-op once
+    /// `initialized`. Returns whether it seeded.
+    pub fn seed_if_needed(&mut self, modules: &[(String, bool, bool)]) -> bool {
+        if self.initialized {
+            return false;
+        }
+        let mut always_on: Vec<String> = Vec::new();
+        let mut live_only: Vec<String> = Vec::new();
+        for (name, autostart, lo) in modules {
+            if *lo {
+                live_only.push(name.clone());
+            } else if *autostart {
+                always_on.push(name.clone());
+            }
+        }
+        always_on.sort();
+        live_only.sort();
+        self.not_live.modules = always_on.clone();
+        let mut live = always_on;
+        live.extend(live_only);
+        live.sort();
+        live.dedup();
+        self.currently_live.modules = live;
+        if self.active != "auto" && !self.custom.contains_key(&self.active) {
+            self.active = default_active_profile();
+        }
+        self.initialized = true;
+        true
+    }
 }
 
 fn default_probe_interval_secs() -> u32 {
@@ -187,6 +621,18 @@ fn default_probe_interval_secs() -> u32 {
 
 fn default_timeline_target_mb() -> u32 {
     50
+}
+
+fn default_timeline_max_mb() -> u32 {
+    100
+}
+
+fn default_timeline_archive_location() -> String {
+    "./archive/cockatiel_archive.db".to_string()
+}
+
+fn default_timeline_archive_interval_hours() -> u32 {
+    24
 }
 
 fn default_probe_response_secs() -> u32 {
@@ -294,6 +740,66 @@ fn default_stream_live_check_secs() -> u32 {
     30
 }
 
+fn default_stats_location() -> String {
+    "./stats.db".to_string()
+}
+
+fn default_stats_retention_hours() -> u32 {
+    168
+}
+
+fn default_stats_sample_secs() -> u32 {
+    30
+}
+
+fn default_restart_grace_ms() -> u64 {
+    200
+}
+
+fn default_restart_shutdown_timeout_secs() -> u32 {
+    2
+}
+
+fn default_restart_child_settle_secs() -> u32 {
+    1
+}
+
+fn default_restart_early_fail_settle_secs() -> u32 {
+    2
+}
+
+fn default_restart_direct_timeout_secs() -> u32 {
+    60
+}
+
+fn default_restart_build_timeout_secs() -> u32 {
+    600
+}
+
+fn default_restart_confirm_timeout_secs() -> u32 {
+    60
+}
+
+fn default_restart_hold_secs() -> u32 {
+    120
+}
+
+fn default_command_token() -> String {
+    "!".to_string()
+}
+
+/// Keep a configured command token verbatim when it is a non-empty string with
+/// no whitespace or control characters; otherwise fall back to `"!"`.
+/// Non-ASCII is allowed (unofficial support) — validation is about token
+/// boundaries, not encoding.
+pub fn normalize_command_token(token: &str) -> String {
+    if !token.is_empty() && !token.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        token.to_string()
+    } else {
+        default_command_token()
+    }
+}
+
 /// Should the engine boot with the message pipeline held?
 ///
 /// Paused is the default, and it is the safe direction to be wrong in: a
@@ -328,6 +834,10 @@ pub fn resolve_start_paused(config: &Config, env_value: Option<&str>) -> bool {
 pub struct ConfigState {
     pub path: PathBuf,
     pub last_size: u32,
+    /// File mtime alongside the size; an edit that keeps the byte length can
+    /// still change the content, and the mtime catches that without reading on
+    /// every message.
+    pub last_modified: Option<SystemTime>,
     pub config: Config,
     /// Connection PIN (secret) — lives in `.env`, not config.json.
     pub pin: u32,
@@ -506,7 +1016,7 @@ pub fn backfill_config_defaults(state: &Arc<Mutex<ConfigState>>) {
     };
 
     let mut changed = false;
-    let defaults: [(&str, serde_json::Value); 18] = [
+    let defaults: [(&str, serde_json::Value); 21] = [
         (
             "max_message_bytes",
             serde_json::json!(default_max_message_bytes()),
@@ -576,12 +1086,104 @@ pub fn backfill_config_defaults(state: &Arc<Mutex<ConfigState>>) {
             "donation_score_basis",
             serde_json::json!(default_donation_score_basis()),
         ),
+        (
+            "timeline_database_max_mb",
+            serde_json::json!(default_timeline_max_mb()),
+        ),
+        (
+            "timeline_archive_location",
+            serde_json::json!(default_timeline_archive_location()),
+        ),
+        (
+            "timeline_archive_interval_hours",
+            serde_json::json!(default_timeline_archive_interval_hours()),
+        ),
     ];
     for (key, value) in defaults {
         if obj.get(key).is_none() {
             obj.insert(key.to_string(), value);
             changed = true;
         }
+    }
+
+    // Engine-owned stats.db settings (added with the metrics feature).
+    for (key, value) in [
+        ("stats_database_location", serde_json::json!(default_stats_location())),
+        ("stats_retention_hours", serde_json::json!(default_stats_retention_hours())),
+        ("stats_sample_secs", serde_json::json!(default_stats_sample_secs())),
+    ] {
+        if obj.get(key).is_none() {
+            obj.insert(key.to_string(), value);
+            changed = true;
+        }
+    }
+
+    // Chat-driven restart timings.
+    for (key, value) in [
+        (
+            "restart_grace_ms",
+            serde_json::json!(default_restart_grace_ms()),
+        ),
+        (
+            "restart_shutdown_timeout_secs",
+            serde_json::json!(default_restart_shutdown_timeout_secs()),
+        ),
+        (
+            "restart_child_settle_secs",
+            serde_json::json!(default_restart_child_settle_secs()),
+        ),
+        (
+            "restart_early_fail_settle_secs",
+            serde_json::json!(default_restart_early_fail_settle_secs()),
+        ),
+        (
+            "restart_direct_timeout_secs",
+            serde_json::json!(default_restart_direct_timeout_secs()),
+        ),
+        (
+            "restart_build_timeout_secs",
+            serde_json::json!(default_restart_build_timeout_secs()),
+        ),
+        (
+            "restart_confirm_timeout_secs",
+            serde_json::json!(default_restart_confirm_timeout_secs()),
+        ),
+        (
+            "restart_hold_secs",
+            serde_json::json!(default_restart_hold_secs()),
+        ),
+    ] {
+        if obj.get(key).is_none() {
+            obj.insert(key.to_string(), value);
+            changed = true;
+        }
+    }
+
+    // Global chat command token.
+    if obj.get("command_token").is_none() {
+        obj.insert(
+            "command_token".to_string(),
+            serde_json::json!(default_command_token()),
+        );
+        changed = true;
+    }
+
+    // Engine-owned module profiles. Missing on configs that predate the feature;
+    // `initialized: false` lets the reconcile loop seed the reserved profiles
+    // from the module manifests on first run.
+    if obj.get("profiles").is_none() {
+        obj.insert(
+            "profiles".to_string(),
+            serde_json::json!({
+                "active": "auto",
+                "initialized": false,
+                "not_live": {"abbr": "off", "color": "#1e3a8a", "modules": []},
+                "currently_live": {"abbr": "live", "color": "#dc2626", "modules": []},
+                "custom": {},
+                "adapters_profile_migrated": false,
+            }),
+        );
+        changed = true;
     }
 
     // Migrate the legacy in-folder backup default (`./cockatiel_backup.db`,
@@ -596,6 +1198,33 @@ pub fn backfill_config_defaults(state: &Arc<Mutex<ConfigState>>) {
         obj.insert(
             "timeline_database_backup_location".to_string(),
             serde_json::json!(home),
+        );
+        changed = true;
+    }
+
+    // Migrate the pre-fix backup cadence. The original defaults backed up every
+    // 300s AND ran a full-file `quick_check` on every snapshot; with a grown
+    // (multi-GB) timeline DB that is severe write amplification (a full copy +
+    // a full page walk every five minutes). The new defaults are hourly and no
+    // per-snapshot check (the deep check still runs once at startup). Only the
+    // unchanged OLD defaults are migrated — a value the operator deliberately
+    // set is left alone, and once migrated the new value is not touched again.
+    if let Some(interval) = migrated_backup_interval(
+        obj.get("timeline_backup_interval_secs").and_then(|v| v.as_u64()),
+    ) {
+        obj.insert(
+            "timeline_backup_interval_secs".to_string(),
+            serde_json::json!(interval),
+        );
+        changed = true;
+    }
+    if migrated_backup_integrity_check(
+        obj.get("timeline_integrity_check_on_backup")
+            .and_then(|v| v.as_bool()),
+    ) {
+        obj.insert(
+            "timeline_integrity_check_on_backup".to_string(),
+            serde_json::json!(false),
         );
         changed = true;
     }
@@ -647,6 +1276,26 @@ fn migrated_backup_path(current: Option<&str>) -> Option<String> {
     needs_migration.then(|| default_timeline_backup_path().to_string_lossy().to_string())
 }
 
+/// The pre-fix backup interval (seconds). Every five minutes re-copied the whole
+/// timeline DB — with a grown file that is severe write amplification. The new
+/// default is hourly.
+const LEGACY_BACKUP_INTERVAL_SECS: u64 = 300;
+
+/// Migrate the backup interval from the old 300s default to the new 3600s
+/// default, or `None` when the current value is anything else (already migrated,
+/// missing, or an explicit operator choice). Pure so the rule is pinned by a test.
+pub(crate) fn migrated_backup_interval(current: Option<u64>) -> Option<u64> {
+    (current == Some(LEGACY_BACKUP_INTERVAL_SECS)).then_some(default_timeline_backup_interval_secs() as u64)
+}
+
+/// Whether a per-snapshot `quick_check` setting still carries the old default of
+/// `true` and should migrate to the new `false` default. A missing value (which
+/// serde already resolves to `false`) or an explicit `false` needs no migration.
+/// Pure so the rule is pinned by a test.
+pub(crate) fn migrated_backup_integrity_check(current: Option<bool>) -> bool {
+    current == Some(true)
+}
+
 /// The timeline backup location to actually USE at runtime: the configured
 /// value, unless it is the legacy in-folder default or empty, in which case the
 /// home-directory default. This is the same rule [`backfill_config_defaults`]
@@ -658,10 +1307,14 @@ pub fn effective_timeline_backup_location(configured: &str) -> String {
 
 /// The `config.json` template. `__TIMELINE_BACKUP__` is replaced with the
 /// resolved default timeline backup path at creation time.
-const CONFIG_TEMPLATE: &str = r#"{
+const CONFIG_TEMPLATE: &str = r##"{
     "timeline_database_location": "./cockatiel_data.db",
     "timeline_database_backup_location": "__TIMELINE_BACKUP__",
+    "timeline_database_max_mb": 100,
+    "timeline_archive_location": "./archive/cockatiel_archive.db",
+    "timeline_archive_interval_hours": 24,
     "port": 9734,
+    "command_token": "!",
     "inputs": [],
     "preprocessModules": [],
     "inprocessModules": [],
@@ -689,11 +1342,35 @@ const CONFIG_TEMPLATE: &str = r#"{
     "currency_rates_path": "currency_rates.json",
     "currency_rates_url": "https://api.frankfurter.app/latest?from=USD&to=EUR,CNY,JPY,GBP,INR,AUD,CAD,BRL,MXN",
     "currency_rates_refresh_secs": 86400,
-    "donation_score_basis": "ppp"
-}"#;
+    "donation_score_basis": "ppp",
+    "stats_database_location": "./stats.db",
+    "stats_retention_hours": 168,
+    "stats_sample_secs": 30,
+    "restart_grace_ms": 200,
+    "restart_shutdown_timeout_secs": 2,
+    "restart_child_settle_secs": 1,
+    "restart_early_fail_settle_secs": 2,
+    "restart_direct_timeout_secs": 60,
+    "restart_build_timeout_secs": 600,
+    "restart_confirm_timeout_secs": 60,
+    "restart_hold_secs": 120,
+    "profiles": {
+        "active": "auto",
+        "initialized": false,
+        "not_live": {"abbr": "off", "color": "#1e3a8a", "modules": []},
+        "currently_live": {"abbr": "live", "color": "#dc2626", "modules": []},
+        "custom": {},
+        "adapters_profile_migrated": false
+    }
+}"##;
 
 pub fn create_config(directory: PathBuf) -> Result<String, String> {
-    let target = directory.join("config.json");
+    let dev = dev_mode();
+    let base = directory.join("config.json");
+    if dev {
+        reset_dev_config(&base);
+    }
+    let target = if dev { dev_sibling(&base, "dev-") } else { base.clone() };
 
     // Never overwrite an existing config — regenerating would rotate the
     // engine's settings and invalidate module ordering.
@@ -713,7 +1390,60 @@ pub fn create_config(directory: PathBuf) -> Result<String, String> {
 
     fs::write(&target, &config).map_err(|e| e.to_string())?;
 
+    // In dev, also record the factory default once so the next dev start resets
+    // to it.
+    if dev {
+        let def = dev_sibling(&base, "default-");
+        if !def.exists() {
+            let _ = fs::write(&def, &config);
+        }
+    }
+
     Ok(config)
+}
+
+/// Whether `COCKATIEL_NOCLEAR` is truthy (dev resets suppressed).
+fn dev_noclear() -> bool {
+    matches!(std::env::var("COCKATIEL_NOCLEAR"), Ok(v) if {
+        let v = v.trim().to_ascii_lowercase();
+        !(v.is_empty() || v == "0" || v == "false" || v == "no")
+    })
+}
+
+/// Whether dev mode is active (`COCKATIEL_DEV` truthy). Inlined here because the
+/// engine does not depend on `cockatiel-client`.
+fn dev_mode() -> bool {
+    match std::env::var("COCKATIEL_DEV") {
+        Ok(v) => {
+            let v = v.trim().to_ascii_lowercase();
+            !(v.is_empty() || v == "0" || v == "false" || v == "no")
+        }
+        Err(_) => false,
+    }
+}
+
+/// `config.json` -> `dev-config.json` / `default-config.json` (same directory).
+fn dev_sibling(base: &std::path::Path, prefix: &str) -> PathBuf {
+    let name = base
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    base.with_file_name(format!("{prefix}{name}"))
+}
+
+/// In dev, reset `dev-config.json` from `default-config.json` (copy), or remove
+/// it so the template regenerates. No-op outside dev or when `--noclear` is set.
+fn reset_dev_config(base_config: &std::path::Path) {
+    if !dev_mode() || dev_noclear() {
+        return;
+    }
+    let dev = dev_sibling(base_config, "dev-");
+    let def = dev_sibling(base_config, "default-");
+    if def.exists() {
+        let _ = fs::copy(&def, &dev);
+    } else if dev.exists() {
+        let _ = fs::remove_file(&dev);
+    }
 }
 
 pub fn get_file(path: impl Into<PathBuf>) -> Result<String, std::io::Error> {
@@ -768,12 +1498,14 @@ pub fn get_config(state: &Arc<Mutex<ConfigState>>) -> Config {
 
     if let Ok(metadata) = fs::metadata(&state.path) {
         let size = metadata.len() as u32;
+        let modified = metadata.modified().ok();
 
-        if size != state.last_size {
+        if size != state.last_size || modified != state.last_modified {
             if let Ok(content) = fs::read_to_string(&state.path) {
                 if let Ok(config) = serde_json::from_str(&content) {
                     state.config = config;
                     state.last_size = size;
+                    state.last_modified = modified;
                 }
             }
         }
@@ -783,23 +1515,31 @@ pub fn get_config(state: &Arc<Mutex<ConfigState>>) -> Config {
 }
 
 /// Force `get_config` to re-read the file on its next call, bypassing the
-/// size gate.
+/// size/mtime gate.
 ///
-/// The size gate exists so the message hot path never pays a file read when
-/// nothing changed — but a rewrite that happens to land on the SAME byte
-/// length is invisible to it. The config-poll task rewrites ordering lists at
-/// runtime (the TUI's Shift+up/down stage moves), and a same-size reorder must
-/// not be silently ignored, so the poll calls this before reading.
+/// The gate exists so the message hot path never pays a file read when nothing
+/// changed; this remains the explicit override for callers that know an
+/// external rewrite happened even when the filesystem timestamps are coarse.
 pub fn refresh_config(state: &Arc<Mutex<ConfigState>>) {
     let mut state = state.lock().unwrap();
     state.last_size = u32::MAX;
+    state.last_modified = None;
 }
 
 pub async fn verify_config() -> Result<(String, PathBuf), Box<dyn std::error::Error>> {
-    for path in ["../config.json"] {
-        if let Ok(content) = get_file(path) {
-            return Ok((content, PathBuf::from(path)));
-        }
+    let dev = dev_mode();
+    // In dev, reset the dev config from the factory default before reading it.
+    let parent_base = PathBuf::from("../config.json");
+    if dev {
+        reset_dev_config(&parent_base);
+    }
+    let parent_path = if dev {
+        dev_sibling(&parent_base, "dev-")
+    } else {
+        parent_base
+    };
+    if let Ok(content) = get_file(parent_path.clone()) {
+        return Ok((content, parent_path));
     }
 
     let current = env::current_dir()?;
@@ -812,7 +1552,12 @@ pub async fn verify_config() -> Result<(String, PathBuf), Box<dyn std::error::Er
 
     let content = create_config(target.clone())?;
 
-    Ok((content, target.join("config.json")))
+    let file = if dev {
+        dev_sibling(&target.join("config.json"), "dev-")
+    } else {
+        target.join("config.json")
+    };
+    Ok((content, file))
 }
 
 pub fn update_config<F>(state: &Arc<Mutex<ConfigState>>, update: F)
@@ -841,6 +1586,7 @@ where
         if write_atomic(&state.path, &serialized).is_ok() {
             if let Ok(metadata) = fs::metadata(&state.path) {
                 state.last_size = metadata.len() as u32;
+                state.last_modified = metadata.modified().ok();
             }
         }
     }
@@ -974,5 +1720,193 @@ mod backup_path_tests {
         // A second call must not overwrite the existing file.
         assert_eq!(create_config(dir.clone()).unwrap(), content);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod profile_tests {
+    use super::*;
+
+    fn def(modules: &[&str]) -> ProfileDef {
+        ProfileDef {
+            abbr: String::new(),
+            color: String::new(),
+            modules: modules.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn seed_modules() -> Vec<(String, bool, bool)> {
+        vec![
+            ("always".to_string(), true, false),
+            ("live".to_string(), false, true),
+            ("off".to_string(), false, false),
+            ("live-always".to_string(), true, true),
+        ]
+    }
+
+    #[test]
+    fn seed_splits_always_on_and_live_only() {
+        let mut p = ProfilesConfig::default();
+        assert!(p.seed_if_needed(&seed_modules()));
+        // Always-on: autostart && !live_only.
+        assert_eq!(p.not_live.modules, vec!["always".to_string()]);
+        // Live set: always-on plus every live_only (sorted, deduped).
+        assert_eq!(
+            p.currently_live.modules,
+            vec![
+                "always".to_string(),
+                "live".to_string(),
+                "live-always".to_string()
+            ]
+        );
+        assert!(p.initialized);
+        // A second seed is a no-op (an operator-cleared set stays cleared).
+        let mut empty = ProfilesConfig {
+            initialized: true,
+            ..ProfilesConfig::default()
+        };
+        assert!(!empty.seed_if_needed(&seed_modules()));
+        assert!(empty.not_live.modules.is_empty());
+    }
+
+    #[test]
+    fn active_name_follows_liveness_unless_custom_override() {
+        let mut p = ProfilesConfig {
+            currently_live: def(&["a"]),
+            not_live: def(&["b"]),
+            ..ProfilesConfig::default()
+        };
+        assert_eq!(p.active_name(false), "not_live");
+        assert_eq!(p.active_name(true), "currently_live");
+        // A custom override wins, regardless of liveness.
+        p.custom.insert("gaming".to_string(), def(&["c"]));
+        p.active = "gaming".to_string();
+        assert_eq!(p.active_name(false), "gaming");
+        assert_eq!(p.active_name(true), "gaming");
+        // A dangling override falls back to liveness.
+        p.active = "missing".to_string();
+        assert_eq!(p.active_name(true), "currently_live");
+    }
+
+    #[test]
+    fn desired_modules_are_the_active_profiles_set() {
+        let p = ProfilesConfig {
+            not_live: def(&["b"]),
+            currently_live: def(&["a", "b"]),
+            ..ProfilesConfig::default()
+        };
+        assert!(p.desired_modules(false).contains("b"));
+        assert!(!p.desired_modules(false).contains("a"));
+        assert!(p.desired_modules(true).contains("a"));
+    }
+
+    #[test]
+    fn prune_unknown_drops_every_where_and_reports_change() {
+        let mut p = ProfilesConfig {
+            not_live: def(&["keep", "gone"]),
+            currently_live: def(&["gone"]),
+            ..ProfilesConfig::default()
+        };
+        p.custom.insert("x".to_string(), def(&["gone"]));
+        let known: std::collections::HashSet<String> =
+            ["keep".to_string()].into_iter().collect();
+        assert!(p.prune_unknown(&known));
+        assert_eq!(p.not_live.modules, vec!["keep".to_string()]);
+        assert!(p.currently_live.modules.is_empty());
+        assert!(p.custom.get("x").unwrap().modules.is_empty());
+        // Nothing left to prune.
+        assert!(!p.prune_unknown(&known));
+    }
+
+    #[test]
+    fn containing_lists_profiles_in_display_order() {
+        let mut p = ProfilesConfig {
+            not_live: def(&["m"]),
+            currently_live: def(&["m"]),
+            ..ProfilesConfig::default()
+        };
+        p.custom.insert("c".to_string(), def(&["m"]));
+        assert_eq!(
+            p.containing("m"),
+            vec!["not_live".to_string(), "currently_live".to_string(), "c".to_string()]
+        );
+    }
+
+    #[test]
+    fn normalize_styles_fills_reserved_defaults_and_custom_style() {
+        let mut p = ProfilesConfig::default();
+        p.not_live.abbr.clear();
+        p.not_live.color.clear();
+        p.currently_live.abbr.clear();
+        p.currently_live.color.clear();
+        p.custom.insert("gaming".to_string(), def(&["m"]));
+        assert!(p.normalize_styles());
+        assert_eq!(p.not_live.abbr, NOT_LIVE_ABBR);
+        assert_eq!(p.currently_live.abbr, CUR_LIVE_ABBR);
+        assert_eq!(p.not_live.color, NOT_LIVE_COLOR);
+        let g = p.custom.get("gaming").unwrap();
+        assert_eq!(g.abbr, "gam");
+        assert!(g.color.starts_with('#') && g.color.len() == 7);
+        // Idempotent once filled.
+        assert!(!p.normalize_styles());
+    }
+
+    #[test]
+    fn legacy_array_profiles_upgrade() {
+        // Old configs stored profiles as bare arrays; ProfileDef accepts both.
+        let mut p: ProfilesConfig = serde_json::from_str(
+            r#"{"active":"auto","initialized":true,"not_live":["a"],"currently_live":["a","b"],"custom":{}}"#,
+        )
+        .unwrap();
+        assert_eq!(p.not_live.modules, vec!["a".to_string()]);
+        assert!(p.not_live.abbr.is_empty());
+        // normalize_styles fills the reserved defaults.
+        assert!(p.normalize_styles());
+        assert_eq!(p.not_live.abbr, NOT_LIVE_ABBR);
+        assert_eq!(p.currently_live.abbr, CUR_LIVE_ABBR);
+        assert_eq!(p.not_live.color, NOT_LIVE_COLOR);
+        // Object form round-trips.
+        let o: ProfileDef =
+            serde_json::from_str(r##"{"abbr":"off","color":"#112233","modules":["z"]}"##).unwrap();
+        assert_eq!(o.abbr, "off");
+        assert_eq!(o.color, "#112233");
+    }
+
+    #[test]
+    fn legacy_default_colors_migrate() {
+        let mut p = ProfilesConfig::default();
+        p.not_live.color = "#6b7280".to_string();
+        p.currently_live.color = "#22c55e".to_string();
+        assert!(p.normalize_styles());
+        assert_eq!(p.not_live.color, NOT_LIVE_COLOR);
+        assert_eq!(p.currently_live.color, CUR_LIVE_COLOR);
+        // An explicit non-default color is preserved.
+        p.not_live.color = "#123456".to_string();
+        p.normalize_styles();
+        assert_eq!(p.not_live.color, "#123456");
+    }
+
+    #[test]
+    fn exclude_modules_strips_adapters_everywhere() {
+        let mut p = ProfilesConfig::default();
+        p.not_live.modules = vec!["twitch-adapter".to_string(), "roll".to_string()];
+        p.currently_live.modules = vec!["twitch-adapter".to_string()];
+        p.custom
+            .insert("g".to_string(), def(&["twitch-adapter", "clip"]));
+        let ex: std::collections::HashSet<String> =
+            ["twitch-adapter".to_string()].into_iter().collect();
+        assert!(p.exclude_modules(&ex));
+        assert_eq!(p.not_live.modules, vec!["roll".to_string()]);
+        assert!(p.currently_live.modules.is_empty());
+        assert_eq!(p.custom.get("g").unwrap().modules, vec!["clip".to_string()]);
+        assert!(!p.exclude_modules(&ex), "idempotent");
+    }
+
+    #[test]
+    fn hex_color_normalizes() {
+        assert_eq!(normalize_hex_color("#ABCDEF").unwrap(), "#abcdef");
+        assert_eq!(normalize_hex_color("abc").unwrap(), "#aabbcc");
+        assert!(normalize_hex_color("nope").is_err());
+        assert!(normalize_hex_color("#12345").is_err());
     }
 }
