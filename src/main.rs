@@ -4246,6 +4246,7 @@ where
                 cockatiel_protobuf::ConnectionRequestReturn {
                     new_port: 0,
                     module_instance_uuid7: assigned_uuid.clone(),
+                    ..Default::default()
                 },
             )),
         };
@@ -4284,6 +4285,7 @@ where
                     cockatiel_protobuf::ConnectionRequestReturn {
                         new_port: 0,
                         module_instance_uuid7: String::new(),
+                        ..Default::default()
                     },
                 )),
             };
@@ -4313,6 +4315,7 @@ where
                     cockatiel_protobuf::ConnectionRequestReturn {
                         new_port: 0,
                         module_instance_uuid7: String::new(),
+                        ..Default::default()
                     },
                 )),
             };
@@ -4358,6 +4361,7 @@ where
                     cockatiel_protobuf::ConnectionRequestReturn {
                         new_port: 0,
                         module_instance_uuid7: String::new(),
+                        ..Default::default()
                     },
                 )),
             };
@@ -4518,6 +4522,7 @@ where
                     cockatiel_protobuf::ConnectionRequestReturn {
                         new_port: 0,
                         module_instance_uuid7: String::new(),
+                        ..Default::default()
                     },
                 )),
             };
@@ -4641,6 +4646,7 @@ where
                 cockatiel_protobuf::ConnectionRequestReturn {
                     new_port: 0,
                     module_instance_uuid7: assigned_uuid.clone(),
+                    ..Default::default()
                 },
             )),
         };
