@@ -101,3 +101,153 @@ fn load_key(path: &Path) -> Result<PrivateKeyDer<'static>, String> {
         .map_err(|e| format!("parse key {}: {}", path.display(), e))?
         .ok_or_else(|| format!("no private key in {}", path.display()))
 }
+
+/// SHA-256 hex fingerprint of a DER certificate (lowercase, no separators).
+/// This is the identity pasted into the peer's `.env` allowlist.
+pub fn fingerprint_der(cert: &CertificateDer<'_>) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(cert.as_ref());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{:02x}", b);
+    }
+    out
+}
+
+/// Normalize a user-pasted SHA-256 fingerprint (`sha256:AB:CD...` → `abcd...`).
+pub fn normalize_fingerprint(raw: &str) -> Option<String> {
+    let mut s = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = s.strip_prefix("sha256:") {
+        s = rest.trim().to_string();
+    }
+    let cleaned: String = s
+        .chars()
+        .filter(|c| !matches!(c, ':' | ' ' | '\t' | '\n' | '\r'))
+        .collect();
+    if cleaned.len() == 64 && cleaned.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+/// Parse `COCKATIEL_NODE_FINGERPRINTS`: comma/whitespace/newline separated
+/// SHA-256 fingerprints (invalid entries are ignored).
+pub fn parse_fingerprint_list(raw: &str) -> Vec<String> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .filter_map(normalize_fingerprint)
+        .collect()
+}
+
+/// A node-link TLS acceptor that REQUIRES a client certificate. The cert's
+/// SHA-256 fingerprint is checked against the engine's allowlist by the node
+/// listener before any protocol frame is processed.
+pub fn build_node_tls_acceptor() -> Result<TlsAcceptor, String> {
+    use tokio_rustls::rustls::client::danger::HandshakeSignatureValid;
+    use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
+    use tokio_rustls::rustls::pki_types::UnixTime;
+    use tokio_rustls::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
+    use tokio_rustls::rustls::{
+        DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme,
+    };
+
+    #[derive(Debug)]
+    struct RequireClientCert;
+
+    impl ClientCertVerifier for RequireClientCert {
+        fn root_hint_subjects(&self) -> &[DistinguishedName] {
+            &[]
+        }
+
+        fn verify_client_cert(
+            &self,
+            _end_entity: &CertificateDer<'_>,
+            _intermediates: &[CertificateDer<'_>],
+            _now: UnixTime,
+        ) -> Result<ClientCertVerified, TlsError> {
+            // Chain validation is intentionally not PKI-based: self-signed
+            // node certs are authenticated by exact SHA-256 fingerprint in the
+            // listener. Signature verification below still proves possession
+            // of the certificate's private key.
+            Ok(ClientCertVerified::assertion())
+        }
+
+        fn verify_tls12_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, TlsError> {
+            tokio_rustls::rustls::crypto::verify_tls12_signature(
+                message,
+                cert,
+                dss,
+                &default_provider().signature_verification_algorithms,
+            )
+        }
+
+        fn verify_tls13_signature(
+            &self,
+            message: &[u8],
+            cert: &CertificateDer<'_>,
+            dss: &DigitallySignedStruct,
+        ) -> Result<HandshakeSignatureValid, TlsError> {
+            tokio_rustls::rustls::crypto::verify_tls13_signature(
+                message,
+                cert,
+                dss,
+                &default_provider().signature_verification_algorithms,
+            )
+        }
+
+        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+            default_provider()
+                .signature_verification_algorithms
+                .supported_schemes()
+        }
+    }
+
+    let (cert_der, key_der) = ensure_cert()?;
+    let provider = std::sync::Arc::new(default_provider());
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to build TLS server config: {}", e))?
+        .with_client_cert_verifier(std::sync::Arc::new(RequireClientCert))
+        .with_single_cert(vec![cert_der], key_der)
+        .map_err(|e| format!("failed to build TLS server config: {}", e))?;
+    Ok(TlsAcceptor::from(std::sync::Arc::new(config)))
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+
+    #[test]
+    fn parses_pasted_fingerprints() {
+        let hex = "AB".repeat(32);
+        assert_eq!(
+            normalize_fingerprint(&format!("sha256:{}", hex.to_lowercase())),
+            Some(hex.to_lowercase())
+        );
+        assert_eq!(
+            normalize_fingerprint(&format!("SHA256:{}", hex)),
+            Some(hex.to_lowercase())
+        );
+        let colon = hex
+            .as_bytes()
+            .chunks(2)
+            .map(|c| std::str::from_utf8(c).unwrap())
+            .collect::<Vec<_>>()
+            .join(":");
+        assert_eq!(normalize_fingerprint(&colon), Some(hex.to_lowercase()));
+        assert_eq!(normalize_fingerprint("not-a-fingerprint"), None);
+        let list = parse_fingerprint_list(&format!(
+            "sha256:{}, \n  {}  bad",
+            hex.to_lowercase(),
+            hex.to_lowercase()
+        ));
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0], hex.to_lowercase());
+    }
+}

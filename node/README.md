@@ -82,8 +82,14 @@ custom root = pinned `tls_cert` only). Envelopes carry `version`,
   `Restart`, `ApplyConfig`, `StandbyRequest`, `Shutdown`; replies are
   `OperationAck` → `OperationProgress` → `OperationResult` (or
   `StandbyDecision`). `Build` is rejected `not_implemented`.
-- **Auth (provisional):** pinned engine TLS + shared `COCKATIEL_NODE_TOKEN`.
-  mTLS is a follow-up; the token is never passed to module processes.
+- **Auth:** pinned engine TLS + shared `COCKATIEL_NODE_TOKEN`; the node also
+  presents a self-signed client certificate (`<data_dir>/tls/node-cert.pem` +
+  `node-key.pem`, generated on first run) so the engine can enforce an mTLS
+  fingerprint allowlist. Run `cockatiel-node --fingerprint` (or read the startup
+  log) and paste `sha256:<hex>` into the engine's `.env` as
+  `COCKATIEL_NODE_FINGERPRINTS` (comma/whitespace separated). When that allowlist
+  is non-empty the engine requires a matching client certificate. The token is
+  never passed to module processes.
 
 ## Not yet implemented
 
@@ -92,7 +98,6 @@ custom root = pinned `tls_cert` only). Envelopes carry `version`,
 - Standby enforcement (requests are decided from `allow_standby`, but no
   process suspension/queueing happens).
 - Log streaming to the engine (logs stay node-local: stderr + in-memory ring).
-- mTLS between node and engine (replaced later by client certificates).
 
 ## Notes
 
@@ -108,3 +113,16 @@ custom root = pinned `tls_cert` only). Envelopes carry `version`,
   adding IP SANs to the engine cert.
 - **Manual starts:** a control-surface `module_start` for a placed module marks
   it manually running so profile reconcile does not immediately stop it.
+
+## First-run fingerprint
+
+```sh
+# On the node host (after first run or with any config env set):
+cockatiel-node --fingerprint
+# sha256:abcd...   -> paste into the engine .env:
+# COCKATIEL_NODE_FINGERPRINTS=sha256:abcd...
+```
+
+When `COCKATIEL_NODE_FINGERPRINTS` is unset/empty the node listener falls back to
+the shared token only; when set, a client certificate with an allowlisted
+fingerprint is mandatory (token still required if configured).

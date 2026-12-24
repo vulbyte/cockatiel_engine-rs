@@ -509,3 +509,98 @@ async fn wss_listener_register_auth_failure_heartbeat_and_operation_delivery() {
     let _ = ws.close(None).await;
     handle.shutdown().await;
 }
+
+async fn connect_node_mtls(
+    addr: std::net::SocketAddr,
+    client_der: tokio_rustls::rustls::pki_types::CertificateDer<'static>,
+    client_key: tokio_rustls::rustls::pki_types::PrivateKeyDer<'static>,
+) -> Result<
+    tokio_tungstenite::WebSocketStream<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>,
+    String,
+> {
+    use tokio_rustls::rustls::{self, pki_types::ServerName};
+    let cert_bytes = std::fs::read(crate::tls::cert_path()).expect("engine tls cert");
+    let mut reader = std::io::BufReader::new(cert_bytes.as_slice());
+    let cert = rustls_pemfile::certs(&mut reader)
+        .next()
+        .expect("cert entry")
+        .expect("valid cert");
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert).unwrap();
+    let client_config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_client_auth_cert(vec![client_der], client_key)
+        .map_err(|e| format!("client tls config: {e}"))?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(client_config));
+    let tcp = tokio::net::TcpStream::connect(addr)
+        .await
+        .map_err(|e| format!("tcp: {e}"))?;
+    let domain = ServerName::try_from("localhost".to_string()).unwrap();
+    let tls = connector
+        .connect(domain, tcp)
+        .await
+        .map_err(|e| format!("tls handshake: {e}"))?;
+    let url = format!("wss://localhost:{}/", addr.port());
+    let (ws, _) = tokio_tungstenite::client_async(url, tls)
+        .await
+        .map_err(|e| format!("ws: {e}"))?;
+    Ok(ws)
+}
+
+#[tokio::test]
+async fn mtls_listener_accepts_only_allowlisted_fingerprint() {
+    use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
+    let acceptor = crate::tls::build_node_tls_acceptor().expect("node tls acceptor");
+    let hub = silent_hub(11, 30, HashMap::new());
+    let certified = rcgen::generate_simple_self_signed(vec!["node-1".to_string()]).unwrap();
+    let good_der = certified.cert.der().clone();
+    let good_key: tokio_rustls::rustls::pki_types::PrivateKeyDer<'static> =
+        tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(certified.key_pair.serialize_der()).into();
+    let good_fp = crate::tls::fingerprint_der(&good_der);
+    let handle = crate::node_link::spawn_listener_with_fingerprints(
+        hub.clone(),
+        "127.0.0.1",
+        0,
+        acceptor,
+        5,
+        vec![good_fp.clone()],
+    )
+    .await
+    .expect("spawn mtls node listener");
+    let addr = handle.local_addr;
+
+    // A client cert whose fingerprint is NOT allowlisted is rejected.
+    let bad = rcgen::generate_simple_self_signed(vec!["intruder".to_string()]).unwrap();
+    let bad_der = bad.cert.der().clone();
+    let bad_key: tokio_rustls::rustls::pki_types::PrivateKeyDer<'static> =
+        tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(bad.key_pair.serialize_der()).into();
+    match connect_node_mtls(addr, bad_der, bad_key).await {
+        Err(_) => {}
+        Ok(mut ws) => {
+            let reg = register_msg("node-1", "boot-bad", TOKEN, NODE_PROTOCOL_VERSION, 0);
+            let sent = ws_send(&mut ws, &client_register_envelope(reg)).await;
+            let _ = sent;
+            let closed = tokio::time::timeout(Duration::from_secs(2), ws.next()).await;
+            assert!(
+                matches!(closed, Ok(None) | Ok(Some(Err(_))) | Err(_)),
+                "disallowed fingerprint must not establish a node session"
+            );
+            assert!(!hub.is_online("node-1"));
+        }
+    }
+
+    // The allowlisted identity registers and is accepted.
+    let mut ws = connect_node_mtls(addr, good_der, good_key)
+        .await
+        .expect("allowlisted mTLS client");
+    let reg = register_msg("node-1", "boot-good", TOKEN, NODE_PROTOCOL_VERSION, 0);
+    ws_send(&mut ws, &client_register_envelope(reg)).await;
+    let ack_env = ws_recv(&mut ws).await;
+    let Some(Payload::RegisterAck(ack)) = ack_env.payload else {
+        panic!("expected RegisterAck");
+    };
+    assert!(ack.accepted, "reason: {}", ack.reason);
+    assert!(hub.is_online("node-1"));
+    let _ = ws.close(None).await;
+    handle.shutdown().await;
+}

@@ -1098,6 +1098,29 @@ pub async fn spawn_listener(
     tls_acceptor: TlsAcceptor,
     handshake_timeout_secs: u32,
 ) -> Result<NodeListenerHandle, String> {
+    spawn_listener_with_fingerprints(
+        hub,
+        bind_ip,
+        port,
+        tls_acceptor,
+        handshake_timeout_secs,
+        Vec::new(),
+    )
+    .await
+}
+
+/// Like [`spawn_listener`] but enforces an allowlist of SHA-256 client
+/// certificate fingerprints (from `COCKATIEL_NODE_FINGERPRINTS`). When the
+/// allowlist is non-empty the TLS acceptor must require a client certificate
+/// (`tls::build_node_tls_acceptor`) and mismatching peers are dropped.
+pub async fn spawn_listener_with_fingerprints(
+    hub: NodeHub,
+    bind_ip: &str,
+    port: u16,
+    tls_acceptor: TlsAcceptor,
+    handshake_timeout_secs: u32,
+    allowed_fingerprints: Vec<String>,
+) -> Result<NodeListenerHandle, String> {
     let listener = TcpListener::bind(format!("{bind_ip}:{port}"))
         .await
         .map_err(|e| format!("bind node listener on {bind_ip}:{port}: {e}"))?;
@@ -1131,6 +1154,7 @@ pub async fn spawn_listener(
     }
 
     let hub_for_accept = hub.clone();
+    let allowed_fingerprints = Arc::new(allowed_fingerprints);
     let accept_task = tokio::spawn(async move {
         let mut shutdown_rx = shutdown_rx;
         let session_counter = Arc::new(AtomicU64::new(1));
@@ -1153,6 +1177,7 @@ pub async fn spawn_listener(
             };
             let hub = hub_for_accept.clone();
             let acceptor = tls_acceptor.clone();
+            let allowed = Arc::clone(&allowed_fingerprints);
             let session_id = session_counter.fetch_add(1, Ordering::Relaxed);
             let mut conn_shutdown = shutdown_rx.clone();
             tokio::spawn(async move {
@@ -1162,7 +1187,7 @@ pub async fn spawn_listener(
                             return;
                         }
                     }
-                    result = handle_node_connection(hub.clone(), stream, acceptor, session_id, handshake_timeout) => {
+                    result = handle_node_connection(hub.clone(), stream, acceptor, session_id, handshake_timeout, allowed) => {
                         if let Err(e) = result {
                             hub.log(format!("[node] connection from {address} ended: {e}"));
                         }
@@ -1185,11 +1210,34 @@ async fn handle_node_connection(
     tls_acceptor: TlsAcceptor,
     session_id: u64,
     handshake_timeout: Duration,
+    allowed_fingerprints: Arc<Vec<String>>,
 ) -> Result<(), String> {
     let tls_stream = tokio::time::timeout(handshake_timeout, tls_acceptor.accept(stream))
         .await
         .map_err(|_| "TLS handshake timed out".to_string())?
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
+
+    if !allowed_fingerprints.is_empty() {
+        let fingerprint = tls_stream
+            .get_ref()
+            .1
+            .peer_certificates()
+            .and_then(|certs| certs.first())
+            .map(crate::tls::fingerprint_der);
+        let allowed = fingerprint
+            .as_deref()
+            .is_some_and(|fp| allowed_fingerprints.iter().any(|a| a == fp));
+        if !allowed {
+            hub.log(format!(
+                "[node] rejected connection: client certificate fingerprint {} is not in COCKATIEL_NODE_FINGERPRINTS",
+                fingerprint.as_deref().unwrap_or("<none>")
+            ));
+            return Err("client certificate fingerprint not allowed".to_string());
+        }
+        if let Some(fp) = fingerprint {
+            hub.log(format!("[node] client certificate fingerprint {}", fp));
+        }
+    }
 
     let max = hub.max_message_bytes();
     let websocket = tokio::time::timeout(

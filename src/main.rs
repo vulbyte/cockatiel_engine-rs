@@ -3527,12 +3527,35 @@ cockatiel
                 node_link::init_global(hub.clone());
                 let node_bind_ip = env::var("COCKATIEL_BIND_IP")
                     .unwrap_or_else(|_| "127.0.0.1".to_string());
-                match node_link::spawn_listener(
+                let fingerprints = tls::parse_fingerprint_list(
+                    &env::var("COCKATIEL_NODE_FINGERPRINTS").unwrap_or_default(),
+                );
+                let node_tls_acceptor = if fingerprints.is_empty() {
+                    tls_acceptor.clone()
+                } else {
+                    match tls::build_node_tls_acceptor() {
+                        Ok(acceptor) => acceptor,
+                        Err(e) => {
+                            log_event_broadcast(
+                                &ui_state,
+                                format!("[node] failed to build mTLS node acceptor: {e}"),
+                            );
+                            return Err(e.into());
+                        }
+                    }
+                };
+                let auth_mode = if fingerprints.is_empty() {
+                    "token".to_string()
+                } else {
+                    format!("mTLS({} fingerprint(s)) + token", fingerprints.len())
+                };
+                match node_link::spawn_listener_with_fingerprints(
                     hub,
                     &node_bind_ip,
                     config.node_port,
-                    tls_acceptor.clone(),
+                    node_tls_acceptor,
                     config.handshake_timeout_secs,
+                    fingerprints,
                 )
                 .await
                 {
@@ -3540,8 +3563,8 @@ cockatiel
                         log_event_broadcast(
                             &ui_state,
                             format!(
-                                "Node link listening on {} (WSS, epoch {})",
-                                handle.local_addr, engine_epoch
+                                "Node link listening on {} (WSS, epoch {}, auth: {})",
+                                handle.local_addr, engine_epoch, auth_mode
                             ),
                         );
                         node_listener = Some(handle);

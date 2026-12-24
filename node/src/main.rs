@@ -5,6 +5,7 @@ use cockatiel_node::config::Config;
 use cockatiel_node::identity::{EpochStore, Identity};
 use cockatiel_node::protocol::{SessionOutcome, run_session};
 use cockatiel_node::runtime::{NodeCore, stop_all};
+use cockatiel_node::tls_identity::TlsIdentity;
 use tokio::sync::watch;
 
 async fn wait_shutdown(rx: &mut watch::Receiver<bool>) {
@@ -58,7 +59,12 @@ async fn main() {
         .with_target(false)
         .init();
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    let print_fingerprint = raw_args.iter().any(|a| a == "--fingerprint" || a == "print-fingerprint");
+    let args: Vec<String> = raw_args
+        .into_iter()
+        .filter(|a| a != "--fingerprint" && a != "print-fingerprint")
+        .collect();
     let config = match Config::load_from_args(args) {
         Ok(config) => config,
         Err(e) => {
@@ -87,6 +93,18 @@ async fn main() {
         }
     };
 
+    let tls_identity = match TlsIdentity::load_or_create(&config.data_dir, &identity.node_id) {
+        Ok(tls) => tls,
+        Err(e) => {
+            eprintln!("cockatiel-node: initialize TLS identity: {e}");
+            std::process::exit(1);
+        }
+    };
+    if print_fingerprint {
+        println!("sha256:{}", tls_identity.fingerprint_hex);
+        return;
+    }
+
     let epoch = EpochStore::load(config.engine_epoch_file.clone());
     tracing::info!(
         node_id = %identity.node_id,
@@ -94,7 +112,8 @@ async fn main() {
         name = %identity.name,
         engine = %format!("wss://{}:{}", config.engine_ip, config.engine_port),
         data_dir = %config.data_dir.display(),
-        "starting cockatiel-node"
+        tls_fingerprint = %format!("sha256:{}", tls_identity.fingerprint_hex),
+        "starting cockatiel-node (paste tls_fingerprint into engine COCKATIEL_NODE_FINGERPRINTS)"
     );
 
     let core = Arc::new(NodeCore::new(config, identity, epoch));

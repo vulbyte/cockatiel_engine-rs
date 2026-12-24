@@ -46,15 +46,21 @@ pub enum SessionOutcome {
     Shutdown,
 }
 
-/// Build a rustls client config that trusts exactly the engine's pinned cert.
-fn pinned_tls_config(cert_pem_path: &Path) -> Result<rustls::ClientConfig, String> {
+/// Build a rustls client config that trusts exactly the engine's pinned cert
+/// and presents the node's own client certificate for mTLS.
+fn pinned_tls_config(
+    cert_pem_path: &Path,
+    client_cert_path: &Path,
+    client_key_path: &Path,
+) -> Result<rustls::ClientConfig, String> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let cert_bytes = std::fs::read(cert_pem_path)
         .map_err(|e| format!("read TLS cert {}: {e}", cert_pem_path.display()))?;
-    let mut reader = std::io::BufReader::new(cert_bytes.as_slice());
-    let certs: Vec<rustls::pki_types::CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
-        .collect::<Result<_, _>>()
-        .map_err(|e| format!("parse TLS cert: {e}"))?;
+    let certs: Vec<rustls::pki_types::CertificateDer<'static>> = rustls_pemfile::certs(
+        &mut std::io::BufReader::new(cert_bytes.as_slice()),
+    )
+    .collect::<Result<_, _>>()
+    .map_err(|e| format!("parse TLS cert: {e}"))?;
     if certs.is_empty() {
         return Err(format!("no certificate found in {}", cert_pem_path.display()));
     }
@@ -64,15 +70,37 @@ fn pinned_tls_config(cert_pem_path: &Path) -> Result<rustls::ClientConfig, Strin
             .add(cert)
             .map_err(|e| format!("pinning TLS cert failed: {e}"))?;
     }
+    let client_cert_bytes = std::fs::read(client_cert_path)
+        .map_err(|e| format!("read node TLS cert {}: {e}", client_cert_path.display()))?;
+    let client_certs: Vec<rustls::pki_types::CertificateDer<'static>> = rustls_pemfile::certs(
+        &mut std::io::BufReader::new(client_cert_bytes.as_slice()),
+    )
+    .collect::<Result<_, _>>()
+    .map_err(|e| format!("parse node TLS cert: {e}"))?;
+    if client_certs.is_empty() {
+        return Err(format!("no certificate found in {}", client_cert_path.display()));
+    }
+    let client_key_bytes = std::fs::read(client_key_path)
+        .map_err(|e| format!("read node TLS key {}: {e}", client_key_path.display()))?;
+    let client_key = rustls_pemfile::private_key(&mut std::io::BufReader::new(
+        client_key_bytes.as_slice(),
+    ))
+    .map_err(|e| format!("parse node TLS key: {e}"))?
+    .ok_or_else(|| format!("no private key found in {}", client_key_path.display()))?;
     Ok(rustls::ClientConfig::builder()
         .with_root_certificates(roots)
-        .with_no_client_auth())
+        .with_client_auth_cert(client_certs, client_key)
+        .map_err(|e| format!("build node TLS client config: {e}"))?)
 }
 
 /// Connect TCP to `engine_ip:engine_port` but verify/SNI as `localhost` (the
 /// engine cert's SAN), using a pinned custom root.
 async fn connect_ws(core: &NodeCore) -> Result<WsStream, String> {
-    let tls_cfg = pinned_tls_config(&core.config.tls_cert)?;
+    let tls_cfg = pinned_tls_config(
+        &core.config.tls_cert,
+        &crate::tls_identity::cert_path(&core.config.data_dir),
+        &crate::tls_identity::key_path(&core.config.data_dir),
+    )?;
     let addr = format!("{}:{}", core.config.engine_ip, core.config.engine_port);
     let tcp = tokio::time::timeout(
         Duration::from_secs(CONNECT_TIMEOUT_SECS),
