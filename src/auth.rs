@@ -144,6 +144,17 @@ impl AuthStore {
         }
     }
 
+    /// True when `socket_token` is the connection currently authorized to
+    /// speak for this session. Used on every inbound container so a socket
+    /// superseded by a reconnect (bearer/JWT takeover) cannot keep sending.
+    pub fn is_socket_owner(&self, instance_uuid7: &str, socket_token: u32) -> bool {
+        let sessions = self.sessions.lock().unwrap();
+        sessions
+            .get(instance_uuid7)
+            .map(|s| s.socket_token == socket_token)
+            .unwrap_or(false)
+    }
+
     /// Remove the session ONLY if it is still bound to the given socket. Used
     /// by a disconnecting socket so it can't evict a session a reconnect took
     /// over. Returns whether the session was removed.

@@ -4903,11 +4903,14 @@ where
                         // session must actually be authenticated/authorized. Anything
                         // else is rejected outright — no payload is processed without
                         // valid auth.
-                        if !auth_store.verify_token(
-                            &container.module_instance_uuid7,
-                            &container.auth_token,
-                            &container.module_name,
-                        ) || !auth_store.is_authenticated(&container.module_instance_uuid7)
+                        if container.module_instance_uuid7 != instance_uuid7
+                            || !auth_store.is_socket_owner(&instance_uuid7, socket_token)
+                            || !auth_store.verify_token(
+                                &container.module_instance_uuid7,
+                                &container.auth_token,
+                                &container.module_name,
+                            )
+                            || !auth_store.is_authenticated(&container.module_instance_uuid7)
                         {
                             log_event(
                                 &ui_state,

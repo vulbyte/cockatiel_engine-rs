@@ -235,3 +235,21 @@ fn rejection_record_contains_reason_raw_and_processed() {
         "[rejected by banned-words] LLM risk 0.92 >= 0.5 : \"toxic stuff\" -> \"t**** **ff\""
     );
 }
+
+#[test]
+fn socket_ownership_tracks_reconnect_takeover() {
+    let store = AuthStore::new("secret".to_string());
+    let mut s = session("mod", "tok-1", true, 1_000);
+    s.socket_token = 10;
+    store.insert(s);
+    assert!(store.is_socket_owner("mod-uuid", 10));
+    // A reconnect re-claims the session under a new socket token; the old
+    // socket must no longer be allowed to send.
+    store.claim_socket("mod-uuid", 11, 2_000);
+    assert!(!store.is_socket_owner("mod-uuid", 10));
+    assert!(store.is_socket_owner("mod-uuid", 11));
+    assert!(!store.remove_if_socket("mod-uuid", 10));
+    assert!(store.is_socket_owner("mod-uuid", 11));
+    assert!(store.remove_if_socket("mod-uuid", 11));
+    assert!(!store.is_socket_owner("mod-uuid", 11));
+}
