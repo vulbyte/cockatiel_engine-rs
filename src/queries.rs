@@ -1466,6 +1466,65 @@ fn module_lifecycle(
         return QueryOutcome::denied("module lifecycle requires a module name");
     }
 
+    let placement = configured_placement(config_state, &name);
+    if let Some(node_id) = placement {
+        let hub = crate::node_link::global();
+        let online = hub
+            .as_ref()
+            .map(|h| h.is_online(&node_id))
+            .unwrap_or(false);
+        if !online {
+            return QueryOutcome::denied(format!("node {node_id} offline"));
+        }
+        let hub = hub.unwrap();
+        if matches!(action, ModuleAction::Stop) {
+            match remote_send_stop(&hub, &node_id, &name) {
+                Ok(op_id) => {
+                    clear_module_manual_running(supervisor, &name);
+                    log_event_broadcast(
+                        ui_state,
+                        format!("[node] stopping {name} on {node_id} (op {op_id})"),
+                    );
+                    return QueryOutcome::success(
+                        serde_json::json!({
+                            "name": name,
+                            "stopped": true,
+                            "node_id": node_id,
+                            "op_id": op_id,
+                        })
+                        .to_string()
+                        .into_bytes(),
+                    );
+                }
+                Err(e) => return QueryOutcome::denied(e),
+            }
+        }
+        let force = lifecycle_force(sql, false);
+        let restart = matches!(action, ModuleAction::Restart);
+        return match remote_send_start(
+            &hub,
+            config_state,
+            ui_state,
+            &node_id,
+            &name,
+            restart,
+            force,
+        ) {
+            Ok(op_id) => QueryOutcome::success(
+                serde_json::json!({
+                    "name": name,
+                    "started": true,
+                    "building": true,
+                    "node_id": node_id,
+                    "op_id": op_id,
+                })
+                .to_string()
+                .into_bytes(),
+            ),
+            Err(e) => QueryOutcome::denied(format!("failed to start module {name}: {e}")),
+        };
+    }
+
     if matches!(action, ModuleAction::Stop) {
         let stopped = stop_module(supervisor, &name);
         // An explicit operator stop ends any manual restart/launch override so
@@ -1526,6 +1585,221 @@ fn mint_module_secret(jwt_secret: &str, name: &str) -> String {
     crate::auth::generate_auth_token(jwt_secret, &instance_uuid, name)
 }
 
+/// The configured remote node placement for `name`, if any (empty/absent means
+/// local supervision).
+fn configured_placement(
+    config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
+    name: &str,
+) -> Option<String> {
+    let config = crate::config::get_config(config_state);
+    config
+        .module_placements
+        .get(name)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn position_numeric(stage: &str) -> i32 {
+    match stage {
+        "input" => 4,
+        "preprocess" => 1,
+        "inprocess" => 2,
+        "postprocess" => 3,
+        _ => 1,
+    }
+}
+
+fn config_module_priority(config: &crate::config::Config, name: &str) -> i32 {
+    for list in [
+        &config.inputs,
+        &config.preprocess_modules,
+        &config.inprocess_modules,
+        &config.postprocess_modules,
+    ] {
+        if let Some(entry) = list.iter().find(|e| e.name == name) {
+            return entry.priority;
+        }
+    }
+    100
+}
+
+/// Build the `config_json` handed to a remote node: the module's engine-side
+/// data-dir config (preserving `module_specific`) with the engine connection
+/// fields pointed at the advertised engine address.
+fn remote_module_config_json(
+    config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
+    name: &str,
+) -> Vec<u8> {
+    let (config, pin) = {
+        let state = config_state.lock().unwrap();
+        (state.config.clone(), state.pin)
+    };
+    let mut root: serde_json::Value = std::fs::read_to_string(
+        crate::module_paths::module_config_path(name),
+    )
+    .ok()
+    .and_then(|content| serde_json::from_str(&content).ok())
+    .filter(|v: &serde_json::Value| v.is_object())
+    .unwrap_or_else(|| serde_json::json!({}));
+    let obj = root.as_object_mut().unwrap();
+    let module_specific = obj
+        .get("module_specific")
+        .cloned()
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    let position = module_position_from_config(&config, name)
+        .unwrap_or_else(|| "preprocess".to_string());
+    obj.insert(
+        "ip".to_string(),
+        serde_json::json!(crate::config::effective_node_advertise_ip(
+            &config.node_advertise_ip
+        )),
+    );
+    obj.insert("port".to_string(), serde_json::json!(config.port));
+    obj.insert("pin".to_string(), serde_json::json!(pin));
+    obj.insert("module_name".to_string(), serde_json::json!(name));
+    obj.insert(
+        "position".to_string(),
+        serde_json::json!(position_numeric(&position)),
+    );
+    obj.insert(
+        "priority".to_string(),
+        serde_json::json!(config_module_priority(&config, name)),
+    );
+    obj.insert("module_specific".to_string(), module_specific);
+    serde_json::to_vec(&root).unwrap_or_else(|_| b"{}".to_vec())
+}
+
+fn config_revision_for(config_json: &[u8]) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    config_json.hash(&mut hasher);
+    format!("engine-{:016x}", hasher.finish())
+}
+
+/// Build the start/restart parameters for a remote placement.
+fn remote_start_params(
+    config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
+    hub: &crate::node_link::NodeHub,
+    node_id: &str,
+    name: &str,
+    placement: &crate::node_link::PlacementRef,
+) -> crate::cockatiel_protobuf::NodeStartParams {
+    let (jwt_secret, command_token) = {
+        let state = config_state.lock().unwrap();
+        (
+            state.jwt_secret.clone(),
+            crate::config::normalize_command_token(&state.config.command_token),
+        )
+    };
+    let config_json = remote_module_config_json(config_state, name);
+    let config_revision = config_revision_for(&config_json);
+    let secret = mint_module_secret(&jwt_secret, name);
+    let boot_id = hub.node_boot_id(node_id).unwrap_or_default();
+    let env = serde_json::json!({
+        "COCKATIEL_SECRET": secret,
+        "COCKATIEL_COMMAND_TOKEN": command_token,
+        "COCKATIEL_NODE_ID": node_id,
+        "COCKATIEL_PLACEMENT_INSTANCE_ID": placement.instance_id,
+        "COCKATIEL_NODE_BOOT_ID": boot_id,
+    });
+    crate::cockatiel_protobuf::NodeStartParams {
+        config_revision,
+        config_json,
+        env_json: serde_json::to_vec(&env).unwrap_or_default(),
+        artifact_hash: String::new(),
+        force_rebuild: false,
+        allow_standby: false,
+        standby_idle_secs: 0,
+    }
+}
+
+fn remote_send_start(
+    hub: &crate::node_link::NodeHub,
+    config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
+    ui_state: &std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
+    node_id: &str,
+    name: &str,
+    restart: bool,
+    force: bool,
+) -> Result<String, String> {
+    if !hub.is_online(node_id) {
+        return Err(format!("node {node_id} offline"));
+    }
+    let placement = hub.placement_instance_for_start(node_id, name);
+    let params = remote_start_params(config_state, hub, node_id, name, &placement);
+    let op_id = uuid::Uuid::now_v7().to_string();
+    let kind = if restart {
+        crate::cockatiel_protobuf::NodeOpKind::Restart
+    } else {
+        crate::cockatiel_protobuf::NodeOpKind::Start
+    };
+    let op = crate::cockatiel_protobuf::NodeOperation {
+        op_id: op_id.clone(),
+        kind: kind as i32,
+        instance_id: placement.instance_id.clone(),
+        module_name: name.to_string(),
+        node_id: node_id.to_string(),
+        engine_epoch: hub.engine_epoch(),
+        placement_generation: placement.generation,
+        timeout_secs: 60,
+        params: Some(
+            crate::cockatiel_protobuf::node_operation::Params::Start(params),
+        ),
+    };
+    let _ = force;
+    hub.send_operation(node_id, op)?;
+    log_event_broadcast(
+        ui_state,
+        format!(
+            "[node] {} {name} on {node_id} (instance {}, op {})",
+            if restart { "restarting" } else { "starting" },
+            placement.instance_id,
+            op_id
+        ),
+    );
+    Ok(op_id)
+}
+
+fn remote_send_stop(
+    hub: &crate::node_link::NodeHub,
+    node_id: &str,
+    name: &str,
+) -> Result<String, String> {
+    if !hub.is_online(node_id) {
+        return Err(format!("node {node_id} offline"));
+    }
+    if let Some(existing) = hub.pending_operation(
+        node_id,
+        name,
+        &[crate::cockatiel_protobuf::NodeOpKind::Stop as i32],
+    ) {
+        return Ok(existing);
+    }
+    let placement = hub.placement_instance(node_id, name);
+    let op_id = uuid::Uuid::now_v7().to_string();
+    let op = crate::cockatiel_protobuf::NodeOperation {
+        op_id: op_id.clone(),
+        kind: crate::cockatiel_protobuf::NodeOpKind::Stop as i32,
+        instance_id: placement.instance_id.clone(),
+        module_name: name.to_string(),
+        node_id: node_id.to_string(),
+        engine_epoch: hub.engine_epoch(),
+        placement_generation: placement.generation,
+        timeout_secs: 10,
+        params: Some(
+            crate::cockatiel_protobuf::node_operation::Params::Stop(
+                crate::cockatiel_protobuf::NodeStopParams {
+                    graceful: true,
+                    grace_secs: 2,
+                },
+            ),
+        ),
+    };
+    hub.send_operation(node_id, op)?;
+    Ok(op_id)
+}
+
 /// Build the connection/data-dir environment injected into a module child.
 fn module_launch_env(
     name: &str,
@@ -1578,6 +1852,38 @@ pub(crate) fn start_module(
     terminal_emulator: Option<&str>,
     force: bool,
 ) -> Result<bool, String> {
+    if let Some(node_id) = configured_placement(config_state, name) {
+        let Some(hub) = crate::node_link::global() else {
+            return Err(format!("node {node_id} offline"));
+        };
+        if !hub.is_online(&node_id) {
+            return Err(format!("node {node_id} offline"));
+        }
+        let pending_stop = hub
+            .pending_operation(
+                &node_id,
+                name,
+                &[crate::cockatiel_protobuf::NodeOpKind::Stop as i32],
+            )
+            .is_some();
+        let pending_start = hub
+            .pending_operation(
+                &node_id,
+                name,
+                &[
+                    crate::cockatiel_protobuf::NodeOpKind::Start as i32,
+                    crate::cockatiel_protobuf::NodeOpKind::Restart as i32,
+                ],
+            )
+            .is_some();
+        if !pending_stop
+            && (pending_start || hub.remote_instance_active(&node_id, name))
+        {
+            return Ok(true);
+        }
+        remote_send_start(&hub, config_state, ui_state, &node_id, name, false, force)?;
+        return Ok(true);
+    }
     let (manifest, directory) = {
         let registry = discovered_registry.lock().unwrap();
         match registry.get(name) {
@@ -1951,6 +2257,20 @@ fn rollback_after_failed_build(
 
 /// Stop (and reap) a module child. Returns `true` when a child was present.
 pub(crate) fn stop_module(supervisor: &crate::SharedSupervisor, name: &str) -> bool {
+    if let Some(hub) = crate::node_link::global() {
+        if let Some(node_id) = hub.placement_for(name) {
+            if !hub.is_online(&node_id) {
+                return false;
+            }
+            match remote_send_stop(&hub, &node_id, name) {
+                Ok(_) => return true,
+                Err(e) => {
+                    hub.log_fallback(format!("[node] stop {name} on {node_id} failed: {e}"));
+                    return false;
+                }
+            }
+        }
+    }
     supervisor.lock().unwrap().stop(name)
 }
 
@@ -2411,12 +2731,55 @@ fn module_clear_config(
 
 /// Whether the engine currently has a live child for `name`.
 pub(crate) fn module_running(supervisor: &crate::SharedSupervisor, name: &str) -> bool {
-    supervisor.lock().unwrap().running(name)
+    if supervisor.lock().unwrap().running(name) {
+        return true;
+    }
+    if let Some(hub) = crate::node_link::global() {
+        if let Some(node_id) = hub.placement_for(name) {
+            if !hub.is_online(&node_id) {
+                return false;
+            }
+            return hub.remote_instance_active(&node_id, name)
+                || hub
+                    .pending_operation(
+                        &node_id,
+                        name,
+                        &[
+                            crate::cockatiel_protobuf::NodeOpKind::Start as i32,
+                            crate::cockatiel_protobuf::NodeOpKind::Restart as i32,
+                            crate::cockatiel_protobuf::NodeOpKind::Stop as i32,
+                        ],
+                    )
+                    .is_some();
+        }
+    }
+    false
 }
 
 /// Whether the engine has an in-flight async build for `name`.
 pub(crate) fn module_building(supervisor: &crate::SharedSupervisor, name: &str) -> bool {
-    supervisor.lock().unwrap().is_building(name)
+    if supervisor.lock().unwrap().is_building(name) {
+        return true;
+    }
+    if let Some(hub) = crate::node_link::global() {
+        if let Some(node_id) = hub.placement_for(name) {
+            if !hub.is_online(&node_id) {
+                return false;
+            }
+            return hub.remote_instance_building(&node_id, name)
+                || hub
+                    .pending_operation(
+                        &node_id,
+                        name,
+                        &[
+                            crate::cockatiel_protobuf::NodeOpKind::Start as i32,
+                            crate::cockatiel_protobuf::NodeOpKind::Restart as i32,
+                        ],
+                    )
+                    .is_some();
+        }
+    }
+    false
 }
 
 /// Whether a manual-restart hold is active for `name` (expired holds prune).

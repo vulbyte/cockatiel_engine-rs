@@ -1,4 +1,7 @@
-[workspace] 
+[workspace]
+members = ["node"]
+default-members = ["."]
+resolver = "2"
 
 [package]
 name = "cockatiel-engine-rs"

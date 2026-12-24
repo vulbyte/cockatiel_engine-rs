@@ -16,6 +16,7 @@ mod handshake_tests;
 mod ingest_fetch_tests;
 mod integrity_tests;
 mod module_rescan_tests;
+mod node_link_tests;
 mod pause_tests;
 mod permission_routing_tests;
 mod pin_gate_tests;

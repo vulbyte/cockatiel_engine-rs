@@ -265,6 +265,27 @@ pub struct Config {
     /// starts/stops to match the active profile. See [`ProfilesConfig`].
     #[serde(default)]
     pub profiles: ProfilesConfig,
+
+    /// Port for the V1 node-link WSS listener. Defaults to 9735. The listener
+    /// only starts when `COCKATIEL_NODE_TOKEN` is configured in `.env`/env.
+    #[serde(default = "default_node_port")]
+    pub node_port: u16,
+
+    /// Module name -> node id assignments for distributed placement. Absent or
+    /// empty means every module runs locally (the pre-node behavior).
+    #[serde(default)]
+    pub module_placements: std::collections::HashMap<String, String>,
+
+    /// Seconds without a node heartbeat before the node is marked offline.
+    /// Defaults to 30; clamped to a sane 1..=600 range at use.
+    #[serde(default = "default_node_lease_timeout_secs")]
+    pub node_lease_timeout_secs: u32,
+
+    /// Address the engine advertises to remote nodes/modules in the generated
+    /// module config (`ip`). Defaults to `127.0.0.1`; `COCKATIEL_ADVERTISE_IP`
+    /// overrides it at runtime.
+    #[serde(default = "default_node_advertise_ip")]
+    pub node_advertise_ip: String,
 }
 
 /// One module profile: a short display abbreviation, a display color, and the
@@ -788,6 +809,46 @@ fn default_command_token() -> String {
     "!".to_string()
 }
 
+fn default_node_port() -> u16 {
+    9735
+}
+
+fn default_node_lease_timeout_secs() -> u32 {
+    30
+}
+
+fn default_node_advertise_ip() -> String {
+    "127.0.0.1".to_string()
+}
+
+/// Clamp the configured node lease timeout to a sane range (1..=600s).
+/// Zero/unset falls back to the 30s default.
+pub fn effective_node_lease_timeout_secs(configured: u32) -> u32 {
+    if configured == 0 {
+        default_node_lease_timeout_secs()
+    } else {
+        configured.clamp(1, 600)
+    }
+}
+
+/// The advertised engine address for remote nodes/modules: the env override
+/// `COCKATIEL_ADVERTISE_IP` when set and non-empty, else the config value,
+/// else `127.0.0.1`.
+pub fn effective_node_advertise_ip(configured: &str) -> String {
+    if let Ok(v) = env::var("COCKATIEL_ADVERTISE_IP") {
+        let trimmed = v.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let trimmed = configured.trim();
+    if trimmed.is_empty() {
+        default_node_advertise_ip()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 /// Keep a configured command token verbatim when it is a non-empty string with
 /// no whitespace or control characters; otherwise fall back to `"!"`.
 /// Non-ASCII is allowed (unofficial support) — validation is about token
@@ -1168,6 +1229,28 @@ pub fn backfill_config_defaults(state: &Arc<Mutex<ConfigState>>) {
         changed = true;
     }
 
+    // Distributed node control plane settings.
+    for (key, value) in [
+        ("node_port", serde_json::json!(default_node_port())),
+        (
+            "module_placements",
+            serde_json::json!({}),
+        ),
+        (
+            "node_lease_timeout_secs",
+            serde_json::json!(default_node_lease_timeout_secs()),
+        ),
+        (
+            "node_advertise_ip",
+            serde_json::json!(default_node_advertise_ip()),
+        ),
+    ] {
+        if obj.get(key).is_none() {
+            obj.insert(key.to_string(), value);
+            changed = true;
+        }
+    }
+
     // Engine-owned module profiles. Missing on configs that predate the feature;
     // `initialized: false` lets the reconcile loop seed the reserved profiles
     // from the module manifests on first run.
@@ -1314,6 +1397,10 @@ const CONFIG_TEMPLATE: &str = r##"{
     "timeline_archive_location": "./archive/cockatiel_archive.db",
     "timeline_archive_interval_hours": 24,
     "port": 9734,
+    "node_port": 9735,
+    "module_placements": {},
+    "node_lease_timeout_secs": 30,
+    "node_advertise_ip": "127.0.0.1",
     "command_token": "!",
     "inputs": [],
     "preprocessModules": [],

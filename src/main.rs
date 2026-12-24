@@ -34,6 +34,8 @@ mod stale_processes;
 
 mod tls;
 
+mod node_link;
+
 mod config;
 use config::{Config, ConfigState, get_config, verify_config};
 
@@ -3419,6 +3421,9 @@ cockatiel
                 // changes apply live without a restart.
                 config::refresh_config(&config_state);
                 let config = get_config(&config_state);
+                if let Some(hub) = node_link::global() {
+                    hub.set_placements(config.module_placements.clone());
+                }
                 let updated = PipelineConfig {
                     pre_process_modules: config
                         .preprocess_modules
@@ -3482,6 +3487,80 @@ cockatiel
         &ui_state,
         format!("TLS certificate: {}", cert_path.display()),
     );
+
+    // Distributed node control plane: only enabled when an operator configured
+    // COCKATIEL_NODE_TOKEN (in `.env` or the environment). A missing token keeps
+    // the listener off so the control plane is never unauthenticated.
+    let mut node_listener: Option<node_link::NodeListenerHandle> = None;
+    let node_token = env::var("COCKATIEL_NODE_TOKEN")
+        .unwrap_or_default()
+        .trim()
+        .to_string();
+    if node_token.is_empty() {
+        log_event_broadcast(
+            &ui_state,
+            "[node] node link disabled: COCKATIEL_NODE_TOKEN is not set",
+        );
+    } else {
+        let config_dir = config_state
+            .lock()
+            .unwrap()
+            .path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
+        match node_link::load_and_increment_epoch(&config_dir) {
+            Ok(engine_epoch) => {
+                let logger_state = Arc::clone(&ui_state);
+                let logger: node_link::NodeLogFn = Arc::new(move |line: String| {
+                    log_event_broadcast(&logger_state, line);
+                });
+                let hub = node_link::NodeHub::new_with_logger(
+                    engine_epoch,
+                    node_token,
+                    config.node_lease_timeout_secs,
+                    config.max_message_bytes as usize,
+                    config.module_placements.clone(),
+                    Some(logger),
+                );
+                node_link::init_global(hub.clone());
+                let node_bind_ip = env::var("COCKATIEL_BIND_IP")
+                    .unwrap_or_else(|_| "127.0.0.1".to_string());
+                match node_link::spawn_listener(
+                    hub,
+                    &node_bind_ip,
+                    config.node_port,
+                    tls_acceptor.clone(),
+                    config.handshake_timeout_secs,
+                )
+                .await
+                {
+                    Ok(handle) => {
+                        log_event_broadcast(
+                            &ui_state,
+                            format!(
+                                "Node link listening on {} (WSS, epoch {})",
+                                handle.local_addr, engine_epoch
+                            ),
+                        );
+                        node_listener = Some(handle);
+                    }
+                    Err(e) => {
+                        log_event_broadcast(
+                            &ui_state,
+                            format!("[node] failed to start node listener: {e}"),
+                        );
+                    }
+                }
+            }
+            Err(e) => {
+                log_event_broadcast(
+                    &ui_state,
+                    format!("[node] node link disabled: could not persist engine epoch: {e}"),
+                );
+            }
+        }
+    }
 
     let prompt_routes: SharedPromptRoutes = Arc::new(Mutex::new(HashMap::new()));
 
@@ -3849,6 +3928,11 @@ cockatiel
                 }
             }
         });
+    }
+
+    // Stop the node-link listener (if enabled) before draining connections.
+    if let Some(handle) = node_listener.take() {
+        handle.shutdown().await;
     }
 
     // ── Graceful exit ─────────────────────────────────────────────────────
