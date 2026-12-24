@@ -93,3 +93,18 @@ custom root = pinned `tls_cert` only). Envelopes carry `version`,
   process suspension/queueing happens).
 - Log streaming to the engine (logs stay node-local: stderr + in-memory ring).
 - mTLS between node and engine (replaced later by client certificates).
+
+## Notes
+
+- **NixOS / runtime libraries:** prebuilt C++-linked modules (e.g.
+  `cockatiel_tts_rs` via sherpa-onnx) need `libstdc++.so.6`/`libgcc_s.so.1` in
+  the module child's environment. When running the node from a NixOS systemd
+  unit, set `LD_LIBRARY_PATH` (e.g. from the flake dev shell/`gcc` wrapper) or
+  build the module with an appropriate rpath; a bare SSH shell may not have it.
+- **Remote module TLS:** modules connect to the engine's module WSS port and
+  pin the engine certificate (`COCKATIEL_TLS_CERT`, injected by the node from
+  its own config). The shared client verifies the pinned cert using SNI
+  `localhost` while dialing the configured IP, so remote modules work without
+  adding IP SANs to the engine cert.
+- **Manual starts:** a control-surface `module_start` for a placed module marks
+  it manually running so profile reconcile does not immediately stop it.

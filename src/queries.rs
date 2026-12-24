@@ -1510,17 +1510,22 @@ fn module_lifecycle(
             restart,
             force,
         ) {
-            Ok(op_id) => QueryOutcome::success(
-                serde_json::json!({
-                    "name": name,
-                    "started": true,
-                    "building": true,
-                    "node_id": node_id,
-                    "op_id": op_id,
-                })
-                .to_string()
-                .into_bytes(),
-            ),
+            Ok(op_id) => {
+                // Explicit control-surface start/restart keeps the module wanted
+                // against profile reconcile, matching the manual-restart override.
+                supervisor.lock().unwrap().mark_manual_running(&name);
+                QueryOutcome::success(
+                    serde_json::json!({
+                        "name": name,
+                        "started": true,
+                        "building": true,
+                        "node_id": node_id,
+                        "op_id": op_id,
+                    })
+                    .to_string()
+                    .into_bytes(),
+                )
+            }
             Err(e) => QueryOutcome::denied(format!("failed to start module {name}: {e}")),
         };
     }
