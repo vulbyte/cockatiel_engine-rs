@@ -2493,8 +2493,9 @@ cockatiel
             .collect();
         let known = stale_processes::known_modules_from(&modules);
         let data_root = module_paths::data_root();
+        let engine_port = config_state.lock().unwrap().config.port;
         let mut log = |line: String| log_event_broadcast(&ui_state, line);
-        let _ = stale_processes::reap_stale_modules(&data_root, &known, &mut log);
+        let _ = stale_processes::reap_stale_modules(&data_root, &known, engine_port, &mut log);
     }
 
     // Database

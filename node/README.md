@@ -1,0 +1,95 @@
+# cockatiel-node
+
+Headless Cockatiel placement node daemon. Connects to an engine over a
+pinned-TLS WebSocket, advertises the modules it can run, and starts/stops them
+on engine command. See `DEV.md` for the broader architecture.
+
+## Command
+
+```sh
+# from the repo root (builds `cockatiel_engine-rs/target/release/cockatiel-node`)
+./RUN-UNIX.sh --remote
+./RUN-UNIX.sh --remote --config path/to/node.json
+
+# or build/run directly
+cargo build --release -p cockatiel-node --manifest-path cockatiel_engine-rs/Cargo.toml
+COCKATIEL_TLS_CERT=... COCKATIEL_NODE_TOKEN=... \
+  cockatiel_engine-rs/target/release/cockatiel-node [--config <path>]
+```
+
+CLI args: `--config <path>` / `-c <path>` / `--config=<path>`, `--help`.
+Any other argument is an error (`cockatiel-node` exits 2). The daemon logs to
+stderr (tracing, INFO), reconnects with backoff (500 ms doubling to 30 s),
+and stops all child modules on SIGINT/SIGTERM or an engine `Shutdown` op.
+
+## Config
+
+Precedence: env > `--config` JSON file > built-in defaults, field by field.
+Secrets are redacted in `Debug`.
+
+| Env var | JSON keys (aliases) | Default | Purpose |
+|---|---|---|---|
+| `COCKATIEL_ENGINE_IP` | `engine_ip`, `engineIp`, `COCKATIEL_ENGINE_IP` | `127.0.0.1` | Engine host/IP |
+| `COCKATIEL_ENGINE_PORT` | `engine_port`, `enginePort`, `COCKATIEL_ENGINE_PORT` | `9735` | Engine WSS port |
+| `COCKATIEL_TLS_CERT` | `tls_cert`, `tlsCert`, `COCKATIEL_TLS_CERT` | **required** | Path to engine cert PEM to pin; `~` expanded |
+| `COCKATIEL_NODE_TOKEN` | `node_token`, `nodeToken`, `COCKATIEL_NODE_TOKEN` | **required** | Shared token sent in `Register` |
+| `COCKATIEL_NODE_NAME` | `node_name`, `nodeName`, `COCKATIEL_NODE_NAME` | `$HOSTNAME` / `$COMPUTERNAME` / `/etc/hostname` / `node` | Display name |
+| `COCKATIEL_NODE_DATA_DIR` | `node_data_dir`, `data_dir`, `dataDir`, `COCKATIEL_NODE_DATA_DIR` | `~/.cockatiel-node` | Data/state directory; `~` expanded |
+| `COCKATIEL_NODE_ID` | `node_id`, `nodeId`, `COCKATIEL_NODE_ID` | persisted `node_id` or generated UUID7 | Explicit node id override |
+| `COCKATIEL_MODULE_PATHS` | `module_paths`, `modulePaths`, `COCKATIEL_MODULE_PATHS` | `./modules` (+ `../modules` if it exists) | Module scan dirs; env: colon/comma separated, JSON: string or array |
+| `COCKATIEL_NODE_ENGINE_EPOCH_FILE` | `node_engine_epoch_file`, `engine_epoch_file`, `engineEpochFile`, `COCKATIEL_NODE_ENGINE_EPOCH_FILE` | `<data_dir>/engine_epoch` | Epoch fencing file; `~` expanded |
+
+## Data files
+
+All under `data_dir`, written atomically (`0600`):
+
+- `node_id` — persisted UUID7 node id (when `COCKATIEL_NODE_ID` is unset).
+- `engine_epoch` — highest accepted engine epoch; stale `RegisterAck` epochs
+  are rejected.
+- `modules/<name>/config.json` — last `config_json` pushed by the engine via
+  `Start` / `ApplyConfig`; used as `cwd` for prebuilt module binaries.
+- **Logs:** no log files. Child stdout/stderr is prefixed
+  `[<module>/<instance>:out|err]` on the node's stderr and kept in a 64 KiB
+  in-memory ring per instance.
+
+Module discovery scans `module_paths` (depth ≤ 8) for
+`cockatiel_module_info.json`, skipping `kind != "module"`, malformed, duplicate,
+and missing-binary manifests. Prebuilt `binary` routes win over
+`launch_command`; modules receive `--ip`, `--port`, `--name` plus
+`COCKATIEL_NODE_ID`, `COCKATIEL_NODE_BOOT_ID`,
+`COCKATIEL_PLACEMENT_INSTANCE_ID`, `COCKATIEL_MODULE_DATA_DIR`,
+`COCKATIEL_DATA_DIR`, `COCKATIEL_TLS_CERT` (never `COCKATIEL_NODE_TOKEN`).
+
+## Protocol summary
+
+Protobuf `NodeEnvelope` v1 over `wss://<engine_ip>:<engine_port>` (rustls,
+custom root = pinned `tls_cert` only). Envelopes carry `version`,
+`engine_epoch`, `node_id`, `correlation_id`, `seq`.
+
+- **Register:** node sends `NodeIdentity` (node id, per-boot UUID7, name, os,
+  arch, version), `protocol_version`, `engine_epoch`, `auth_token` (shared
+  token). Engine replies `RegisterAck` (`accepted`, `engine_epoch`,
+  `heartbeat_interval_secs`, default 5 s). Throws away in-flight ops, fences
+  stale epochs, then sends `Inventory` and `StateReport`.
+- **Heartbeat:** periodic `Heartbeat` (`engine_epoch`, `seq`, `sent_at_ms`);
+  `HeartbeatAck` epoch behind current is logged.
+- **Inventory / state:** `Inventory` on register + every 30 s (modules,
+  hashes, CPU/RAM); `StateReport` on register, every 10 s, and on instance
+  change (children polled every 500 ms).
+- **Operations:** engine sends `Operation` with idempotent `op_id` (journal
+  capped at 4096, completed responses cached across reconnects), epoch fence,
+  and per-instance placement-generation fence. Kinds: `Start`, `Stop`,
+  `Restart`, `ApplyConfig`, `StandbyRequest`, `Shutdown`; replies are
+  `OperationAck` → `OperationProgress` → `OperationResult` (or
+  `StandbyDecision`). `Build` is rejected `not_implemented`.
+- **Auth (provisional):** pinned engine TLS + shared `COCKATIEL_NODE_TOKEN`.
+  mTLS is a follow-up; the token is never passed to module processes.
+
+## Not yet implemented
+
+- Build-on-node (`NodeOpKind::Build` is rejected `not_implemented`; modules
+  need a prebuilt binary or a `launch_command` already present).
+- Standby enforcement (requests are decided from `allow_standby`, but no
+  process suspension/queueing happens).
+- Log streaming to the engine (logs stay node-local: stderr + in-memory ring).
+- mTLS between node and engine (replaced later by client certificates).

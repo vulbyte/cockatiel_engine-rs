@@ -258,6 +258,27 @@ pub fn parse_windows_process_json(output: &str) -> Vec<ProcessEntry> {
     out
 }
 
+/// True when the command line has `--port <port>` or `--port=<port>`.
+/// Engine-launched modules always receive the module-facing engine WSS port;
+/// scoping reaping to it prevents one engine (e.g. a temp test engine) from
+/// killing another engine's same-named modules on the same host.
+pub fn has_engine_port_arg(command: &str, port: u16) -> bool {
+    let port = port.to_string();
+    let tokens: Vec<&str> = command.split_whitespace().collect();
+    for (idx, token) in tokens.iter().enumerate() {
+        if *token == "--port" {
+            if tokens.get(idx + 1).is_some_and(|v| *v == port) {
+                return true;
+            }
+        } else if let Some(value) = token.strip_prefix("--port=") {
+            if value == port {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// True when the command line has `--name <name>` or `--name=<name>`.
 pub fn has_module_name_arg(command: &str, name: &str) -> bool {
     let tokens: Vec<&str> = command.split_whitespace().collect();
@@ -360,6 +381,7 @@ pub fn classify_stale(
     port_holders: &[PortHolder],
     modules: &[KnownModule],
     self_pid: u32,
+    engine_port: u16,
 ) -> StaleScan {
     let command_by_pid: HashMap<u32, &str> = processes
         .iter()
@@ -376,6 +398,11 @@ pub fn classify_stale(
             .iter()
             .find(|m| has_module_name_arg(&process.command, &m.name))
         {
+            // Only reap instances launched by THIS engine (same module-facing
+            // port); another engine on the host may run the same module name.
+            if engine_port != 0 && !has_engine_port_arg(&process.command, engine_port) {
+                continue;
+            }
             target_reasons
                 .entry(process.pid)
                 .or_default()
@@ -396,6 +423,21 @@ pub fn classify_stale(
             .iter()
             .find(|m| command_matches_module(command, m))
         {
+            if engine_port != 0 && !has_engine_port_arg(command, engine_port) {
+                // Another engine's module holds this fixed port; report it as
+                // unknown instead of killing a different stack's process.
+                if !unknown
+                    .iter()
+                    .any(|u| u.pid == holder.pid && u.port == holder.port)
+                {
+                    unknown.push(UnknownPortHolder {
+                        port: holder.port,
+                        pid: holder.pid,
+                        command: command.to_string(),
+                    });
+                }
+                continue;
+            }
             target_reasons
                 .entry(holder.pid)
                 .or_default()
@@ -593,6 +635,7 @@ pub fn terminate_pid(pid: u32, plan: &[EscalationStep; 2]) -> bool {
 pub fn reap_stale_modules<F: FnMut(String)>(
     data_root: &Path,
     discovered: &[KnownModule],
+    engine_port: u16,
     log: &mut F,
 ) -> StaleScan {
     let modules = merge_modules(discovered);
@@ -607,7 +650,13 @@ pub fn reap_stale_modules<F: FnMut(String)>(
             });
         }
     }
-    let scan = classify_stale(&processes, &holders, &modules, std::process::id());
+    let scan = classify_stale(
+        &processes,
+        &holders,
+        &modules,
+        std::process::id(),
+        engine_port,
+    );
     for unknown in &scan.unknown_port_holders {
         let command = if unknown.command.is_empty() {
             "command unavailable"
@@ -711,7 +760,7 @@ LISTEN 0 128 0.0.0.0:9740 0.0.0.0:* users:((\"web_chat_rs\",pid=222,fd=8))\r
         let processes = vec![
             ProcessEntry {
                 pid: 10,
-                command: "cargo run --release -- --name web-chat".to_string(),
+                command: "cargo run --release -- --name web-chat --port 9734".to_string(),
             },
             ProcessEntry {
                 pid: 20,
@@ -723,19 +772,28 @@ LISTEN 0 128 0.0.0.0:9740 0.0.0.0:* users:((\"web_chat_rs\",pid=222,fd=8))\r
             },
             ProcessEntry {
                 pid: 40,
-                command: "/repo/modules/cockatiel_module-web_chat-rs/target/release/web_chat_rs".to_string(),
+                command: "/repo/modules/cockatiel_module-web_chat-rs/target/release/web_chat_rs --port 9734".to_string(),
             },
             ProcessEntry {
                 pid: 50,
                 command: "engine --name web-chat".to_string(),
+            },
+            ProcessEntry {
+                pid: 60,
+                command: "cargo run --release -- --name web-chat --port 19734".to_string(),
+            },
+            ProcessEntry {
+                pid: 61,
+                command: "/repo/modules/cockatiel_module-web_chat-rs/target/release/web_chat_rs --port 19734".to_string(),
             },
         ];
         let holders = vec![
             PortHolder { port: 9735, pid: 40 },
             PortHolder { port: 9740, pid: 30 },
             PortHolder { port: 9737, pid: 999 },
+            PortHolder { port: 18001, pid: 61 },
         ];
-        let scan = classify_stale(&processes, &holders, &modules, 50);
+        let scan = classify_stale(&processes, &holders, &modules, 50, 9734);
         let pids: Vec<u32> = scan.targets.iter().map(|t| t.pid).collect();
         assert_eq!(pids, vec![10, 40]);
         assert!(scan.targets[1].reason.contains("holds port 9735"));
@@ -744,11 +802,17 @@ LISTEN 0 128 0.0.0.0:9740 0.0.0.0:* users:((\"web_chat_rs\",pid=222,fd=8))\r
             .iter()
             .map(|u| (u.port, u.pid))
             .collect();
-        assert_eq!(unknown, vec![(9737, 999), (9740, 30)]);
+        assert_eq!(unknown, vec![(9737, 999), (9740, 30), (18001, 61)]);
         assert!(
             !pids.contains(&50),
             "self pid must never be a target even if its command mentions a module"
         );
+        assert!(
+            !pids.contains(&60) && !pids.contains(&61),
+            "modules belonging to another engine's port must not be reaped"
+        );
+        assert!(has_engine_port_arg("bin --port=9734 --name x", 9734));
+        assert!(!has_engine_port_arg("bin --port 19734 --name x", 9734));
     }
 
     #[test]

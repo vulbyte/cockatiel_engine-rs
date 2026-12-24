@@ -128,6 +128,37 @@ pub fn validate_config_json(bytes: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("invalid config_json: {e}"))
 }
 
+/// The engine address a module should dial. The engine sends the module-facing
+/// address inside `config_json` (`ip`/`port`); the node's own `engine_ip`/
+/// `engine_port` point at the node-link listener, which speaks NodeEnvelope
+/// rather than the module protocol (and is usually a different port). Fall
+/// back to the node's engine address when `config_json` omits them.
+fn module_connection_target(config: &Config, config_json: &[u8]) -> (String, u16) {
+    let parsed: Option<Value> = if config_json.is_empty() {
+        None
+    } else {
+        serde_json::from_slice(config_json).ok()
+    };
+    let ip = parsed
+        .as_ref()
+        .and_then(|v| v.get("ip"))
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| config.engine_ip.clone());
+    let port = parsed
+        .as_ref()
+        .and_then(|v| v.get("port"))
+        .and_then(|v| {
+            v.as_u64()
+                .and_then(|n| u16::try_from(n).ok())
+                .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u16>().ok()))
+        })
+        .unwrap_or(config.engine_port);
+    (ip, port)
+}
+
 /// Plan a launch: prebuilt manifest binary route (cwd module data dir) wins,
 /// else `launch_command` + `command_flags` (cwd module dir). Connection args
 /// and placement env are appended/injected last; the node auth token is never
@@ -145,11 +176,13 @@ pub fn build_launch_spec(
     env.remove("COCKATIEL_NODE_TOKEN");
 
     let data_dir = module_data_dir(&config.data_dir, module_name)?;
+    let (module_ip, module_port) =
+        module_connection_target(config, &params.config_json);
     let conn_args = [
         "--ip".to_string(),
-        config.engine_ip.clone(),
+        module_ip,
         "--port".to_string(),
-        config.engine_port.to_string(),
+        module_port.to_string(),
         "--name".to_string(),
         module_name.to_string(),
     ];
@@ -481,6 +514,27 @@ mod tests {
             vec!["-c", "echo hi", "--ip", "127.0.0.1", "--port", "9735", "--name", "foo"]
         );
         assert_eq!(spec.cwd, mod_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_spec_uses_engine_port_from_config_json_not_node_link_port() {
+        let dir = temp_dir("spec-cfg-port");
+        let cfg = test_config(&dir);
+        assert_eq!(cfg.engine_port, 9735);
+        let mod_dir = dir.join("mods").join("foo");
+        let manifest: Manifest =
+            serde_json::from_value(serde_json::json!({"name": "foo"})).unwrap();
+        let m = module(&mod_dir, Some(mod_dir.join("foo-bin")), manifest);
+        let params = NodeStartParams {
+            config_json: br#"{"ip":"10.0.0.5","port":19734,"pin":123}"#.to_vec(),
+            ..Default::default()
+        };
+        let spec = build_launch_spec(&cfg, "n", "b", &m, "i", "foo", &params).unwrap();
+        assert_eq!(
+            spec.args,
+            vec!["--ip", "10.0.0.5", "--port", "19734", "--name", "foo"]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
