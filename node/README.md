@@ -49,8 +49,11 @@ All under `data_dir`, written atomically (`0600`):
 - `modules/<name>/config.json` — last `config_json` pushed by the engine via
   `Start` / `ApplyConfig`; used as `cwd` for prebuilt module binaries.
 - **Logs:** no log files. Child stdout/stderr is prefixed
-  `[<module>/<instance>:out|err]` on the node's stderr and kept in a 64 KiB
-  in-memory ring per instance.
+  `[<module>/<instance>:out|err]` on the node's stderr, kept in a 64 KiB
+  in-memory ring per instance, and streamed to the engine as `NodeLogChunk`
+  (≤4 KiB chunks, per-instance monotonic `seq`; bounded log queue drops under
+  flood so heartbeats/reaping never block). Build output is streamed the same
+  way (instance id, else module name).
 
 Module discovery scans `module_paths` (depth ≤ 8) for
 `cockatiel_module_info.json`, skipping `kind != "module"`, malformed, duplicate,
@@ -79,9 +82,13 @@ custom root = pinned `tls_cert` only). Envelopes carry `version`,
 - **Operations:** engine sends `Operation` with idempotent `op_id` (journal
   capped at 4096, completed responses cached across reconnects), epoch fence,
   and per-instance placement-generation fence. Kinds: `Start`, `Stop`,
-  `Restart`, `ApplyConfig`, `StandbyRequest`, `Shutdown`; replies are
+  `Restart`, `Build`, `ApplyConfig`, `StandbyRequest`, `Shutdown`; replies are
   `OperationAck` → `OperationProgress` → `OperationResult` (or
-  `StandbyDecision`). `Build` is rejected `not_implemented`.
+  `StandbyDecision`). `Build` runs the manifest `build_command`/`build_flags`
+  (default `cargo build --release`) in the module dir in a background task,
+  reporting `Building` progress and a bounded output tail on failure; it does
+  not start the module. Builds are serialized per instance/module and killed on
+  shutdown.
 - **Auth:** pinned engine TLS + shared `COCKATIEL_NODE_TOKEN`; the node also
   presents a self-signed client certificate (`<data_dir>/tls/node-cert.pem` +
   `node-key.pem`, generated on first run) so the engine can enforce an mTLS
@@ -93,11 +100,8 @@ custom root = pinned `tls_cert` only). Envelopes carry `version`,
 
 ## Not yet implemented
 
-- Build-on-node (`NodeOpKind::Build` is rejected `not_implemented`; modules
-  need a prebuilt binary or a `launch_command` already present).
 - Standby enforcement (requests are decided from `allow_standby`, but no
   process suspension/queueing happens).
-- Log streaming to the engine (logs stay node-local: stderr + in-memory ring).
 
 ## Notes
 

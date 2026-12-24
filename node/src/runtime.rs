@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use cockatiel_proto::proto::node_envelope::Payload as NodePayload;
 use cockatiel_proto::proto::{
-    NodeEnvelope, NodeInstance, NodeStartParams, NodeStateReport,
+    NodeEnvelope, NodeInstance, NodeLogChunk, NodeStartParams, NodeStateReport,
 };
 use cockatiel_proto::NODE_PROTOCOL_VERSION;
 use tokio::process::Child;
@@ -19,7 +19,7 @@ use crate::config::{Config, now_ms};
 use crate::identity::{EpochStore, Identity};
 use crate::manifest::DiscoveredModule;
 use crate::process::{
-    self, LaunchSpec, LogRing, build_launch_spec, materialize_config, spawn_child,
+    self, LaunchSpec, LogChunkSink, LogRing, build_launch_spec, materialize_config, spawn_child,
     spawn_log_readers,
 };
 use crate::state::{FenceError, InstanceState, InstanceTable, OpJournal};
@@ -32,6 +32,42 @@ pub struct NodeCore {
     pub journal: Mutex<OpJournal>,
     pub runtime: tokio::sync::Mutex<RuntimeState>,
     pub report_seq: AtomicU32,
+    outbound: Arc<Mutex<Option<Outbound>>>,
+    log_seqs: Arc<Mutex<HashMap<String, u64>>>,
+    build_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    active_builds: Arc<Mutex<HashMap<String, u32>>>,
+}
+
+/// Cloned handle used by child log readers to stream chunks to the engine.
+#[derive(Clone)]
+pub struct LogEmitter {
+    outbound: Arc<Mutex<Option<Outbound>>>,
+    seqs: Arc<Mutex<HashMap<String, u64>>>,
+    instance_id: String,
+}
+
+impl LogEmitter {
+    pub fn emit(&self, data: &[u8]) {
+        if data.is_empty() {
+            return;
+        }
+        let outbound = match self.outbound.lock() {
+            Ok(guard) => guard.as_ref().cloned(),
+            Err(_) => None,
+        };
+        let Some(outbound) = outbound else {
+            return;
+        };
+        let seq = match self.seqs.lock() {
+            Ok(mut seqs) => {
+                let entry = seqs.entry(self.instance_id.clone()).or_insert(0);
+                *entry = entry.wrapping_add(1);
+                *entry
+            }
+            Err(_) => return,
+        };
+        outbound.send_log_chunk(&self.instance_id, seq, data.to_vec(), false);
+    }
 }
 
 #[derive(Default)]
@@ -59,6 +95,58 @@ impl NodeCore {
             journal: Mutex::new(OpJournal::new(4096)),
             runtime: tokio::sync::Mutex::new(RuntimeState::default()),
             report_seq: AtomicU32::new(0),
+            outbound: Arc::new(Mutex::new(None)),
+            log_seqs: Arc::new(Mutex::new(HashMap::new())),
+            build_locks: Arc::new(Mutex::new(HashMap::new())),
+            active_builds: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn set_outbound(&self, outbound: Outbound) {
+        if let Ok(mut guard) = self.outbound.lock() {
+            *guard = Some(outbound);
+        }
+    }
+
+    pub fn log_emitter(&self, instance_id: impl Into<String>) -> LogEmitter {
+        LogEmitter {
+            outbound: self.outbound.clone(),
+            seqs: self.log_seqs.clone(),
+            instance_id: instance_id.into(),
+        }
+    }
+
+    pub fn build_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.build_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub fn register_build_pid(&self, key: &str, pid: u32) {
+        if let Ok(mut builds) = self.active_builds.lock() {
+            builds.insert(key.to_string(), pid);
+        }
+    }
+
+    pub fn unregister_build(&self, key: &str) {
+        if let Ok(mut builds) = self.active_builds.lock() {
+            builds.remove(key);
+        }
+    }
+
+    /// Kill any in-flight build process groups (best-effort, on shutdown).
+    pub fn cancel_builds(&self) {
+        let pids: Vec<u32> = match self.active_builds.lock() {
+            Ok(builds) => builds.values().copied().collect(),
+            Err(_) => Vec::new(),
+        };
+        for pid in pids {
+            #[cfg(unix)]
+            process::send_kill(pid);
+            #[cfg(not(unix))]
+            let _ = pid;
         }
     }
 
@@ -225,7 +313,14 @@ pub async fn spawn_instance(
         return Err(StartError::Spawn("child exited before pid was assigned".to_string()));
     };
     let log = Arc::new(Mutex::new(LogRing::new(process::LOG_RING_CAP)));
-    spawn_log_readers(&mut child, log.clone(), format!("{module_name}/{instance_id}"));
+    let emitter = core.log_emitter(instance_id.to_string());
+    let sink: LogChunkSink = Arc::new(move |chunk: &[u8]| emitter.emit(chunk));
+    let _ = spawn_log_readers(
+        &mut child,
+        log.clone(),
+        format!("{module_name}/{instance_id}"),
+        Some(sink),
+    );
 
     let mut rt = core.runtime.lock().await;
     rt.table.mark_running(instance_id, pid, now_ms());
@@ -522,6 +617,7 @@ pub enum OutMsg {
 #[derive(Clone)]
 pub struct Outbound {
     tx: mpsc::UnboundedSender<OutMsg>,
+    log_tx: Option<mpsc::Sender<Box<NodeEnvelope>>>,
     seq: Arc<AtomicU64>,
     node_id: String,
     epoch: Arc<AtomicU64>,
@@ -535,23 +631,67 @@ impl Outbound {
     ) -> Outbound {
         Outbound {
             tx,
+            log_tx: None,
             seq: Arc::new(AtomicU64::new(0)),
             node_id,
             epoch,
         }
     }
 
-    pub fn send(&self, payload: NodePayload, correlation: Option<&str>) {
+    /// Like [`Outbound::new`] but routes log chunks through a bounded channel
+    /// so a log flood is dropped instead of growing the control queue.
+    pub fn new_with_log_channel(
+        tx: mpsc::UnboundedSender<OutMsg>,
+        log_tx: mpsc::Sender<Box<NodeEnvelope>>,
+        node_id: String,
+        epoch: Arc<AtomicU64>,
+    ) -> Outbound {
+        Outbound {
+            tx,
+            log_tx: Some(log_tx),
+            seq: Arc::new(AtomicU64::new(0)),
+            node_id,
+            epoch,
+        }
+    }
+
+    fn envelope(&self, payload: NodePayload, correlation: Option<&str>) -> NodeEnvelope {
         let seq = self.seq.fetch_add(1, Ordering::SeqCst) + 1;
-        let envelope = NodeEnvelope {
+        NodeEnvelope {
             version: NODE_PROTOCOL_VERSION,
             engine_epoch: self.epoch.load(Ordering::SeqCst),
             node_id: self.node_id.clone(),
             correlation_id: correlation.unwrap_or("").to_string(),
             seq,
             payload: Some(payload),
-        };
+        }
+    }
+
+    pub fn send(&self, payload: NodePayload, correlation: Option<&str>) {
+        let envelope = self.envelope(payload, correlation);
         let _ = self.tx.send(OutMsg::Envelope(Box::new(envelope)));
+    }
+
+    /// Send a `NodeLogChunk`. Returns false when dropped (full bounded log
+    /// queue or closed channel); never blocks.
+    pub fn send_log_chunk(
+        &self,
+        instance_id: &str,
+        seq: u64,
+        data: Vec<u8>,
+        truncated: bool,
+    ) -> bool {
+        let payload = NodePayload::LogChunk(NodeLogChunk {
+            instance_id: instance_id.to_string(),
+            seq,
+            data,
+            truncated,
+        });
+        let envelope = Box::new(self.envelope(payload, None));
+        match &self.log_tx {
+            Some(tx) => tx.try_send(envelope).is_ok(),
+            None => self.tx.send(OutMsg::Envelope(envelope)).is_ok(),
+        }
     }
 
     /// Send a Close marker after all queued envelopes and wait for the writer
@@ -658,6 +798,14 @@ mod tests {
     async fn spawns_logs_and_stops_fake_module() {
         let dir = temp_dir("proc-run");
         let core = test_core(&dir);
+        let (tx, _control_rx) = mpsc::unbounded_channel();
+        let (log_tx, mut log_rx) = mpsc::channel(64);
+        core.set_outbound(Outbound::new_with_log_channel(
+            tx,
+            log_tx,
+            core.identity.node_id.clone(),
+            core.current_epoch.clone(),
+        ));
         let module = write_fake_module(&dir, "fake", "echo hello-from-module; sleep 30");
 
         let pid = plan_and_spawn(&core, &module, "inst-1", "fake", NodeStartParams::default(), 1)
@@ -666,16 +814,29 @@ mod tests {
         assert!(pid > 0);
 
         let mut seen = false;
+        let mut saw_chunk = false;
         for _ in 0..100 {
+            while let Ok(env) = log_rx.try_recv() {
+                if let Some(NodePayload::LogChunk(chunk)) = &env.payload
+                    && String::from_utf8_lossy(&chunk.data).contains("hello-from-module")
+                {
+                    assert_eq!(chunk.instance_id, "inst-1");
+                    assert!(chunk.seq >= 1);
+                    saw_chunk = true;
+                }
+            }
             if let Some(log) = core.log_snapshot("inst-1").await
                 && String::from_utf8_lossy(&log).contains("hello-from-module")
             {
                 seen = true;
+            }
+            if seen && saw_chunk {
                 break;
             }
             sleep(Duration::from_millis(20)).await;
         }
         assert!(seen, "expected module stdout in bounded log ring");
+        assert!(saw_chunk, "expected NodeLogChunk streamed via outbound");
 
         {
             let rt = core.runtime.lock().await;

@@ -1,6 +1,7 @@
 //! V1 NodeEnvelope protocol client: pinned-TLS WebSocket session, registration,
 //! heartbeats, inventory/state reports, and operation handling.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -24,8 +25,11 @@ use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, client_async
 
 use crate::config::{DEFAULT_HEARTBEAT_SECS, now_ms};
 use crate::identity::AckEpochDecision;
-use crate::manifest::{build_inventory, resolve_module};
-use crate::process::{build_launch_spec, materialize_config, parse_env_json, validate_config_json};
+use crate::manifest::{DiscoveredModule, build_inventory, resolve_module};
+use crate::process::{
+    LaunchSpec, LogChunkSink, LogRing, build_launch_spec, materialize_config, parse_env_json,
+    spawn_child, spawn_log_readers, validate_config_json,
+};
 use crate::runtime::{
     NodeCore, OutMsg, Outbound, StartError, poll_children, spawn_instance, stop_all,
     stop_instance,
@@ -39,6 +43,10 @@ const STATE_REPORT_INTERVAL_SECS: u64 = 10;
 const MONITOR_INTERVAL_MS: u64 = 500;
 const REGISTER_ACK_TIMEOUT_SECS: u64 = 15;
 const CONNECT_TIMEOUT_SECS: u64 = 10;
+const LOG_QUEUE_CAP: usize = 64;
+const DEFAULT_BUILD_TIMEOUT_SECS: u32 = 600;
+const BUILD_TAIL_CAP: usize = 8 * 1024;
+const RESULT_REASON_MAX_CHARS: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionOutcome {
@@ -87,10 +95,10 @@ fn pinned_tls_config(
     ))
     .map_err(|e| format!("parse node TLS key: {e}"))?
     .ok_or_else(|| format!("no private key found in {}", client_key_path.display()))?;
-    Ok(rustls::ClientConfig::builder()
+    rustls::ClientConfig::builder()
         .with_root_certificates(roots)
         .with_client_auth_cert(client_certs, client_key)
-        .map_err(|e| format!("build node TLS client config: {e}"))?)
+        .map_err(|e| format!("build node TLS client config: {e}"))
 }
 
 /// Connect TCP to `engine_ip:engine_port` but verify/SNI as `localhost` (the
@@ -161,10 +169,29 @@ pub async fn run_session(
     let (mut sink, mut stream) = ws.split();
 
     let (tx, mut rx) = mpsc::unbounded_channel::<OutMsg>();
+    let (log_tx, mut log_rx) = mpsc::channel::<Box<NodeEnvelope>>(LOG_QUEUE_CAP);
     let writer = tokio::spawn(async move {
-        while let Some(msg) = rx.recv().await {
-            match msg {
-                OutMsg::Envelope(env) => {
+        loop {
+            tokio::select! {
+                biased;
+                msg = rx.recv() => match msg {
+                    Some(OutMsg::Envelope(env)) => {
+                        let mut buf = Vec::with_capacity(env.encoded_len());
+                        if env.encode(&mut buf).is_err() {
+                            break;
+                        }
+                        if sink.send(Message::Binary(buf)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(OutMsg::Close(ack)) => {
+                        let _ = sink.close().await;
+                        let _ = ack.send(());
+                        break;
+                    }
+                    None => break,
+                },
+                Some(env) = log_rx.recv() => {
                     let mut buf = Vec::with_capacity(env.encoded_len());
                     if env.encode(&mut buf).is_err() {
                         break;
@@ -173,20 +200,17 @@ pub async fn run_session(
                         break;
                     }
                 }
-                OutMsg::Close(ack) => {
-                    let _ = sink.close().await;
-                    let _ = ack.send(());
-                    break;
-                }
             }
         }
     });
 
-    let outbound = Outbound::new(
+    let outbound = Outbound::new_with_log_channel(
         tx.clone(),
+        log_tx,
         core.identity.node_id.clone(),
         core.current_epoch.clone(),
     );
+    core.set_outbound(outbound.clone());
 
     // Reconnect: let unfinished in-flight ops be retried by the engine, keep
     // completed idempotency caches, and refresh identity/epoch on register.
@@ -611,16 +635,7 @@ pub async fn process_operation(
             OpAction::Continue
         }
         NodeOpKind::Build => {
-            let op_id = op.op_id.clone();
-            let instance_id = op.instance_id.clone();
-            reject_op(
-                core,
-                outbound,
-                &op_id,
-                &instance_id,
-                "not_implemented",
-                "not_implemented",
-            );
+            handle_build(core, outbound, op).await;
             OpAction::Continue
         }
         NodeOpKind::ApplyConfig => {
@@ -642,6 +657,7 @@ pub async fn process_operation(
                 NodeOpOutcome::Accepted,
                 "",
             );
+            core.cancel_builds();
             stop_all(core, true, 2).await;
             emit_result(
                 core,
@@ -894,6 +910,219 @@ async fn handle_start(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperati
     }
     emit_state_report(core, outbound).await;
     finish_op(core, &op_id);
+}
+
+fn truncate_tail(s: &str, max_chars: usize) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
+        s.to_string()
+    } else {
+        s.chars().skip(count - max_chars).collect()
+    }
+}
+
+fn build_command_spec(module: &DiscoveredModule) -> (String, Vec<String>) {
+    let cmd = module.manifest.build_command.trim();
+    let (program, mut args) = if cmd.is_empty() {
+        ("cargo".to_string(), Vec::new())
+    } else {
+        let mut parts = cmd.split_whitespace();
+        let program = parts.next().unwrap_or("cargo").to_string();
+        (program, parts.map(String::from).collect())
+    };
+    if module.manifest.build_flags.is_empty() {
+        if cmd.is_empty() {
+            args.extend(["build".to_string(), "--release".to_string()]);
+        }
+    } else {
+        args.extend(module.manifest.build_flags.iter().cloned());
+    }
+    (program, args)
+}
+
+async fn handle_build(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperation) {
+    let op_id = op.op_id.clone();
+    let instance_id = op.instance_id.trim().to_string();
+    let module_name = op.module_name.trim().to_string();
+    if module_name.is_empty() {
+        reject_op(
+            core,
+            outbound,
+            &op_id,
+            &instance_id,
+            "invalid_request",
+            "invalid_request",
+        );
+        return;
+    }
+    if op.params.is_some() {
+        reject_op(
+            core,
+            outbound,
+            &op_id,
+            &instance_id,
+            "invalid_request",
+            "invalid_params",
+        );
+        return;
+    }
+
+    let Some(module) = resolve_module(&core.config.module_paths, &module_name) else {
+        reject_op(
+            core,
+            outbound,
+            &op_id,
+            &instance_id,
+            "instance_not_found",
+            "module_not_found",
+        );
+        return;
+    };
+
+    let (program, args) = build_command_spec(&module);
+    let timeout_secs = if op.timeout_secs == 0 {
+        DEFAULT_BUILD_TIMEOUT_SECS
+    } else {
+        op.timeout_secs
+    };
+    let log_instance_id = if instance_id.is_empty() {
+        module_name.clone()
+    } else {
+        instance_id.clone()
+    };
+    let serial_key = if instance_id.is_empty() {
+        format!("module:{module_name}")
+    } else {
+        format!("instance:{instance_id}")
+    };
+    let serial = core.build_lock(&serial_key);
+    let core_task = Arc::clone(core);
+    let outbound_task = outbound.clone();
+
+    emit_ack(
+        core,
+        outbound,
+        &op_id,
+        &instance_id,
+        NodeOpOutcome::Accepted,
+        "",
+    );
+    emit_progress(outbound, &op_id, InstanceState::Building, "build", "", 0);
+
+    tokio::spawn(async move {
+        let _serial_guard = serial.lock().await;
+        let spec = LaunchSpec {
+            program,
+            args,
+            cwd: module.dir.clone(),
+            env: BTreeMap::new(),
+            data_dir: module.dir.clone(),
+        };
+        let mut child = match spawn_child(&spec) {
+            Ok(child) => child,
+            Err(e) => {
+                let reason = truncate_tail(
+                    &format!("spawn {}: {e}", spec.program),
+                    RESULT_REASON_MAX_CHARS,
+                );
+                emit_result(
+                    &core_task,
+                    &outbound_task,
+                    &op_id,
+                    NodeOpOutcome::Failed,
+                    &reason,
+                    0,
+                    "spawn_failed",
+                );
+                finish_op(&core_task, &op_id);
+                return;
+            }
+        };
+        let pid = child.id();
+        if let Some(pid) = pid {
+            core_task.register_build_pid(&op_id, pid);
+        }
+        let ring = Arc::new(std::sync::Mutex::new(LogRing::new(BUILD_TAIL_CAP)));
+        let emitter = core_task.log_emitter(log_instance_id.clone());
+        let sink: LogChunkSink = Arc::new(move |chunk: &[u8]| emitter.emit(chunk));
+        let handles = spawn_log_readers(
+            &mut child,
+            ring.clone(),
+            format!("{module_name}:build"),
+            Some(sink),
+        );
+
+        let wait = tokio::time::timeout(
+            Duration::from_secs(timeout_secs as u64),
+            child.wait(),
+        )
+        .await;
+
+        let (outcome, reason, exit_code, error_code) = match wait {
+            Ok(Ok(status)) => {
+                for handle in handles {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+                }
+                let code = status.code().unwrap_or(-1);
+                if code == 0 {
+                    (NodeOpOutcome::Succeeded, String::new(), 0, "")
+                } else {
+                    let tail = ring
+                        .lock()
+                        .map(|ring| {
+                            String::from_utf8_lossy(&ring.snapshot())
+                                .trim()
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    let reason = if tail.is_empty() {
+                        format!("build exited with code {code}")
+                    } else {
+                        truncate_tail(&tail, RESULT_REASON_MAX_CHARS)
+                    };
+                    (NodeOpOutcome::Failed, reason, code, "build_failed")
+                }
+            }
+            Ok(Err(e)) => {
+                for handle in handles {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+                }
+                let reason =
+                    truncate_tail(&format!("wait for build: {e}"), RESULT_REASON_MAX_CHARS);
+                (NodeOpOutcome::Failed, reason, -1, "internal")
+            }
+            Err(_) => {
+                if let Some(pid) = pid {
+                    crate::process::send_kill(pid);
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                } else {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                }
+                for handle in handles {
+                    let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+                }
+                (
+                    NodeOpOutcome::Failed,
+                    format!("build timed out after {timeout_secs}s"),
+                    -1,
+                    "timeout",
+                )
+            }
+        };
+        core_task.unregister_build(&op_id);
+        emit_result(
+            &core_task,
+            &outbound_task,
+            &op_id,
+            outcome,
+            &reason,
+            exit_code,
+            error_code,
+        );
+        finish_op(&core_task, &op_id);
+    });
 }
 
 async fn handle_stop(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperation) {
@@ -1490,6 +1719,7 @@ mod tests {
         let core = test_core(dir);
         let (tx, rx) = mpsc::unbounded_channel();
         let outbound = Outbound::new(tx, core.identity.node_id.clone(), core.current_epoch.clone());
+        core.set_outbound(outbound.clone());
         Harness {
             core,
             outbound,
@@ -1507,6 +1737,51 @@ mod tests {
             }
             envelopes
         }
+
+        async fn wait_for_result(
+            &mut self,
+            op_id: &str,
+        ) -> (Vec<NodeEnvelope>, NodeOperationResult) {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut envelopes = Vec::new();
+            loop {
+                while let Ok(msg) = self.rx.try_recv() {
+                    if let OutMsg::Envelope(env) = msg {
+                        envelopes.push(*env);
+                    }
+                }
+                if let Some(result) = envelopes.iter().find_map(|env| match &env.payload {
+                    Some(NodePayload::OperationResult(result)) if result.op_id == op_id => {
+                        Some(result.clone())
+                    }
+                    _ => None,
+                }) {
+                    return (envelopes, result);
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!("timed out waiting for result of op '{op_id}'");
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    }
+
+    fn write_build_module(root: &Path, name: &str, command: &str, flags: &[&str]) {
+        let dir = root.join("mods").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let manifest = serde_json::json!({
+            "name": name,
+            "version": "0.1.0",
+            "launch_command": "sh",
+            "command_flags": ["-c", "sleep 30"],
+            "build_command": command,
+            "build_flags": flags
+        });
+        fs::write(
+            dir.join("cockatiel_module_info.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
     }
 
     fn write_fake_module(root: &Path, name: &str, script: &str) {
@@ -1554,35 +1829,122 @@ mod tests {
             .collect()
     }
 
+    #[cfg(unix)]
     #[tokio::test]
-    async fn build_reports_not_implemented_and_duplicates_replay() {
-        let dir = temp_dir("proto-build");
+    async fn build_runs_manifest_command_streams_logs_and_duplicates_replay() {
+        let dir = temp_dir("proto-build-ok");
         let mut h = harness(&dir);
         h.core.set_epoch(1);
+        write_build_module(
+            &dir,
+            "builder",
+            "sh",
+            &["-c", "echo built > built.txt; echo build-log-line"],
+        );
 
-        let build = op("op-build", NodeOpKind::Build, "inst", "m", 1);
+        let build = op("op-build", NodeOpKind::Build, "inst", "builder", 1);
         assert_eq!(
             process_operation(&h.core, &h.outbound, build.clone()).await,
             OpAction::Continue
         );
-        let first = h.drain();
-        assert_eq!(first.len(), 2);
-        let acks: Vec<_> = first
-            .iter()
-            .filter_map(|e| match &e.payload {
-                Some(NodePayload::OperationAck(a)) => Some(a.clone()),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(acks[0].outcome, NodeOpOutcome::Rejected as i32);
-        assert_eq!(acks[0].reason, "not_implemented");
-        assert_eq!(outcomes(&first), vec![NodeOpOutcome::Rejected, NodeOpOutcome::Rejected]);
+        let (envs, result) = h.wait_for_result("op-build").await;
+        assert_eq!(result.outcome, NodeOpOutcome::Succeeded as i32);
+        assert_eq!(result.exit_code, 0);
+        assert_eq!(
+            fs::read_to_string(dir.join("mods/builder/built.txt"))
+                .unwrap()
+                .trim(),
+            "built"
+        );
+        assert!(envs.iter().any(|env| matches!(
+            &env.payload,
+            Some(NodePayload::OperationAck(ack)) if ack.outcome == NodeOpOutcome::Accepted as i32
+        )));
+        assert!(envs.iter().any(|env| matches!(
+            &env.payload,
+            Some(NodePayload::OperationProgress(progress))
+                if progress.state == InstanceState::Building.to_proto()
+                    && progress.stage == "build"
+        )));
+        assert!(envs.iter().any(|env| matches!(
+            &env.payload,
+            Some(NodePayload::LogChunk(chunk))
+                if String::from_utf8_lossy(&chunk.data).contains("build-log-line")
+        )));
+        {
+            let rt = h.core.runtime.lock().await;
+            assert!(rt.table.get("inst").is_none());
+        }
 
         // Duplicate op_id replays cached ack+result without re-running.
         process_operation(&h.core, &h.outbound, build).await;
         let second = h.drain();
         assert_eq!(second.len(), 2);
+        assert!(second.iter().any(|env| matches!(
+            &env.payload,
+            Some(NodePayload::OperationAck(ack)) if ack.outcome == NodeOpOutcome::Accepted as i32
+        )));
+        assert!(second.iter().any(|env| matches!(
+            &env.payload,
+            Some(NodePayload::OperationResult(res))
+                if res.outcome == NodeOpOutcome::Succeeded as i32
+        )));
+        assert!(!second
+            .iter()
+            .any(|env| matches!(&env.payload, Some(NodePayload::LogChunk(_)))));
         assert_eq!(h.core.journal.lock().unwrap().len(), 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn build_failure_returns_exit_code_and_output_tail() {
+        let dir = temp_dir("proto-build-fail");
+        let mut h = harness(&dir);
+        h.core.set_epoch(1);
+        write_build_module(
+            &dir,
+            "builder",
+            "sh",
+            &["-c", "echo fail-log >&2; exit 3"],
+        );
+
+        let build = op("op-build-fail", NodeOpKind::Build, "inst", "builder", 1);
+        process_operation(&h.core, &h.outbound, build).await;
+        let (envs, result) = h.wait_for_result("op-build-fail").await;
+        assert_eq!(result.outcome, NodeOpOutcome::Failed as i32);
+        assert_eq!(result.exit_code, 3);
+        assert_eq!(result.error_code, "build_failed");
+        assert!(result.reason.contains("fail-log"), "reason was '{}'", result.reason);
+        assert!(envs.iter().any(|env| matches!(
+            &env.payload,
+            Some(NodePayload::LogChunk(chunk))
+                if String::from_utf8_lossy(&chunk.data).contains("fail-log")
+        )));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn build_missing_module_is_rejected() {
+        let dir = temp_dir("proto-build-missing");
+        let mut h = harness(&dir);
+        h.core.set_epoch(1);
+
+        let build = op("op-build-missing", NodeOpKind::Build, "inst", "nope", 1);
+        process_operation(&h.core, &h.outbound, build).await;
+        let envs = h.drain();
+        assert!(envs.iter().any(|env| matches!(
+            &env.payload,
+            Some(NodePayload::OperationAck(ack)) if ack.reason == "instance_not_found"
+        )));
+        assert!(envs.iter().any(|env| matches!(
+            &env.payload,
+            Some(NodePayload::OperationResult(res))
+                if res.outcome == NodeOpOutcome::Rejected as i32
+                    && res.error_code == "module_not_found"
+        )));
 
         let _ = fs::remove_dir_all(&dir);
     }

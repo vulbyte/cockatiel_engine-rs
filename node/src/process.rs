@@ -11,6 +11,7 @@ use cockatiel_proto::proto::NodeStartParams;
 use serde_json::Value;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::{Child, Command};
+use tokio::task::JoinHandle;
 
 use crate::config::{Config, atomic_write};
 use crate::manifest::DiscoveredModule;
@@ -298,26 +299,45 @@ pub fn spawn_child(spec: &LaunchSpec) -> std::io::Result<Child> {
     cmd.spawn()
 }
 
+/// Optional callback receiving each raw stdout/stderr chunk for streaming to
+/// the engine as `NodeLogChunk`. Must be non-blocking (e.g. `try_send`).
+pub type LogChunkSink = Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 /// Attach bounded log readers to the child's stdout/stderr. Output is mirrored
-/// to the node's stderr with a prefix; the ring keeps the last 64KB.
+/// to the node's stderr with a prefix; the ring keeps the last 64KB. Returns
+/// the reader task handles so callers (builds) can wait for EOF.
 pub fn spawn_log_readers(
     child: &mut Child,
     log: Arc<Mutex<LogRing>>,
     instance_prefix: String,
-) {
+    sink: Option<LogChunkSink>,
+) -> Vec<JoinHandle<()>> {
+    let mut handles = Vec::new();
     if let Some(stdout) = child.stdout.take() {
-        spawn_log_reader(stdout, log.clone(), format!("[{instance_prefix}:out]"));
+        handles.push(spawn_log_reader(
+            stdout,
+            log.clone(),
+            format!("[{instance_prefix}:out]"),
+            sink.clone(),
+        ));
     }
     if let Some(stderr) = child.stderr.take() {
-        spawn_log_reader(stderr, log, format!("[{instance_prefix}:err]"));
+        handles.push(spawn_log_reader(
+            stderr,
+            log,
+            format!("[{instance_prefix}:err]"),
+            sink,
+        ));
     }
+    handles
 }
 
 fn spawn_log_reader<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     log: Arc<Mutex<LogRing>>,
     prefix: String,
-) {
+    sink: Option<LogChunkSink>,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
         let mut buf = [0u8; 4096];
         loop {
@@ -332,11 +352,14 @@ fn spawn_log_reader<R: AsyncRead + Unpin + Send + 'static>(
                     for line in text.lines() {
                         eprintln!("{prefix} {line}");
                     }
+                    if let Some(sink) = &sink {
+                        sink(chunk);
+                    }
                 }
                 Err(_) => break,
             }
         }
-    });
+    })
 }
 
 #[cfg(unix)]

@@ -983,17 +983,34 @@ impl NodeHub {
         session_id: u64,
         chunk: &NodeLogChunk,
     ) -> Result<(), String> {
+        const MAX_LOG_CHUNK_BYTES: usize = 4096;
         let mut nodes = self.inner.nodes.lock().unwrap();
         self.touch_session(&mut nodes, node_id, session_id)?;
         drop(nodes);
-        let text = String::from_utf8_lossy(&chunk.data);
+        let data_truncated = chunk.data.len() > MAX_LOG_CHUNK_BYTES;
+        let raw = &chunk.data[..chunk.data.len().min(MAX_LOG_CHUNK_BYTES)];
+        let sanitize = |s: &str| -> String {
+            s.chars()
+                .map(|c| if c.is_control() { ' ' } else { c })
+                .collect()
+        };
+        let text = sanitize(&String::from_utf8_lossy(raw));
         let text = text.trim();
+        let instance_id = sanitize(&chunk.instance_id);
+        let instance_id = instance_id.trim();
         if !text.is_empty() {
+            let prefix = if instance_id.is_empty() {
+                format!("[node:{node_id}]")
+            } else {
+                format!("[node:{node_id}:{instance_id}]")
+            };
             self.log(format!(
-                "[node:{node_id}:{}] {}{}",
-                chunk.instance_id,
-                text,
-                if chunk.truncated { " …" } else { "" }
+                "{prefix} {text}{}",
+                if chunk.truncated || data_truncated {
+                    " …"
+                } else {
+                    ""
+                }
             ));
         }
         Ok(())
@@ -1379,4 +1396,83 @@ async fn handle_node_connection(
     drop(tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_hub(logs: Arc<Mutex<Vec<String>>>) -> NodeHub {
+        let hub = NodeHub::new_with_logger(
+            1,
+            "token",
+            30,
+            1024 * 1024,
+            HashMap::new(),
+            Some(Arc::new(move |line| logs.lock().unwrap().push(line))),
+        );
+        let (tx, _rx) = mpsc::channel(8);
+        let ack = hub.register_node(
+            1,
+            &NodeRegister {
+                identity: Some(NodeIdentity {
+                    node_id: "node-1".into(),
+                    node_boot_id: "boot-1".into(),
+                    name: "node".into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    node_version: "0.1.0".into(),
+                }),
+                protocol_version: NODE_PROTOCOL_VERSION,
+                engine_epoch: 0,
+                auth_token: "token".into(),
+            },
+            tx,
+        );
+        assert!(ack.accepted);
+        hub
+    }
+
+    #[test]
+    fn log_chunk_is_logged_sanitized_and_bounded() {
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let hub = test_hub(logs.clone());
+        hub.record_log_chunk(
+            "node-1",
+            1,
+            &NodeLogChunk {
+                instance_id: "inst-1".into(),
+                seq: 1,
+                data: b"hello\nworld\x1b[31m".to_vec(),
+                truncated: false,
+            },
+        )
+        .unwrap();
+        {
+            let logs = logs.lock().unwrap();
+            let line = logs.iter().find(|l| l.contains("hello")).unwrap();
+            assert!(line.starts_with("[node:node-1:inst-1] "));
+            assert!(line.contains("hello world"));
+            assert!(!line.contains('\n'));
+            assert!(!line.contains('\x1b'));
+        }
+
+        let big = vec![b'x'; 10_000];
+        hub.record_log_chunk(
+            "node-1",
+            1,
+            &NodeLogChunk {
+                instance_id: "inst-1".into(),
+                seq: 2,
+                data: big,
+                truncated: false,
+            },
+        )
+        .unwrap();
+        let logs = logs.lock().unwrap();
+        let line = logs.iter().find(|l| l.contains("xxxx")).unwrap();
+        let body = line.split_once("] ").map(|(_, b)| b).unwrap_or(line);
+        assert!(body.chars().count() <= 4097 + 2);
+        assert!(line.ends_with('…'));
+    }
 }
