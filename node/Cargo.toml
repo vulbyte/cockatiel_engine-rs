@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 description = "Headless Cockatiel placement node daemon (V1 NodeEnvelope adapter)"
 
+[features]
+default = ["iroh-transport"]
+# Optional iroh QUIC tunnel for the node <-> engine link.
+iroh-transport = ["dep:iroh"]
+
 [lib]
 name = "cockatiel_node"
 path = "src/lib.rs"
@@ -26,7 +31,9 @@ tokio = { version = "1.38", features = [
 ] }
 tokio-tungstenite = { version = "0.24", features = ["rustls-tls-webpki-roots"] }
 rustls = "0.23"
+tokio-rustls = "0.26"
 rustls-pemfile = "2"
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"], optional = true }
 futures-util = "0.3"
 prost = "0.14"
 serde = { version = "1.0", features = ["derive"] }

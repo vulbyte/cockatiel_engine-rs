@@ -2,6 +2,8 @@
 
 pub mod config;
 pub mod identity;
+#[cfg(feature = "iroh-transport")]
+pub mod iroh_transport;
 pub mod manifest;
 pub mod process;
 pub mod protocol;

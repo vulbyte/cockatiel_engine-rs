@@ -14,6 +14,12 @@ pub const DEFAULT_ENGINE_IP: &str = "127.0.0.1";
 pub const DEFAULT_ENGINE_PORT: u16 = 9735;
 pub const DEFAULT_HEARTBEAT_SECS: u32 = 5;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransportMode {
+    Wss,
+    Iroh,
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub engine_ip: String,
@@ -25,6 +31,13 @@ pub struct Config {
     pub node_id_override: Option<String>,
     pub module_paths: Vec<PathBuf>,
     pub engine_epoch_file: PathBuf,
+    pub transport: TransportMode,
+    pub iroh_engine_ticket: Option<String>,
+    pub iroh_engine_id: Option<String>,
+    pub iroh_engine_addrs: Vec<std::net::SocketAddr>,
+    pub iroh_relay_url: Option<String>,
+    pub iroh_relay_ca: Option<PathBuf>,
+    pub iroh_node_key: PathBuf,
 }
 
 impl fmt::Debug for Config {
@@ -39,6 +52,13 @@ impl fmt::Debug for Config {
             .field("node_id_override", &self.node_id_override)
             .field("module_paths", &self.module_paths)
             .field("engine_epoch_file", &self.engine_epoch_file)
+            .field("transport", &self.transport)
+            .field("iroh_engine_ticket", &self.iroh_engine_ticket)
+            .field("iroh_engine_id", &self.iroh_engine_id)
+            .field("iroh_engine_addrs", &self.iroh_engine_addrs)
+            .field("iroh_relay_url", &self.iroh_relay_url)
+            .field("iroh_relay_ca", &self.iroh_relay_ca)
+            .field("iroh_node_key", &self.iroh_node_key)
             .finish()
     }
 }
@@ -155,6 +175,97 @@ impl Config {
             .map(|s| expand_tilde(s.trim()))
             .unwrap_or_else(|| data_dir.join("engine_epoch"));
 
+        let iroh_env = env
+            .get("COCKATIEL_IROH")
+            .map(|v| !v.trim().is_empty() && !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+            .unwrap_or(false);
+        let transport_raw = env_string(env, "COCKATIEL_TRANSPORT")
+            .or_else(|| {
+                json_string(
+                    &file,
+                    &["transport", "node_transport", "nodeTransport", "COCKATIEL_TRANSPORT"],
+                )
+            });
+        let transport = match transport_raw.as_deref().map(|s| s.to_ascii_lowercase()) {
+            Some(s) if s == "iroh" => TransportMode::Iroh,
+            Some(s) if s == "wss" || s == "websocket" || s == "direct" || s == "tls" => {
+                TransportMode::Wss
+            }
+            Some(other) => {
+                return Err(format!(
+                    "invalid transport '{other}' (expected 'wss' or 'iroh')"
+                ));
+            }
+            None if iroh_env => TransportMode::Iroh,
+            None => TransportMode::Wss,
+        };
+
+        let iroh_engine_ticket = env_string(env, "COCKATIEL_IROH_ENGINE_TICKET")
+            .or_else(|| env_string(env, "COCKATIEL_IROH_ENGINE_ID_FILE"))
+            .or_else(|| {
+                json_string(
+                    &file,
+                    &[
+                        "iroh_engine_ticket",
+                        "irohEngineTicket",
+                        "COCKATIEL_IROH_ENGINE_TICKET",
+                    ],
+                )
+            });
+        let iroh_engine_id = env_string(env, "COCKATIEL_IROH_ENGINE_ID").or_else(|| {
+            json_string(
+                &file,
+                &["iroh_engine_id", "irohEngineId", "COCKATIEL_IROH_ENGINE_ID"],
+            )
+        });
+        let iroh_engine_addrs = match env_string(env, "COCKATIEL_IROH_ENGINE_ADDRS") {
+            Some(s) => parse_socket_list(&s)?,
+            None => match json_socket_list(
+                &file,
+                &[
+                    "iroh_engine_addrs",
+                    "irohEngineAddrs",
+                    "COCKATIEL_IROH_ENGINE_ADDRS",
+                ],
+            )? {
+                Some(list) => list,
+                None => Vec::new(),
+            },
+        };
+        let iroh_relay_url = env_string(env, "COCKATIEL_IROH_RELAY_URL").or_else(|| {
+            json_string(
+                &file,
+                &["iroh_relay_url", "irohRelayUrl", "COCKATIEL_IROH_RELAY_URL"],
+            )
+        });
+        let iroh_relay_ca = env_string(env, "COCKATIEL_IROH_RELAY_CA")
+            .or_else(|| {
+                json_string(
+                    &file,
+                    &["iroh_relay_ca", "irohRelayCa", "COCKATIEL_IROH_RELAY_CA"],
+                )
+            })
+            .map(|s| expand_tilde(s.trim()));
+        let iroh_node_key = env_string(env, "COCKATIEL_IROH_NODE_KEY")
+            .or_else(|| {
+                json_string(
+                    &file,
+                    &["iroh_node_key", "irohNodeKey", "COCKATIEL_IROH_NODE_KEY"],
+                )
+            })
+            .map(|s| expand_tilde(s.trim()))
+            .unwrap_or_else(|| data_dir.join("iroh_node_key"));
+
+        if transport == TransportMode::Iroh
+            && iroh_engine_ticket.is_none()
+            && iroh_engine_id.is_none()
+        {
+            return Err(
+                "COCKATIEL_TRANSPORT=iroh requires COCKATIEL_IROH_ENGINE_TICKET or COCKATIEL_IROH_ENGINE_ID"
+                    .to_string(),
+            );
+        }
+
         Ok(Config {
             engine_ip,
             engine_port,
@@ -165,6 +276,13 @@ impl Config {
             node_id_override,
             module_paths,
             engine_epoch_file,
+            transport,
+            iroh_engine_ticket,
+            iroh_engine_id,
+            iroh_engine_addrs,
+            iroh_relay_url,
+            iroh_relay_ca,
+            iroh_node_key,
         })
     }
 }
@@ -173,7 +291,10 @@ fn usage() -> String {
     "usage: cockatiel-node [--config <path>]\n\
      env: COCKATIEL_ENGINE_IP, COCKATIEL_ENGINE_PORT, COCKATIEL_TLS_CERT,\n\
      COCKATIEL_NODE_TOKEN, COCKATIEL_NODE_NAME, COCKATIEL_NODE_DATA_DIR,\n\
-     COCKATIEL_NODE_ID, COCKATIEL_MODULE_PATHS, COCKATIEL_NODE_ENGINE_EPOCH_FILE"
+     COCKATIEL_NODE_ID, COCKATIEL_MODULE_PATHS, COCKATIEL_NODE_ENGINE_EPOCH_FILE,\n\
+     COCKATIEL_TRANSPORT=wss|iroh, COCKATIEL_IROH, COCKATIEL_IROH_ENGINE_TICKET,\n\
+     COCKATIEL_IROH_ENGINE_ID, COCKATIEL_IROH_ENGINE_ADDRS,\n\
+     COCKATIEL_IROH_RELAY_URL, COCKATIEL_IROH_RELAY_CA, COCKATIEL_IROH_NODE_KEY"
         .to_string()
 }
 
@@ -181,6 +302,38 @@ fn parse_port(v: &str, name: &str) -> Result<u16, String> {
     v.trim()
         .parse::<u16>()
         .map_err(|e| format!("invalid {name} '{}': {}", v, e))
+}
+
+fn parse_socket_list(raw: &str) -> Result<Vec<std::net::SocketAddr>, String> {
+    raw.split(|c: char| c == ',' || c.is_whitespace())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| {
+            s.parse::<std::net::SocketAddr>()
+                .map_err(|e| format!("invalid socket address '{s}': {e}"))
+        })
+        .collect()
+}
+
+fn json_socket_list(
+    value: &Value,
+    keys: &[&str],
+) -> Result<Option<Vec<std::net::SocketAddr>>, String> {
+    match json_get(value, keys) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(parse_socket_list(s)?)),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::new();
+            for item in items {
+                let s = item
+                    .as_str()
+                    .ok_or_else(|| "iroh_engine_addrs entries must be strings".to_string())?;
+                out.extend(parse_socket_list(s)?);
+            }
+            Ok(Some(out))
+        }
+        Some(_) => Err("iroh_engine_addrs must be a string or array of strings".to_string()),
+    }
 }
 
 fn env_string(env: &HashMap<String, String>, key: &str) -> Option<String> {
@@ -414,6 +567,62 @@ mod tests {
             &env(&[("COCKATIEL_TLS_CERT", "/tmp/cert.pem")]),
         );
         assert!(cfg.is_err());
+    }
+
+    #[test]
+    fn iroh_transport_env_is_opt_in_and_parsed() {
+        let base = env(&[
+            ("COCKATIEL_TLS_CERT", "/tmp/cert.pem"),
+            ("COCKATIEL_NODE_TOKEN", "tok"),
+            ("COCKATIEL_NODE_DATA_DIR", "/tmp/node-data"),
+        ]);
+        let cfg = Config::resolve(None, &base).unwrap();
+        assert_eq!(cfg.transport, TransportMode::Wss);
+        assert_eq!(
+            cfg.iroh_node_key,
+            PathBuf::from("/tmp/node-data/iroh_node_key")
+        );
+
+        let bad = env(&[
+            ("COCKATIEL_TLS_CERT", "/tmp/cert.pem"),
+            ("COCKATIEL_NODE_TOKEN", "tok"),
+            ("COCKATIEL_TRANSPORT", "iroh"),
+        ]);
+        assert!(Config::resolve(None, &bad).is_err());
+
+        let iroh = env(&[
+            ("COCKATIEL_TLS_CERT", "/tmp/cert.pem"),
+            ("COCKATIEL_NODE_TOKEN", "tok"),
+            ("COCKATIEL_TRANSPORT", "iroh"),
+            ("COCKATIEL_IROH_ENGINE_ID", "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"),
+            ("COCKATIEL_IROH_ENGINE_ADDRS", "127.0.0.1:5555, 127.0.0.1:5556"),
+            ("COCKATIEL_IROH_RELAY_URL", "https://relay.local:3340/"),
+            ("COCKATIEL_IROH_RELAY_CA", "/tmp/relay-ca.pem"),
+            ("COCKATIEL_IROH_NODE_KEY", "/tmp/node-iroh.key"),
+        ]);
+        let cfg = Config::resolve(None, &iroh).unwrap();
+        assert_eq!(cfg.transport, TransportMode::Iroh);
+        assert_eq!(
+            cfg.iroh_engine_id.as_deref(),
+            Some("ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6")
+        );
+        assert_eq!(cfg.iroh_engine_addrs.len(), 2);
+        assert_eq!(cfg.iroh_relay_url.as_deref(), Some("https://relay.local:3340/"));
+        assert_eq!(cfg.iroh_relay_ca, Some(PathBuf::from("/tmp/relay-ca.pem")));
+        assert_eq!(cfg.iroh_node_key, PathBuf::from("/tmp/node-iroh.key"));
+
+        let flag = env(&[
+            ("COCKATIEL_TLS_CERT", "/tmp/cert.pem"),
+            ("COCKATIEL_NODE_TOKEN", "tok"),
+            ("COCKATIEL_IROH", "1"),
+            ("COCKATIEL_IROH_ENGINE_TICKET", "/tmp/engine.ticket"),
+        ]);
+        let cfg = Config::resolve(None, &flag).unwrap();
+        assert_eq!(cfg.transport, TransportMode::Iroh);
+        assert_eq!(
+            cfg.iroh_engine_ticket.as_deref(),
+            Some("/tmp/engine.ticket")
+        );
     }
 
     #[test]

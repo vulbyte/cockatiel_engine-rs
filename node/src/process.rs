@@ -409,6 +409,13 @@ mod tests {
             node_id_override: None,
             module_paths: vec![dir.join("mods")],
             engine_epoch_file: dir.join("data").join("engine_epoch"),
+            transport: crate::config::TransportMode::Wss,
+            iroh_engine_ticket: None,
+            iroh_engine_id: None,
+            iroh_engine_addrs: Vec::new(),
+            iroh_relay_url: None,
+            iroh_relay_ca: None,
+            iroh_node_key: dir.join("data").join("iroh_node_key"),
         }
     }
 

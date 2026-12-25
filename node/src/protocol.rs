@@ -17,13 +17,16 @@ use cockatiel_proto::proto::{
 };
 use futures_util::{SinkExt, StreamExt};
 use prost::Message as ProstMessage;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
+use tokio_rustls::TlsConnector;
+use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
-use tokio_tungstenite::{Connector, MaybeTlsStream, WebSocketStream, client_async_tls_with_config};
+use tokio_tungstenite::{WebSocketStream, client_async};
 
-use crate::config::{DEFAULT_HEARTBEAT_SECS, now_ms};
+use crate::config::{DEFAULT_HEARTBEAT_SECS, TransportMode, now_ms};
 use crate::identity::AckEpochDecision;
 use crate::manifest::{DiscoveredModule, build_inventory, resolve_module};
 use crate::process::{
@@ -36,7 +39,11 @@ use crate::runtime::{
 };
 use crate::state::{InstanceState, StandbyOutcome};
 
-pub type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+pub trait IoStream: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> IoStream for T {}
+
+pub type BoxedIo = Box<dyn IoStream>;
+pub type WsStream = WebSocketStream<tokio_rustls::client::TlsStream<BoxedIo>>;
 
 const INVENTORY_INTERVAL_SECS: u64 = 30;
 const STATE_REPORT_INTERVAL_SECS: u64 = 10;
@@ -101,34 +108,77 @@ fn pinned_tls_config(
         .map_err(|e| format!("build node TLS client config: {e}"))
 }
 
-/// Connect TCP to `engine_ip:engine_port` but verify/SNI as `localhost` (the
-/// engine cert's SAN), using a pinned custom root.
+/// Open the transport byte stream to the engine: direct TCP for WSS (default)
+/// or a bidirectional iroh QUIC stream when configured.
+async fn connect_transport(core: &NodeCore) -> Result<BoxedIo, String> {
+    match core.config.transport {
+        TransportMode::Wss => {
+            let addr = format!("{}:{}", core.config.engine_ip, core.config.engine_port);
+            let tcp = tokio::time::timeout(
+                Duration::from_secs(CONNECT_TIMEOUT_SECS),
+                TcpStream::connect(&addr),
+            )
+            .await
+            .map_err(|_| format!("connect {addr} timed out"))?
+            .map_err(|e| format!("connect {addr}: {e}"))?;
+            Ok(Box::new(tcp))
+        }
+        TransportMode::Iroh => {
+            #[cfg(feature = "iroh-transport")]
+            {
+                let endpoint = core
+                    .iroh_endpoint
+                    .get_or_try_init(|| async {
+                        crate::iroh_transport::build_endpoint(&core.config).await
+                    })
+                    .await
+                    .map_err(|e| e)?;
+                let addr = crate::iroh_transport::load_engine_endpoint_addr(&core.config)?;
+                let stream = crate::iroh_transport::connect_stream(endpoint, &addr).await?;
+                Ok(Box::new(stream))
+            }
+            #[cfg(not(feature = "iroh-transport"))]
+            {
+                Err(
+                    "COCKATIEL_TRANSPORT=iroh requires a build with the iroh-transport feature"
+                        .to_string(),
+                )
+            }
+        }
+    }
+}
+
+/// Connect to the engine (direct TCP or iroh) but verify/SNI as `localhost`
+/// (the engine cert's SAN), using a pinned custom root, then run the same WSS
+/// session over it. iroh therefore layers pinned TLS + WebSocket over QUIC.
 async fn connect_ws(core: &NodeCore) -> Result<WsStream, String> {
     let tls_cfg = pinned_tls_config(
         &core.config.tls_cert,
         &crate::tls_identity::cert_path(&core.config.data_dir),
         &crate::tls_identity::key_path(&core.config.data_dir),
     )?;
-    let addr = format!("{}:{}", core.config.engine_ip, core.config.engine_port);
-    let tcp = tokio::time::timeout(
+    let io = connect_transport(core).await?;
+    let connector = TlsConnector::from(Arc::new(tls_cfg));
+    let domain = ServerName::try_from("localhost".to_string())
+        .map_err(|e| format!("invalid TLS server name: {e}"))?;
+    let tls = tokio::time::timeout(
         Duration::from_secs(CONNECT_TIMEOUT_SECS),
-        TcpStream::connect(&addr),
+        connector.connect(domain, io),
     )
     .await
-    .map_err(|_| format!("connect {addr} timed out"))?
-    .map_err(|e| format!("connect {addr}: {e}"))?;
+    .map_err(|_| "TLS handshake timed out".to_string())?
+    .map_err(|e| format!("TLS handshake failed: {e}"))?;
 
     let request = format!("wss://localhost:{}/", core.config.engine_port)
         .into_client_request()
         .map_err(|e| format!("build websocket request: {e}"))?;
-    let connector = Connector::Rustls(Arc::new(tls_cfg));
     let (ws, _resp) = tokio::time::timeout(
         Duration::from_secs(CONNECT_TIMEOUT_SECS),
-        client_async_tls_with_config(request, tcp, None, Some(connector)),
+        client_async(request, tls),
     )
     .await
-    .map_err(|_| "TLS websocket handshake timed out".to_string())?
-    .map_err(|e| format!("TLS websocket handshake failed: {e}"))?;
+    .map_err(|_| "websocket handshake timed out".to_string())?
+    .map_err(|e| format!("websocket handshake failed: {e}"))?;
     Ok(ws)
 }
 
@@ -377,9 +427,7 @@ pub async fn run_session(
 }
 
 async fn wait_register_ack(
-    stream: &mut futures_util::stream::SplitStream<
-        WebSocketStream<MaybeTlsStream<TcpStream>>,
-    >,
+    stream: &mut futures_util::stream::SplitStream<WsStream>,
 ) -> Result<NodeRegisterAck, String> {
     let fut = async {
         loop {
@@ -1696,6 +1744,13 @@ mod tests {
             node_id_override: None,
             module_paths: vec![dir.join("mods")],
             engine_epoch_file: dir.join("data").join("engine_epoch"),
+            transport: crate::config::TransportMode::Wss,
+            iroh_engine_ticket: None,
+            iroh_engine_id: None,
+            iroh_engine_addrs: Vec::new(),
+            iroh_relay_url: None,
+            iroh_relay_ca: None,
+            iroh_node_key: dir.join("data").join("iroh_node_key"),
         };
         let identity = Identity {
             node_id: "node-1".into(),

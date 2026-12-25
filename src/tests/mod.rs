@@ -15,6 +15,8 @@ mod event_tests;
 mod handshake_tests;
 mod ingest_fetch_tests;
 mod integrity_tests;
+#[cfg(feature = "iroh-transport")]
+mod iroh_transport_tests;
 mod module_rescan_tests;
 mod node_link_tests;
 mod pause_tests;

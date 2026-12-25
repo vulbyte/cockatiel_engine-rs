@@ -36,6 +36,9 @@ mod tls;
 
 mod node_link;
 
+#[cfg(feature = "iroh-transport")]
+mod iroh_transport;
+
 mod config;
 use config::{Config, ConfigState, get_config, verify_config};
 
@@ -3586,6 +3589,65 @@ cockatiel
         }
     }
 
+    #[cfg(feature = "iroh-transport")]
+    let mut iroh_handle: Option<iroh_transport::IrohTransportHandle> = None;
+    #[cfg(feature = "iroh-transport")]
+    {
+        let iroh_env: HashMap<String, String> = env::vars().collect();
+        let iroh_config_dir = config_state
+            .lock()
+            .unwrap()
+            .path
+            .parent()
+            .unwrap_or(Path::new("."))
+            .to_path_buf();
+        match iroh_transport::IrohTransportConfig::from_env(&iroh_env, &iroh_config_dir) {
+            Ok(iroh_cfg) if iroh_cfg.enabled => {
+                if let Some(node_handle) = node_listener.as_ref() {
+                    let logger_state = Arc::clone(&ui_state);
+                    let logger: node_link::NodeLogFn = Arc::new(move |line: String| {
+                        log_event_broadcast(&logger_state, line);
+                    });
+                    match iroh_transport::spawn_transport(
+                        &iroh_cfg,
+                        node_handle.local_addr,
+                        logger,
+                    )
+                    .await
+                    {
+                        Ok(handle) => {
+                            log_event_broadcast(
+                                &ui_state,
+                                format!(
+                                    "[iroh] node link transport enabled (ticket {})",
+                                    handle.ticket_path.display()
+                                ),
+                            );
+                            iroh_handle = Some(handle);
+                        }
+                        Err(e) => {
+                            log_event_broadcast(
+                                &ui_state,
+                                format!("[iroh] failed to start iroh transport: {e}"),
+                            );
+                            return Err(e.into());
+                        }
+                    }
+                } else {
+                    log_event_broadcast(
+                        &ui_state,
+                        "[iroh] disabled: node link is disabled (COCKATIEL_NODE_TOKEN unset)",
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(e) => {
+                log_event_broadcast(&ui_state, format!("[iroh] invalid config: {e}"));
+                return Err(e.into());
+            }
+        }
+    }
+
     let prompt_routes: SharedPromptRoutes = Arc::new(Mutex::new(HashMap::new()));
 
     // Per-channel viewer/member counts, fed by the platform adapters and read
@@ -3954,7 +4016,12 @@ cockatiel
         });
     }
 
-    // Stop the node-link listener (if enabled) before draining connections.
+    // Stop the iroh node transport and node-link listener (if enabled) before
+    // draining connections.
+    #[cfg(feature = "iroh-transport")]
+    if let Some(handle) = iroh_handle.take() {
+        handle.shutdown().await;
+    }
     if let Some(handle) = node_listener.take() {
         handle.shutdown().await;
     }

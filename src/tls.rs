@@ -14,6 +14,13 @@ use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
+/// Install the aws-lc-rs rustls CryptoProvider once per process. Needed when
+/// dependency features enable both ring and aws-lc-rs (e.g. iroh-relay), where
+/// `ClientConfig::builder()` can no longer auto-select a provider.
+pub fn install_crypto_provider() {
+    let _ = tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().install_default();
+}
+
 /// Directory (relative to the engine's cwd) holding the generated cert/key.
 pub fn tls_dir() -> PathBuf {
     PathBuf::from("tls")
@@ -31,12 +38,41 @@ pub fn key_path() -> PathBuf {
 /// key, then build a TLS acceptor from them. Returns the acceptor and the cert
 /// path (so callers can surface it in logs).
 pub fn build_tls_acceptor() -> Result<(TlsAcceptor, PathBuf), String> {
+    install_crypto_provider();
     let (cert_der, key_der) = ensure_cert()?;
     let config = rustls::ServerConfig::builder()
         .with_no_client_auth()
         .with_single_cert(vec![cert_der], key_der)
         .map_err(|e| format!("failed to build TLS server config: {}", e))?;
     Ok((TlsAcceptor::from(Arc::new(config)), cert_path()))
+}
+
+/// Ensure the persisted engine self-signed cert/key exist (generating on first
+/// run). Used by optional transports (e.g. the embedded iroh relay) that need
+/// the same certificate material.
+#[cfg_attr(not(feature = "iroh-relay"), allow(dead_code))]
+pub fn ensure_cert_files() -> Result<(), String> {
+    ensure_cert().map(|_| ())
+}
+
+/// Load a PEM certificate chain + private key from explicit paths. The first
+/// certificate is returned as the chain head.
+#[cfg_attr(not(feature = "iroh-relay"), allow(dead_code))]
+pub fn load_cert_and_key(
+    cert_path: &Path,
+    key_path: &Path,
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>), String> {
+    let bytes =
+        std::fs::read(cert_path).map_err(|e| format!("read cert {}: {}", cert_path.display(), e))?;
+    let mut reader = std::io::BufReader::new(bytes.as_slice());
+    let certs: Vec<CertificateDer<'static>> = rustls_pemfile::certs(&mut reader)
+        .collect::<Result<_, _>>()
+        .map_err(|e| format!("parse cert {}: {}", cert_path.display(), e))?;
+    if certs.is_empty() {
+        return Err(format!("no certificate in {}", cert_path.display()));
+    }
+    let key_der = load_key(key_path)?;
+    Ok((certs, key_der))
 }
 
 fn ensure_cert() -> Result<(CertificateDer<'static>, PrivateKeyDer<'static>), String> {
@@ -208,6 +244,7 @@ pub fn build_node_tls_acceptor() -> Result<TlsAcceptor, String> {
         }
     }
 
+    install_crypto_provider();
     let (cert_der, key_der) = ensure_cert()?;
     let provider = std::sync::Arc::new(default_provider());
     let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)

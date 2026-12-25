@@ -1544,6 +1544,11 @@ pub fn get_file(path: impl Into<PathBuf>) -> Result<String, std::io::Error> {
 /// size-based reload) can pick up. The temp name is a fresh UUIDv7 so an
 /// attacker can't pre-create a symlink at a predictable `.name.tmp<pid>` path.
 pub fn write_atomic(path: &PathBuf, content: &str) -> std::io::Result<()> {
+    atomic_write_owner_only(path, content.as_bytes())
+}
+
+/// Byte-oriented variant of [`write_atomic`] for secret key material.
+pub fn atomic_write_owner_only(path: &Path, content: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let tmp = dir.join(format!(
         ".{}.tmp{}",

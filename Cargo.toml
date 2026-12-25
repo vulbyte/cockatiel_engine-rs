@@ -8,6 +8,14 @@ name = "cockatiel-engine-rs"
 version = "0.1.0"
 edition = "2024"
 
+[features]
+default = ["iroh-transport", "iroh-relay"]
+# Optional iroh QUIC node-link transport (engine endpoint + accept loop).
+iroh-transport = ["dep:iroh"]
+# Embed/co-locate the iroh relay server inside the engine process.
+# Heavy (server + ACME/websocket deps); enable only when self-hosting a relay.
+iroh-relay = ["iroh-transport", "dep:iroh-relay"]
+
 [dependencies]
 cockatiel-proto = { path = "../cockatiel_lib/rust/cockatiel-proto" }
 tokio = { version = "1.38", features = ["full"] }
@@ -27,6 +35,8 @@ rustls-pemfile = "2"
 rcgen = "0.13"
 sha2 = "0.10"
 reqwest = { version = "0.11", default-features = false, features = ["json", "rustls-tls"] }
+iroh = { version = "=1.7.0", default-features = false, features = ["tls-aws-lc-rs"], optional = true }
+iroh-relay = { version = "=1.7.0", default-features = false, features = ["server", "tls-aws-lc-rs"], optional = true }
 
 [build-dependencies]
 prost-build = "0.14"

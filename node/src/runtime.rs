@@ -36,6 +36,8 @@ pub struct NodeCore {
     log_seqs: Arc<Mutex<HashMap<String, u64>>>,
     build_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     active_builds: Arc<Mutex<HashMap<String, u32>>>,
+    #[cfg(feature = "iroh-transport")]
+    pub iroh_endpoint: tokio::sync::OnceCell<iroh::Endpoint>,
 }
 
 /// Cloned handle used by child log readers to stream chunks to the engine.
@@ -99,6 +101,8 @@ impl NodeCore {
             log_seqs: Arc::new(Mutex::new(HashMap::new())),
             build_locks: Arc::new(Mutex::new(HashMap::new())),
             active_builds: Arc::new(Mutex::new(HashMap::new())),
+            #[cfg(feature = "iroh-transport")]
+            iroh_endpoint: tokio::sync::OnceCell::new(),
         }
     }
 
@@ -763,6 +767,13 @@ mod tests {
             node_id_override: None,
             module_paths: vec![dir.join("mods")],
             engine_epoch_file: dir.join("data").join("engine_epoch"),
+            transport: crate::config::TransportMode::Wss,
+            iroh_engine_ticket: None,
+            iroh_engine_id: None,
+            iroh_engine_addrs: Vec::new(),
+            iroh_relay_url: None,
+            iroh_relay_ca: None,
+            iroh_node_key: dir.join("data").join("iroh_node_key"),
         };
         let identity = Identity {
             node_id: "node-1".into(),

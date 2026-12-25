@@ -118,6 +118,42 @@ custom root = pinned `tls_cert` only). Envelopes carry `version`,
 - **Manual starts:** a control-surface `module_start` for a placed module marks
   it manually running so profile reconcile does not immediately stop it.
 
+## iroh QUIC transport (optional)
+
+Default transport is direct WSS (`COCKATIEL_TRANSPORT=wss`). To tunnel the same
+NodeEnvelope WSS/TLS/mTLS session over iroh QUIC:
+
+Engine (when `COCKATIEL_NODE_TOKEN` is set):
+
+| Env | Default | Meaning |
+|---|---|---|
+| `COCKATIEL_IROH_ENABLE` | unset (off) | `1`/`true` starts the engine iroh endpoint + accept loop; persists ticket (`iroh_engine_ticket`) and key (`iroh_engine_key`, 0600) next to config.json |
+| `COCKATIEL_IROH_ENGINE_KEY` | `<config_dir>/iroh_engine_key` | engine endpoint secret key path |
+| `COCKATIEL_IROH_ENGINE_ID_FILE` (or `_TICKET_FILE`) | `<config_dir>/iroh_engine_ticket` | endpoint id/ticket JSON output |
+| `COCKATIEL_IROH_BIND` | iroh default | optional engine UDP bind socket |
+| `COCKATIEL_IROH_RELAY_BIND` | unset | bind an **embedded** iroh-relay HTTPS socket in the engine process (engine built with `iroh-relay`, default); manual TLS from engine cert/key or `COCKATIEL_IROH_RELAY_TLS_CERT`/`_KEY`; HTTP helper `COCKATIEL_IROH_RELAY_HTTP_BIND` |
+| `COCKATIEL_IROH_RELAY_URL` | embedded relay URL or unset | use an operator-hosted relay instead (no n0 relays) |
+| `COCKATIEL_IROH_RELAY_CA` | engine TLS root | pinned custom root for a self-signed relay cert |
+| `COCKATIEL_IROH_RELAY_ALLOW_ENDPOINTS` | empty | comma-separated endpoint ids for embedded relay allowlist |
+
+Relay is never n0/shared: `presets::Minimal` is used with n0 DNS disabled and
+`RelayMode::Disabled` when no custom relay is configured, or `RelayMode::Custom`
+when `COCKATIEL_IROH_RELAY_URL` / embedded relay is set.
+
+Node:
+
+| Env | Meaning |
+|---|---|
+| `COCKATIEL_TRANSPORT=iroh` (or `COCKATIEL_IROH=1`) | use iroh instead of direct WSS |
+| `COCKATIEL_IROH_ENGINE_TICKET` (or `_ENGINE_ID_FILE`) | engine ticket JSON path (copy/mount from engine host) |
+| `COCKATIEL_IROH_ENGINE_ID` + `COCKATIEL_IROH_ENGINE_ADDRS` | alternatively endpoint id string + comma-separated direct `ip:port` addresses |
+| `COCKATIEL_IROH_RELAY_URL` / `COCKATIEL_IROH_RELAY_CA` | optional custom relay URL and pinned CA PEM (also read from engine ticket when present) |
+| `COCKATIEL_IROH_NODE_KEY` | persisted node iroh secret key (default `<data_dir>/iroh_node_key`, 0600) |
+
+The node opens one QUIC bidirectional stream to the engine; bytes are forwarded
+to the engine's loopback node-link WSS listener, so pinned engine TLS, mTLS
+fingerprint allowlist, token auth, epoch fencing and leases apply unchanged.
+
 ## First-run fingerprint
 
 ```sh
