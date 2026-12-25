@@ -751,6 +751,53 @@ fn command_token_backfills_and_preserves_explicit_value() {
 }
 
 #[test]
+fn standby_config_defaults_backfill_and_clamp() {
+    use crate::config::effective_standby_check_secs;
+
+    let absent: Config = serde_json::from_str(MINIMAL).unwrap();
+    assert!(!absent.allow_standby, "standby must be opt-in");
+    assert_eq!(absent.standby_idle_secs, 300);
+    assert_eq!(absent.standby_check_secs, 30);
+    assert_eq!(effective_standby_check_secs(0), 1);
+    assert_eq!(effective_standby_check_secs(30), 30);
+
+    let dir = std::env::temp_dir().join(format!("cockatiel-standby-cfg-{}", uuid::Uuid::new_v4()));
+    let (state, path) = temp_state(&dir, MINIMAL);
+    backfill_config_defaults(&state);
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(v["allow_standby"], false);
+    assert_eq!(v["standby_idle_secs"], 300);
+    assert_eq!(v["standby_check_secs"], 30);
+
+    // Explicit values survive backfill untouched.
+    let dir2 = std::env::temp_dir().join(format!("cockatiel-standby-cfg2-{}", uuid::Uuid::new_v4()));
+    let custom = r#"{
+        "timeline_database_location": "./test.db",
+        "timeline_database_backup_location": "./test-backup.db",
+        "port": 9734,
+        "allow_standby": true,
+        "standby_idle_secs": 42,
+        "standby_check_secs": 5
+    }"#;
+    let (state2, path2) = temp_state(&dir2, custom);
+    backfill_config_defaults(&state2);
+    let v2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path2).unwrap()).unwrap();
+    assert_eq!(v2["allow_standby"], true);
+    assert_eq!(v2["standby_idle_secs"], 42);
+    assert_eq!(v2["standby_check_secs"], 5);
+
+    let template = include_str!("../config.rs");
+    assert!(template.contains("\"allow_standby\": false"));
+    assert!(template.contains("\"standby_idle_secs\": 300"));
+    assert!(template.contains("\"standby_check_secs\": 30"));
+
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&dir2).ok();
+}
+
+#[test]
 fn normalize_command_token_rejects_whitespace_control_and_empty() {
     assert_eq!(normalize_command_token("!"), "!");
     assert_eq!(normalize_command_token("?"), "?");

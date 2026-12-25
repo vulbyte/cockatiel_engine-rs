@@ -247,6 +247,8 @@ pub async fn spawn_transport(
     };
     #[cfg(feature = "iroh-relay")]
     let mut embedded_relay: Option<iroh_relay::server::Server> = None;
+    #[cfg(feature = "iroh-relay")]
+    let mut embedded_relay_ca: Option<PathBuf> = None;
 
     #[cfg(feature = "iroh-relay")]
     if let Some(bind) = cfg.relay_bind {
@@ -265,6 +267,13 @@ pub async fn spawn_transport(
         ));
         relay_url = Some(url);
         embedded_relay = Some(server);
+        if cfg.relay_ca.is_none() {
+            embedded_relay_ca = Some(
+                cfg.relay_tls_cert
+                    .clone()
+                    .unwrap_or_else(crate::tls::cert_path),
+            );
+        }
     }
     #[cfg(not(feature = "iroh-relay"))]
     if let Some(bind) = cfg.relay_bind {
@@ -274,7 +283,11 @@ pub async fn spawn_transport(
     }
 
     let key = load_or_create_secret_key(&cfg.key_path)?;
-    let (relay_mode, ca) = relay_mode_and_ca(relay_url.as_ref(), cfg.relay_ca.as_deref())?;
+    #[cfg(feature = "iroh-relay")]
+    let relay_ca_path = cfg.relay_ca.as_deref().or(embedded_relay_ca.as_deref());
+    #[cfg(not(feature = "iroh-relay"))]
+    let relay_ca_path = cfg.relay_ca.as_deref();
+    let (relay_mode, ca) = relay_mode_and_ca(relay_url.as_ref(), relay_ca_path)?;
 
     let mut builder = Endpoint::builder(presets::Minimal)
         .secret_key(key)

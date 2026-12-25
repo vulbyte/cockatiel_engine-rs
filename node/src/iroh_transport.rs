@@ -197,6 +197,13 @@ pub async fn build_endpoint(config: &Config) -> Result<Endpoint, String> {
     let relay_url = relay_url_for(config)?;
     let ca = match &config.iroh_relay_ca {
         Some(path) => CaTlsConfig::custom_roots(load_custom_roots(path)?),
+        None if relay_url.is_some() => {
+            let mut ca = CaTlsConfig::default();
+            if let Ok(roots) = load_custom_roots(&config.tls_cert) {
+                ca = ca.with_extra_roots(roots);
+            }
+            ca
+        }
         None => CaTlsConfig::default(),
     };
     let relay_mode = match relay_url {

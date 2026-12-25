@@ -11,8 +11,9 @@ use tokio_tungstenite::tungstenite::protocol::Message as WsMessage;
 
 use crate::cockatiel_protobuf::{
     node_envelope::Payload, node_operation::Params, NodeEnvelope, NodeHeartbeat, NodeIdentity,
-    NodeOpKind, NodeOpOutcome, NodeOperation, NodeOperationAck, NodeOperationProgress,
-    NodeOperationResult, NodeRegister, NodeStartParams,
+    NodeInstance, NodeInstanceState, NodeOpKind, NodeOpOutcome, NodeOperation, NodeOperationAck,
+    NodeOperationProgress, NodeOperationResult, NodeRegister, NodeStandbyDecision,
+    NodeStandbyRequest, NodeStartParams, NodeStateReport,
 };
 use crate::node_link::{
     load_and_increment_epoch, NodeHub, NODE_PROTOCOL_VERSION,
@@ -326,6 +327,93 @@ async fn send_operation_offline_errors_and_tracks_ack_progress_result_idempotent
     assert_eq!(expired, vec!["node-1".to_string()]);
     let err = hub.send_operation("node-1", op).unwrap_err();
     assert!(err.contains("offline"), "err: {err}");
+}
+
+#[test]
+fn standby_state_is_not_active_and_standby_decision_completes_pending_op() {
+    let hub = silent_hub(1, 30, HashMap::new());
+    let (ack, _rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted);
+
+    let instance = |state: NodeInstanceState| NodeInstance {
+        instance_id: "inst-1".into(),
+        module_name: "mod".into(),
+        state: state as i32,
+        pid: 123,
+        started_at_ms: 0,
+        restart_count: 0,
+        rss_bytes: 0,
+        pss_bytes: 0,
+        placement_generation: 1,
+    };
+    hub.record_state_report(
+        "node-1",
+        1,
+        &NodeStateReport {
+            seq: 1,
+            instances: vec![instance(NodeInstanceState::Running)],
+            generated_at_ms: 0,
+            engine_epoch: 1,
+        },
+    )
+    .unwrap();
+    assert!(hub.remote_instance_active("node-1", "mod"));
+
+    hub.send_operation(
+        "node-1",
+        NodeOperation {
+            op_id: "op-sb".into(),
+            kind: NodeOpKind::StandbyRequest as i32,
+            instance_id: "inst-1".into(),
+            module_name: "mod".into(),
+            node_id: "node-1".into(),
+            engine_epoch: 1,
+            placement_generation: 1,
+            timeout_secs: 30,
+            params: Some(Params::StandbyRequest(NodeStandbyRequest {
+                idle_secs: 10,
+                queue_cap: 0,
+                start_timeout_secs: 30,
+            })),
+        },
+    )
+    .unwrap();
+    assert!(
+        hub.pending_operation("node-1", "mod", &[NodeOpKind::StandbyRequest as i32])
+            .is_some()
+    );
+    hub.record_standby_decision(
+        "node-1",
+        1,
+        &NodeStandbyDecision {
+            op_id: "op-sb".into(),
+            instance_id: "inst-1".into(),
+            accepted: true,
+            reason: String::new(),
+            granted_idle_secs: 10,
+        },
+    )
+    .unwrap();
+    assert!(
+        hub.pending_operation("node-1", "mod", &[NodeOpKind::StandbyRequest as i32])
+            .is_none(),
+        "a standby decision is terminal and clears the pending request"
+    );
+
+    // Once the node reports STANDBY, the remote instance no longer looks
+    // running/active to start_module / profile reconcile.
+    hub.record_state_report(
+        "node-1",
+        1,
+        &NodeStateReport {
+            seq: 2,
+            instances: vec![instance(NodeInstanceState::Standby)],
+            generated_at_ms: 0,
+            engine_epoch: 1,
+        },
+    )
+    .unwrap();
+    assert!(!hub.remote_instance_active("node-1", "mod"));
 }
 
 #[test]

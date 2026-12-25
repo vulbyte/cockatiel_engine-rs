@@ -84,6 +84,7 @@ use platform_polls::{PlatformPollStore, SharedPlatformPolls};
 
 mod queries;
 mod profiles;
+mod standby;
 mod config_io;
 mod stats;
 use queries::{QueryContext, SharedModuleMetrics, SharedShutdown, ShutdownStage};
@@ -3841,6 +3842,19 @@ cockatiel
                 tokio::time::sleep(std::time::Duration::from_secs(check_secs as u64)).await;
             }
         });
+    }
+
+    // ── Advisory standby request loop ────────────────────────────────────
+    // Only runs when the node control plane is enabled (hub installed). The
+    // node decides and owns the actual process stop; this task only requests
+    // standby for idle, connected, placed modules.
+    if node_link::global().is_some() {
+        standby::spawn_task(
+            Arc::clone(&config_state),
+            Arc::clone(&discovered_registry),
+            auth_store.clone(),
+            Arc::clone(&ui_state),
+        );
     }
 
     // Per-IP failed-PIN throttle (5 strikes -> 60s lockout).

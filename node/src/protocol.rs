@@ -34,7 +34,7 @@ use crate::process::{
     spawn_child, spawn_log_readers, validate_config_json,
 };
 use crate::runtime::{
-    NodeCore, OutMsg, Outbound, StartError, poll_children, spawn_instance, stop_all,
+    NodeCore, OutMsg, Outbound, StartError, StopOutcome, poll_children, spawn_instance, stop_all,
     stop_instance,
 };
 use crate::state::{InstanceState, StandbyOutcome};
@@ -669,6 +669,13 @@ pub async fn process_operation(
         }
     };
 
+    // ANY new operation for an instance cancels a pending standby timer. A
+    // later accepted STANDBY_REQUEST arms a fresh token.
+    let target_instance = op.instance_id.trim();
+    if !target_instance.is_empty() {
+        core.cancel_standby(target_instance).await;
+    }
+
     match kind {
         NodeOpKind::Start => {
             handle_start(core, outbound, op).await;
@@ -847,6 +854,9 @@ async fn handle_start(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperati
         }
     };
 
+    let lifecycle = core.lifecycle_lock(&instance_id);
+    let _lifecycle_guard = lifecycle.lock().await;
+
     let existing_running = {
         let rt = core.runtime.lock().await;
         rt.table.get(&instance_id).and_then(|rec| {
@@ -855,15 +865,22 @@ async fn handle_start(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperati
                 .get(&instance_id)
                 .map(|p| p.child.is_some())
                 .unwrap_or(false);
-            if rec.state == InstanceState::Running && rec.pid.is_some() && child_alive {
-                Some((rec.placement_generation, rec.module_name.clone()))
+            if child_alive && rec.pid.is_some() {
+                Some((
+                    rec.state,
+                    rec.placement_generation,
+                    rec.module_name.clone(),
+                ))
             } else {
                 None
             }
         })
     };
-    if let Some((cur_generation, cur_module)) = existing_running {
-        if cur_generation == op.placement_generation && cur_module == module_name {
+    if let Some((state, cur_generation, cur_module)) = existing_running {
+        if state == InstanceState::Running
+            && cur_generation == op.placement_generation
+            && cur_module == module_name
+        {
             emit_ack(
                 core,
                 outbound,
@@ -1249,6 +1266,8 @@ async fn handle_stop(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperatio
     );
     emit_progress(outbound, &op_id, InstanceState::Stopping, "stopping", "", 0);
 
+    let lifecycle = core.lifecycle_lock(&instance_id);
+    let _lifecycle_guard = lifecycle.lock().await;
     match stop_instance(core, &instance_id, graceful, grace).await {
         Ok(_) => {
             emit_progress(outbound, &op_id, InstanceState::Stopped, "stopped", "", 100);
@@ -1423,6 +1442,8 @@ async fn handle_restart(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOpera
         "",
     );
     emit_progress(outbound, &op_id, InstanceState::Stopping, "stopping", "", 0);
+    let lifecycle = core.lifecycle_lock(&instance_id);
+    let _lifecycle_guard = lifecycle.lock().await;
     if let Err(e) = stop_instance(core, &instance_id, stop_graceful, stop_grace).await {
         tracing::warn!(op_id = %op_id, error = %e, "restart stop phase failed");
         emit_result(
@@ -1663,9 +1684,11 @@ async fn handle_standby(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOpera
         }
     };
 
-    let decision = {
-        let rt = core.runtime.lock().await;
-        if rt.table.get(&instance_id).is_none() {
+    let (decision, standby_token) = {
+        let mut rt = core.runtime.lock().await;
+        // Another STANDBY_REQUEST supersedes any timer already pending.
+        rt.cancel_standby(&instance_id);
+        let decision = if rt.table.get(&instance_id).is_none() {
             Some(Err("instance_not_found"))
         } else if rt
             .table
@@ -1685,7 +1708,13 @@ async fn handle_standby(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOpera
                 request.idle_secs,
                 allow,
             )))
-        }
+        };
+        let token = if matches!(decision, Some(Ok(StandbyOutcome::Accepted(_)))) {
+            Some(rt.arm_standby(&instance_id))
+        } else {
+            None
+        };
+        (decision, token)
     };
 
     match decision {
@@ -1702,7 +1731,17 @@ async fn handle_standby(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOpera
             standby_reply(core, outbound, &op_id, &instance_id, false, reason, 0)
         }
         Some(Ok(StandbyOutcome::Accepted(granted))) => {
-            standby_reply(core, outbound, &op_id, &instance_id, true, "", granted)
+            standby_reply(core, outbound, &op_id, &instance_id, true, "", granted);
+            if let Some(token) = standby_token {
+                spawn_standby_timer(
+                    Arc::clone(core),
+                    outbound.clone(),
+                    instance_id.clone(),
+                    op_id.clone(),
+                    token,
+                    granted,
+                );
+            }
         }
         None => standby_reply(
             core,
@@ -1714,6 +1753,92 @@ async fn handle_standby(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOpera
             0,
         ),
     }
+}
+
+fn spawn_standby_timer(
+    core: Arc<NodeCore>,
+    outbound: Outbound,
+    instance_id: String,
+    op_id: String,
+    token: u64,
+    idle_secs: u32,
+) {
+    tokio::spawn(async move {
+        if idle_secs > 0 {
+            tokio::time::sleep(Duration::from_secs(idle_secs as u64)).await;
+        }
+        let lifecycle = core.lifecycle_lock(&instance_id);
+        let _guard = lifecycle.lock().await;
+        let still_current = {
+            let rt = core.runtime.lock().await;
+            rt.standby_token(&instance_id) == Some(token)
+                && rt
+                    .table
+                    .get(&instance_id)
+                    .map(|rec| rec.state == InstanceState::Running)
+                    .unwrap_or(false)
+        };
+        if !still_current {
+            return;
+        }
+        tracing::info!(
+            instance = %instance_id,
+            op_id = %op_id,
+            idle_secs,
+            "standby idle window elapsed; stopping instance"
+        );
+        emit_progress(
+            &outbound,
+            &op_id,
+            InstanceState::Standby,
+            "standby",
+            "process stopping for standby",
+            0,
+        );
+        match stop_instance(&core, &instance_id, true, 2).await {
+            Ok(outcome) => {
+                let exit_code = match outcome {
+                    StopOutcome::Stopped { exit_code }
+                    | StopOutcome::AlreadyStopped { exit_code } => exit_code,
+                };
+                let finalized = {
+                    let mut rt = core.runtime.lock().await;
+                    if rt.standby_token(&instance_id) == Some(token) {
+                        rt.cancel_standby(&instance_id);
+                        rt.table.mark_standby(&instance_id, exit_code);
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if finalized {
+                    tracing::info!(
+                        instance = %instance_id,
+                        op_id = %op_id,
+                        exit_code = ?exit_code,
+                        "instance entered standby"
+                    );
+                    emit_progress(
+                        &outbound,
+                        &op_id,
+                        InstanceState::Standby,
+                        "standby",
+                        "process stopped",
+                        100,
+                    );
+                    emit_state_report(&core, &outbound).await;
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    instance = %instance_id,
+                    op_id = %op_id,
+                    error = %e,
+                    "standby stop failed"
+                );
+            }
+        }
+    });
 }
 
 #[cfg(test)]
@@ -1791,6 +1916,35 @@ mod tests {
                 }
             }
             envelopes
+        }
+
+        async fn wait_for_state(
+            &mut self,
+            instance_id: &str,
+            expected: InstanceState,
+        ) -> Vec<NodeEnvelope> {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            let mut envelopes = Vec::new();
+            loop {
+                while let Ok(msg) = self.rx.try_recv() {
+                    if let OutMsg::Envelope(env) = msg {
+                        envelopes.push(*env);
+                    }
+                }
+                let state = {
+                    let rt = self.core.runtime.lock().await;
+                    rt.table.get(instance_id).map(|r| r.state)
+                };
+                if state == Some(expected) {
+                    return envelopes;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    panic!(
+                        "timed out waiting for instance '{instance_id}' to reach {expected:?}, got {state:?}"
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
         }
 
         async fn wait_for_result(
@@ -2247,6 +2401,241 @@ mod tests {
             assert_eq!(rt.table.get("inst-1").unwrap().pid, None);
         }
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn standby_timer_stops_process_reports_standby_and_cold_starts() {
+        let dir = temp_dir("proto-standby-enforce");
+        let mut h = harness(&dir);
+        h.core.set_epoch(1);
+        write_fake_module(&dir, "sleeper", "sleep 30");
+
+        let start_params = NodeStartParams {
+            allow_standby: true,
+            ..Default::default()
+        };
+        let mut start = op("op-start", NodeOpKind::Start, "inst-sb", "sleeper", 1);
+        start.params = Some(OpParams::Start(start_params.clone()));
+        process_operation(&h.core, &h.outbound, start).await;
+        let (_envs, result) = h.wait_for_result("op-start").await;
+        assert_eq!(result.outcome, NodeOpOutcome::Succeeded as i32);
+        let pid1 = {
+            let rt = h.core.runtime.lock().await;
+            let rec = rt.table.get("inst-sb").unwrap();
+            assert_eq!(rec.state, InstanceState::Running);
+            rec.pid.expect("running pid")
+        };
+
+        let mut standby = op(
+            "op-standby",
+            NodeOpKind::StandbyRequest,
+            "inst-sb",
+            "sleeper",
+            1,
+        );
+        standby.params = Some(OpParams::StandbyRequest(NodeStandbyRequest {
+            idle_secs: 1,
+            queue_cap: 0,
+            start_timeout_secs: 30,
+        }));
+        process_operation(&h.core, &h.outbound, standby).await;
+        let envs = h.drain();
+        let decision = envs
+            .iter()
+            .find_map(|e| match &e.payload {
+                Some(NodePayload::StandbyDecision(d)) => Some(d.clone()),
+                _ => None,
+            })
+            .expect("standby decision");
+        assert!(decision.accepted);
+        assert_eq!(decision.granted_idle_secs, 1);
+
+        let envs = h.wait_for_state("inst-sb", InstanceState::Standby).await;
+        {
+            let rt = h.core.runtime.lock().await;
+            let rec = rt.table.get("inst-sb").unwrap();
+            assert_eq!(rec.state, InstanceState::Standby);
+            assert_eq!(rec.pid, None);
+            assert!(rt.procs.get("inst-sb").unwrap().child.is_none());
+            assert!(
+                rt.procs.get("inst-sb").unwrap().last_start.is_some(),
+                "start params must survive standby"
+            );
+        }
+        // Process is actually stopped.
+        unsafe {
+            assert_ne!(libc::kill(pid1 as i32, 0), 0);
+        }
+        // A state report carrying STANDBY was emitted, plus standby progress.
+        assert!(envs.iter().any(|e| matches!(
+            &e.payload,
+            Some(NodePayload::StateReport(report)) if report.instances.iter().any(|i| {
+                i.instance_id == "inst-sb"
+                    && i.state == InstanceState::Standby.to_proto()
+            })
+        )));
+        assert!(envs.iter().any(|e| matches!(
+            &e.payload,
+            Some(NodePayload::OperationProgress(p))
+                if p.state == InstanceState::Standby.to_proto() && p.stage == "standby"
+        )));
+
+        // A subsequent START cold-starts normally.
+        let mut start2 = op("op-start2", NodeOpKind::Start, "inst-sb", "sleeper", 2);
+        start2.params = Some(OpParams::Start(start_params));
+        process_operation(&h.core, &h.outbound, start2).await;
+        let (_envs, result) = h.wait_for_result("op-start2").await;
+        assert_eq!(result.outcome, NodeOpOutcome::Succeeded as i32);
+        let pid2 = {
+            let rt = h.core.runtime.lock().await;
+            let rec = rt.table.get("inst-sb").unwrap();
+            assert_eq!(rec.state, InstanceState::Running);
+            rec.pid.expect("cold-start pid")
+        };
+        assert_ne!(pid1, pid2);
+        unsafe {
+            assert_eq!(libc::kill(pid2 as i32, 0), 0);
+        }
+
+        let mut stop = op("op-stop", NodeOpKind::Stop, "inst-sb", "sleeper", 2);
+        stop.params = Some(OpParams::Stop(NodeStopParams {
+            graceful: true,
+            grace_secs: 1,
+        }));
+        process_operation(&h.core, &h.outbound, stop).await;
+        let _ = h.wait_for_result("op-stop").await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restart_cancels_pending_standby_timer() {
+        let dir = temp_dir("proto-standby-cancel");
+        let mut h = harness(&dir);
+        h.core.set_epoch(1);
+        write_fake_module(&dir, "sleeper", "sleep 30");
+
+        let mut start = op("op-start", NodeOpKind::Start, "inst-c", "sleeper", 1);
+        start.params = Some(OpParams::Start(NodeStartParams {
+            allow_standby: true,
+            ..Default::default()
+        }));
+        process_operation(&h.core, &h.outbound, start).await;
+        let _ = h.wait_for_result("op-start").await;
+
+        let mut standby = op(
+            "op-standby",
+            NodeOpKind::StandbyRequest,
+            "inst-c",
+            "sleeper",
+            1,
+        );
+        standby.params = Some(OpParams::StandbyRequest(NodeStandbyRequest {
+            idle_secs: 1,
+            ..Default::default()
+        }));
+        process_operation(&h.core, &h.outbound, standby).await;
+        let envs = h.drain();
+        assert!(envs.iter().any(|e| matches!(
+            &e.payload,
+            Some(NodePayload::StandbyDecision(d)) if d.accepted
+        )));
+
+        // A RESTART before the window expires cancels the timer and runs a new
+        // process.
+        let restart = op("op-restart", NodeOpKind::Restart, "inst-c", "sleeper", 2);
+        process_operation(&h.core, &h.outbound, restart).await;
+        let (_envs, result) = h.wait_for_result("op-restart").await;
+        assert_eq!(result.outcome, NodeOpOutcome::Succeeded as i32);
+        let pid_after_restart = {
+            let rt = h.core.runtime.lock().await;
+            let rec = rt.table.get("inst-c").unwrap();
+            assert_eq!(rec.state, InstanceState::Running);
+            rec.pid.expect("restart pid")
+        };
+
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        {
+            let rt = h.core.runtime.lock().await;
+            let rec = rt.table.get("inst-c").unwrap();
+            assert_eq!(
+                rec.state,
+                InstanceState::Running,
+                "stale standby timer must not stop the restarted instance"
+            );
+            assert_eq!(rec.pid, Some(pid_after_restart));
+            assert!(rt.procs.get("inst-c").unwrap().child.is_some());
+        }
+
+        let mut stop = op("op-stop", NodeOpKind::Stop, "inst-c", "sleeper", 2);
+        stop.params = Some(OpParams::Stop(NodeStopParams {
+            graceful: true,
+            grace_secs: 1,
+        }));
+        process_operation(&h.core, &h.outbound, stop).await;
+        let _ = h.wait_for_result("op-stop").await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn explicit_stop_wins_over_pending_standby() {
+        let dir = temp_dir("proto-standby-stop");
+        let mut h = harness(&dir);
+        h.core.set_epoch(1);
+        write_fake_module(&dir, "sleeper", "sleep 30");
+
+        let mut start = op("op-start", NodeOpKind::Start, "inst-s", "sleeper", 1);
+        start.params = Some(OpParams::Start(NodeStartParams {
+            allow_standby: true,
+            ..Default::default()
+        }));
+        process_operation(&h.core, &h.outbound, start).await;
+        let _ = h.wait_for_result("op-start").await;
+
+        let mut standby = op(
+            "op-standby",
+            NodeOpKind::StandbyRequest,
+            "inst-s",
+            "sleeper",
+            1,
+        );
+        standby.params = Some(OpParams::StandbyRequest(NodeStandbyRequest {
+            idle_secs: 1,
+            ..Default::default()
+        }));
+        process_operation(&h.core, &h.outbound, standby).await;
+        let envs = h.drain();
+        assert!(envs.iter().any(|e| matches!(
+            &e.payload,
+            Some(NodePayload::StandbyDecision(d)) if d.accepted
+        )));
+
+        let mut stop = op("op-stop", NodeOpKind::Stop, "inst-s", "sleeper", 1);
+        stop.params = Some(OpParams::Stop(NodeStopParams {
+            graceful: true,
+            grace_secs: 1,
+        }));
+        process_operation(&h.core, &h.outbound, stop).await;
+        let (_envs, result) = h.wait_for_result("op-stop").await;
+        assert_eq!(result.outcome, NodeOpOutcome::Succeeded as i32);
+        {
+            let rt = h.core.runtime.lock().await;
+            assert_eq!(rt.table.get("inst-s").unwrap().state, InstanceState::Stopped);
+        }
+
+        // Even after the standby window would have elapsed, it stays STOPPED.
+        tokio::time::sleep(Duration::from_millis(1400)).await;
+        {
+            let rt = h.core.runtime.lock().await;
+            assert_eq!(
+                rt.table.get("inst-s").unwrap().state,
+                InstanceState::Stopped,
+                "explicit stop must win over a cancelled standby timer"
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

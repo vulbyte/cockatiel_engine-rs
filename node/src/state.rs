@@ -208,6 +208,19 @@ impl InstanceTable {
         }
     }
 
+    /// Standby is reported only after the process is fully stopped. The record
+    /// (and its proc handle/start params) is kept so a later START cold-starts.
+    pub fn mark_standby(&mut self, instance_id: &str, exit_code: Option<i32>) -> bool {
+        if let Some(inst) = self.instances.get_mut(instance_id) {
+            inst.state = InstanceState::Standby;
+            inst.pid = None;
+            inst.exit_code = exit_code;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Unexpected child exit: zero exit => Stopped, nonzero/signal => Failed.
     pub fn on_unexpected_exit(&mut self, instance_id: &str, exit_code: Option<i32>) -> bool {
         let next = if exit_code == Some(0) {
@@ -240,8 +253,11 @@ impl InstanceTable {
         idle_secs: u32,
         allow_standby: bool,
     ) -> StandbyOutcome {
-        if !self.instances.contains_key(instance_id) {
+        let Some(inst) = self.instances.get(instance_id) else {
             return StandbyOutcome::Rejected("instance_not_found");
+        };
+        if inst.state != InstanceState::Running {
+            return StandbyOutcome::Rejected("not_running");
         }
         if !allow_standby {
             return StandbyOutcome::Rejected("policy");
@@ -451,8 +467,37 @@ mod tests {
             table.standby_decision("i", 30, true),
             StandbyOutcome::Accepted(30)
         );
-        // Standby request does not change RUNNING state (M4 enforces later).
+        // Accepting a standby request schedules the stop but does not change
+        // RUNNING immediately.
         assert_eq!(table.get("i").unwrap().state, InstanceState::Running);
+
+        // Non-running instances cannot enter standby.
+        assert_eq!(
+            table.standby_decision("i", 30, true),
+            StandbyOutcome::Accepted(30)
+        );
+        let mut stopped = InstanceTable::new();
+        stopped.begin_start("s", "m", 1, 0).unwrap();
+        assert_eq!(
+            stopped.standby_decision("s", 30, true),
+            StandbyOutcome::Rejected("not_running")
+        );
+        assert_eq!(
+            stopped.standby_decision("missing", 30, true),
+            StandbyOutcome::Rejected("instance_not_found")
+        );
+    }
+
+    #[test]
+    fn mark_standby_clears_pid_and_keeps_record() {
+        let mut table = InstanceTable::new();
+        table.begin_start("i", "m", 1, 0).unwrap();
+        table.mark_running("i", 42, 0);
+        assert!(table.mark_standby("i", Some(0)));
+        let rec = table.get("i").unwrap();
+        assert_eq!(rec.state, InstanceState::Standby);
+        assert_eq!(rec.pid, None);
+        assert_eq!(rec.exit_code, Some(0));
     }
 
     #[test]

@@ -286,6 +286,21 @@ pub struct Config {
     /// overrides it at runtime.
     #[serde(default = "default_node_advertise_ip")]
     pub node_advertise_ip: String,
+
+    /// Engine-side standby policy. Disabled by default; even when enabled a
+    /// module manifest can opt out with `allow_standby: false`.
+    #[serde(default)]
+    pub allow_standby: bool,
+
+    /// Suggested idle window (seconds) before a remote module enters standby.
+    /// Defaults to 300.
+    #[serde(default = "default_standby_idle_secs")]
+    pub standby_idle_secs: u32,
+
+    /// Seconds between engine standby checks. Defaults to 30; clamped to >= 1
+    /// at use.
+    #[serde(default = "default_standby_check_secs")]
+    pub standby_check_secs: u32,
 }
 
 /// One module profile: a short display abbreviation, a display color, and the
@@ -821,6 +836,19 @@ fn default_node_advertise_ip() -> String {
     "127.0.0.1".to_string()
 }
 
+fn default_standby_idle_secs() -> u32 {
+    300
+}
+
+fn default_standby_check_secs() -> u32 {
+    30
+}
+
+/// Clamp the configured standby check cadence to a sane minimum (1s).
+pub fn effective_standby_check_secs(configured: u32) -> u32 {
+    configured.max(1)
+}
+
 /// Clamp the configured node lease timeout to a sane range (1..=600s).
 /// Zero/unset falls back to the 30s default.
 pub fn effective_node_lease_timeout_secs(configured: u32) -> u32 {
@@ -1077,7 +1105,7 @@ pub fn backfill_config_defaults(state: &Arc<Mutex<ConfigState>>) {
     };
 
     let mut changed = false;
-    let defaults: [(&str, serde_json::Value); 21] = [
+    let defaults: [(&str, serde_json::Value); 24] = [
         (
             "max_message_bytes",
             serde_json::json!(default_max_message_bytes()),
@@ -1158,6 +1186,15 @@ pub fn backfill_config_defaults(state: &Arc<Mutex<ConfigState>>) {
         (
             "timeline_archive_interval_hours",
             serde_json::json!(default_timeline_archive_interval_hours()),
+        ),
+        ("allow_standby", serde_json::json!(false)),
+        (
+            "standby_idle_secs",
+            serde_json::json!(default_standby_idle_secs()),
+        ),
+        (
+            "standby_check_secs",
+            serde_json::json!(default_standby_check_secs()),
         ),
     ];
     for (key, value) in defaults {
@@ -1401,6 +1438,9 @@ const CONFIG_TEMPLATE: &str = r##"{
     "module_placements": {},
     "node_lease_timeout_secs": 30,
     "node_advertise_ip": "127.0.0.1",
+    "allow_standby": false,
+    "standby_idle_secs": 300,
+    "standby_check_secs": 30,
     "command_token": "!",
     "inputs": [],
     "preprocessModules": [],

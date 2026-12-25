@@ -98,10 +98,16 @@ custom root = pinned `tls_cert` only). Envelopes carry `version`,
   is non-empty the engine requires a matching client certificate. The token is
   never passed to module processes.
 
-## Not yet implemented
+## Standby
 
-- Standby enforcement (requests are decided from `allow_standby`, but no
-  process suspension/queueing happens).
+`StandbyRequest` is decided from the instance's `allow_standby` start param and
+its current state (only `RUNNING` can enter standby). An accepted request
+schedules a per-instance token-guarded timer: when it fires the node gracefully
+stops the process group (2s grace escalation), reaps it, sets state `STANDBY`,
+emits a `StateReport`, and keeps the record/start params so a later `START`
+cold-starts. Any new operation for the instance, an explicit `STOP`, node
+`SHUTDOWN`, or an unexpected exit cancels the pending timer; explicit `STOP`
+always wins (`STOPPED`, not `STANDBY`).
 
 ## Notes
 
@@ -166,3 +172,15 @@ cockatiel-node --fingerprint
 When `COCKATIEL_NODE_FINGERPRINTS` is unset/empty the node listener falls back to
 the shared token only; when set, a client certificate with an allowlisted
 fingerprint is mandatory (token still required if configured).
+
+## NixOS service
+
+`deploy/nixos/cockatiel-node.nix` installs a systemd unit that runs the
+release `cockatiel-node` as `vulbyte` with the runtime libraries prebuilt TTS
+needs (libstdc++/libgcc, plus ALSA/OpenSSL/zlib/ffmpeg). Copy
+`deploy/cockatiel-node.env.example` to `/etc/cockatiel/node.env` (0600), fill
+in engine host/port/token/cert and module paths, import the module from
+`/etc/nixos/configuration.nix`, and run `nixos-rebuild switch`. The unit
+restarts automatically and survives reboot; the node regenerates nothing
+except its per-boot id, keeping `node_id`, its TLS identity and iroh key under
+`COCKATIEL_NODE_DATA_DIR`.

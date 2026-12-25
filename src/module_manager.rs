@@ -157,6 +157,11 @@ pub struct ModuleManifest {
     /// run for every viewer) while letting an operator open a module up.
     #[serde(default = "default_authority")]
     pub authority: u32,
+
+    /// Optional per-module standby opt-out. `None` (absent) defers to the
+    /// engine's `allow_standby` config; `Some(false)` always forbids standby.
+    #[serde(default)]
+    pub allow_standby: Option<bool>,
 }
 
 /// The default authority for a module with no explicit `authority` field: MOD

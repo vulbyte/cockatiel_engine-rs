@@ -1504,6 +1504,7 @@ fn module_lifecycle(
         return match remote_send_start(
             &hub,
             config_state,
+            discovered_registry,
             ui_state,
             &node_id,
             &name,
@@ -1685,18 +1686,27 @@ fn config_revision_for(config_json: &[u8]) -> String {
 /// Build the start/restart parameters for a remote placement.
 fn remote_start_params(
     config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
+    discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
     hub: &crate::node_link::NodeHub,
     node_id: &str,
     name: &str,
     placement: &crate::node_link::PlacementRef,
 ) -> crate::cockatiel_protobuf::NodeStartParams {
-    let (jwt_secret, command_token) = {
+    let (jwt_secret, command_token, allow_standby_cfg, standby_idle_secs) = {
         let state = config_state.lock().unwrap();
         (
             state.jwt_secret.clone(),
             crate::config::normalize_command_token(&state.config.command_token),
+            state.config.allow_standby,
+            state.config.standby_idle_secs,
         )
     };
+    let manifest_allow = {
+        let reg = discovered_registry.lock().unwrap();
+        reg.get(name).and_then(|m| m.manifest.allow_standby)
+    };
+    let allow_standby =
+        crate::standby::effective_allow_standby(allow_standby_cfg, manifest_allow);
     let config_json = remote_module_config_json(config_state, name);
     let config_revision = config_revision_for(&config_json);
     let secret = mint_module_secret(&jwt_secret, name);
@@ -1714,14 +1724,16 @@ fn remote_start_params(
         env_json: serde_json::to_vec(&env).unwrap_or_default(),
         artifact_hash: String::new(),
         force_rebuild: false,
-        allow_standby: false,
-        standby_idle_secs: 0,
+        allow_standby,
+        standby_idle_secs,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn remote_send_start(
     hub: &crate::node_link::NodeHub,
     config_state: &std::sync::Arc<std::sync::Mutex<crate::config::ConfigState>>,
+    discovered_registry: &std::sync::Arc<std::sync::Mutex<ModuleRegistry>>,
     ui_state: &std::sync::Arc<std::sync::Mutex<crate::EngineState>>,
     node_id: &str,
     name: &str,
@@ -1732,7 +1744,8 @@ fn remote_send_start(
         return Err(format!("node {node_id} offline"));
     }
     let placement = hub.placement_instance_for_start(node_id, name);
-    let params = remote_start_params(config_state, hub, node_id, name, &placement);
+    let params =
+        remote_start_params(config_state, discovered_registry, hub, node_id, name, &placement);
     let op_id = uuid::Uuid::now_v7().to_string();
     let kind = if restart {
         crate::cockatiel_protobuf::NodeOpKind::Restart
@@ -1886,7 +1899,16 @@ pub(crate) fn start_module(
         {
             return Ok(true);
         }
-        remote_send_start(&hub, config_state, ui_state, &node_id, name, false, force)?;
+        remote_send_start(
+            &hub,
+            config_state,
+            discovered_registry,
+            ui_state,
+            &node_id,
+            name,
+            false,
+            force,
+        )?;
         return Ok(true);
     }
     let (manifest, directory) = {
@@ -9709,6 +9731,7 @@ fn current_autostart_reads_the_live_manifest_not_the_discovery_snapshot() {
             price: 0,
             min_rank: 0.0,
             authority: crate::module_manager::default_authority(),
+            allow_standby: None,
         },
         directory: dir.clone(),
         git_revision: None,
@@ -9968,6 +9991,7 @@ fn stale_gate_discovered(dir: &std::path::Path) -> crate::module_manager::Discov
             price: 0,
             min_rank: 0.0,
             authority: 0,
+            allow_standby: None,
         },
         directory: dir.to_path_buf(),
         git_revision: None,
@@ -10536,6 +10560,85 @@ fn test_config_state(dir: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<c
         pin: 0,
         jwt_secret: String::new(),
     }))
+}
+
+#[test]
+fn remote_start_params_uses_effective_standby_policy_and_idle_secs() {
+    let dir = std::env::temp_dir().join(format!("ckt-standby-params-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(dir.join("plain")).unwrap();
+    std::fs::create_dir_all(dir.join("tts")).unwrap();
+    std::fs::write(
+        dir.join("plain/cockatiel_module_info.json"),
+        r#"{"name":"plain","version":"0.1.0","launch_command":"sh"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("tts/cockatiel_module_info.json"),
+        r#"{"name":"tts","version":"0.1.0","launch_command":"sh","allow_standby":false}"#,
+    )
+    .unwrap();
+    let mut registry = ModuleRegistry::new();
+    registry.discover(std::slice::from_ref(&dir)).unwrap();
+    let discovered_registry = std::sync::Arc::new(std::sync::Mutex::new(registry));
+
+    let config_state = test_config_state(&dir);
+    {
+        let mut state = config_state.lock().unwrap();
+        state.config.allow_standby = true;
+        state.config.standby_idle_secs = 123;
+    }
+    let hub = crate::node_link::NodeHub::new(
+        1,
+        "token",
+        30,
+        1024 * 1024,
+        HashMap::new(),
+    );
+    let placement = crate::node_link::PlacementRef {
+        instance_id: "inst-1".into(),
+        generation: 1,
+    };
+
+    let plain = remote_start_params(
+        &config_state,
+        &discovered_registry,
+        &hub,
+        "node-1",
+        "plain",
+        &placement,
+    );
+    assert!(plain.allow_standby, "manifest absent defers to engine config");
+    assert_eq!(plain.standby_idle_secs, 123);
+
+    let tts = remote_start_params(
+        &config_state,
+        &discovered_registry,
+        &hub,
+        "node-1",
+        "tts",
+        &placement,
+    );
+    assert!(
+        !tts.allow_standby,
+        "manifest allow_standby=false overrides engine config"
+    );
+    assert_eq!(tts.standby_idle_secs, 123);
+
+    {
+        let mut state = config_state.lock().unwrap();
+        state.config.allow_standby = false;
+    }
+    let plain_off = remote_start_params(
+        &config_state,
+        &discovered_registry,
+        &hub,
+        "node-1",
+        "plain",
+        &placement,
+    );
+    assert!(!plain_off.allow_standby, "engine config off disables all");
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(unix)]

@@ -271,3 +271,92 @@ async fn iroh_tunnel_carries_register_heartbeat_and_operation() {
     listener.shutdown().await;
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[cfg(feature = "iroh-relay")]
+#[tokio::test]
+async fn embedded_relay_connects_without_direct_addresses() {
+    use iroh::{RelayConfig, RelayMap, tls::CaTlsConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    crate::tls::install_crypto_provider();
+    crate::tls::ensure_cert_files().expect("engine cert files");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("echo listener");
+    let local_addr = listener.local_addr().expect("echo addr");
+    let echo = tokio::spawn(async move {
+        let (mut tcp, _) = listener.accept().await.expect("echo accept");
+        let mut buf = [0u8; 4];
+        tcp.read_exact(&mut buf).await.expect("echo read");
+        tcp.write_all(&buf).await.expect("echo write");
+    });
+
+    let dir = std::env::temp_dir().join(format!(
+        "cockatiel-iroh-relay-{}",
+        uuid::Uuid::now_v7()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg = IrohTransportConfig {
+        enabled: true,
+        key_path: dir.join("iroh_engine_key"),
+        ticket_path: dir.join("iroh_engine_ticket"),
+        bind_addr: Some("127.0.0.1:0".parse().unwrap()),
+        relay_url: None,
+        relay_ca: None,
+        relay_bind: Some("127.0.0.1:0".parse().unwrap()),
+        relay_http_bind: Some("127.0.0.1:0".parse().unwrap()),
+        relay_tls_cert: None,
+        relay_tls_key: None,
+        relay_allowed_endpoints: Vec::new(),
+    };
+    let transport = spawn_transport(&cfg, local_addr, Arc::new(|_| {}))
+        .await
+        .expect("spawn embedded relay transport");
+    let ticket_raw = std::fs::read_to_string(&transport.ticket_path).expect("ticket file");
+    let ticket: EndpointAddr = serde_json::from_str(&ticket_raw).expect("ticket json");
+    let relay = ticket
+        .relay_urls()
+        .next()
+        .expect("ticket carries embedded relay url")
+        .clone();
+
+    let cert_bytes = std::fs::read(crate::tls::cert_path()).expect("engine tls cert");
+    let mut reader = std::io::BufReader::new(cert_bytes.as_slice());
+    let cert = rustls_pemfile::certs(&mut reader)
+        .next()
+        .expect("cert entry")
+        .expect("valid cert");
+    let map = RelayMap::empty();
+    map.insert(relay.clone(), Arc::new(RelayConfig::new(relay.clone(), None)));
+    let node_ep = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::generate())
+        .alpns(vec![ALPN.to_vec()])
+        .relay_mode(RelayMode::Custom(map))
+        .ca_tls_config(CaTlsConfig::custom_roots([cert]))
+        .bind()
+        .await
+        .expect("bind node iroh endpoint");
+
+    // Relay-only address: no IP addrs, so the connection must go via the relay.
+    let relay_only = EndpointAddr::new(ticket.id).with_relay_url(relay);
+    let conn = tokio::time::timeout(
+        Duration::from_secs(20),
+        node_ep.connect(relay_only, ALPN),
+    )
+    .await
+    .expect("relay connect timed out")
+    .expect("relay connect failed");
+    let (mut send, mut recv) = conn.open_bi().await.expect("open bi");
+    send.write_all(b"ping").await.expect("write ping");
+    let mut buf = [0u8; 4];
+    tokio::time::timeout(Duration::from_secs(10), recv.read_exact(&mut buf))
+        .await
+        .expect("echo timed out")
+        .expect("read echo");
+    assert_eq!(&buf, b"ping");
+
+    let _ = echo.await;
+    node_ep.close().await;
+    transport.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}

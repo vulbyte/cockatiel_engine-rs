@@ -289,6 +289,21 @@ impl NodeHub {
             .filter(|s| !s.is_empty())
     }
 
+    /// Snapshot of all non-empty module -> node placements, sorted by module.
+    pub fn placements(&self) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = self
+            .inner
+            .placements
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(module, node)| (module.clone(), node.trim().to_string()))
+            .filter(|(_, node)| !node.is_empty())
+            .collect();
+        out.sort();
+        out
+    }
+
     /// Stable placement instance id for `(node_id, module_name)`, creating one
     /// with generation 1 when absent. Used for stop/reuse.
     pub fn placement_instance(&self, node_id: &str, module: &str) -> PlacementRef {
@@ -560,6 +575,8 @@ impl NodeHub {
         if !self.lease_fresh(record, now_ms()) {
             return false;
         }
+        // STANDBY is a fully stopped process: it must not look running, so
+        // explicit starts / profile reconcile cold-start it.
         record.instances.values().any(|inst| {
             inst.module_name == module
                 && matches!(
@@ -568,7 +585,6 @@ impl NodeHub {
                         | Ok(NodeInstanceState::Starting)
                         | Ok(NodeInstanceState::Running)
                         | Ok(NodeInstanceState::Stopping)
-                        | Ok(NodeInstanceState::Standby)
                 )
         })
     }
@@ -931,6 +947,13 @@ impl NodeHub {
     ) -> Result<(), String> {
         let mut nodes = self.inner.nodes.lock().unwrap();
         self.touch_session(&mut nodes, node_id, session_id)?;
+        let record = nodes.get_mut(node_id).unwrap();
+        if let Some(op) = record.pending_ops.get_mut(&decision.op_id) {
+            // A standby decision is the terminal response of a STANDBY_REQUEST
+            // (it replies with StandbyDecision rather than OperationResult).
+            op.completed = true;
+            op.updated_at_ms = now_ms();
+        }
         drop(nodes);
         self.log(format!(
             "[node] node '{node_id}' standby {} for op '{}' instance '{}'{}",

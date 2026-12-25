@@ -41,5 +41,8 @@
     "restart_direct_timeout_secs": 60,
     "restart_build_timeout_secs": 600,
     "restart_confirm_timeout_secs": 60,
-    "restart_hold_secs": 120
+    "restart_hold_secs": 120,
+    "allow_standby": false,
+    "standby_idle_secs": 300,
+    "standby_check_secs": 30
 }

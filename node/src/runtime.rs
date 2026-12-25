@@ -35,6 +35,7 @@ pub struct NodeCore {
     outbound: Arc<Mutex<Option<Outbound>>>,
     log_seqs: Arc<Mutex<HashMap<String, u64>>>,
     build_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    lifecycle_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     active_builds: Arc<Mutex<HashMap<String, u32>>>,
     #[cfg(feature = "iroh-transport")]
     pub iroh_endpoint: tokio::sync::OnceCell<iroh::Endpoint>,
@@ -76,6 +77,27 @@ impl LogEmitter {
 pub struct RuntimeState {
     pub table: InstanceTable,
     pub procs: HashMap<String, ProcHandle>,
+    /// Per-instance standby timer token. Bumping/removing it cancels any
+    /// pending timer; a timer only fires when its token still matches.
+    pub standby_tokens: HashMap<String, u64>,
+    pub next_standby_token: u64,
+}
+
+impl RuntimeState {
+    pub fn cancel_standby(&mut self, instance_id: &str) {
+        self.standby_tokens.remove(instance_id);
+    }
+
+    pub fn arm_standby(&mut self, instance_id: &str) -> u64 {
+        self.next_standby_token = self.next_standby_token.wrapping_add(1).max(1);
+        let token = self.next_standby_token;
+        self.standby_tokens.insert(instance_id.to_string(), token);
+        token
+    }
+
+    pub fn standby_token(&self, instance_id: &str) -> Option<u64> {
+        self.standby_tokens.get(instance_id).copied()
+    }
 }
 
 pub struct ProcHandle {
@@ -100,6 +122,7 @@ impl NodeCore {
             outbound: Arc::new(Mutex::new(None)),
             log_seqs: Arc::new(Mutex::new(HashMap::new())),
             build_locks: Arc::new(Mutex::new(HashMap::new())),
+            lifecycle_locks: Mutex::new(HashMap::new()),
             active_builds: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "iroh-transport")]
             iroh_endpoint: tokio::sync::OnceCell::new(),
@@ -126,6 +149,24 @@ impl NodeCore {
             .entry(key.to_string())
             .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
+    }
+
+    /// Serializes process lifecycle transitions for one instance (start/stop/
+    /// restart/standby timer) so a timer cannot race a new operation.
+    pub fn lifecycle_lock(&self, instance_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self.lifecycle_locks.lock().unwrap_or_else(|e| e.into_inner());
+        locks
+            .entry(instance_id.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub async fn cancel_standby(&self, instance_id: &str) {
+        self.runtime.lock().await.cancel_standby(instance_id);
+    }
+
+    pub async fn arm_standby(&self, instance_id: &str) -> u64 {
+        self.runtime.lock().await.arm_standby(instance_id)
     }
 
     pub fn register_build_pid(&self, key: &str, pid: u32) {
@@ -288,6 +329,7 @@ pub async fn spawn_instance(
 ) -> Result<u32, StartError> {
     {
         let mut rt = core.runtime.lock().await;
+        rt.cancel_standby(instance_id);
         rt.table
             .begin_start(instance_id, module_name, generation, now_ms())
             .map_err(StartError::Fence)?;
@@ -460,7 +502,12 @@ async fn reap_once(core: &NodeCore, instance_id: &str) -> Result<Option<Option<i
 /// Reap unexpectedly exited children. Returns instance ids whose state changed.
 pub async fn poll_children(core: &NodeCore) -> Vec<String> {
     let mut rt = core.runtime.lock().await;
-    let RuntimeState { table, procs } = &mut *rt;
+    let RuntimeState {
+        table,
+        procs,
+        standby_tokens,
+        ..
+    } = &mut *rt;
     let mut changed = Vec::new();
     for (instance_id, proc) in procs.iter_mut() {
         let Some(child) = proc.child.as_mut() else {
@@ -474,6 +521,7 @@ pub async fn poll_children(core: &NodeCore) -> Vec<String> {
             Ok(Some(status)) => {
                 let code = status.code();
                 proc.child = None;
+                standby_tokens.remove(instance_id);
                 if table.on_unexpected_exit(instance_id, code) {
                     changed.push(instance_id.clone());
                 }
@@ -482,6 +530,7 @@ pub async fn poll_children(core: &NodeCore) -> Vec<String> {
             Err(e) => {
                 tracing::warn!(instance = %instance_id, error = %e, "child wait failed");
                 proc.child = None;
+                standby_tokens.remove(instance_id);
                 if table.mark_failed(instance_id, None) {
                     changed.push(instance_id.clone());
                 }
@@ -496,6 +545,7 @@ pub async fn stop_all(core: &NodeCore, graceful: bool, grace_secs: u32) {
     let grace = if grace_secs == 0 { 2 } else { grace_secs };
     let live_pids: Vec<(String, u32)> = {
         let mut rt = core.runtime.lock().await;
+        rt.standby_tokens.clear();
         let ids = rt.table.instance_ids();
         let mut pids = Vec::new();
         for id in ids {
@@ -589,7 +639,9 @@ pub async fn stop_all(core: &NodeCore, graceful: bool, grace_secs: u32) {
 
 async fn reap_all_once(core: &NodeCore) -> bool {
     let mut rt = core.runtime.lock().await;
-    let RuntimeState { table, procs } = &mut *rt;
+    let RuntimeState {
+        table, procs, ..
+    } = &mut *rt;
     let mut any_alive = false;
     for (instance_id, proc) in procs.iter_mut() {
         let Some(child) = proc.child.as_mut() else {
