@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -24,8 +25,8 @@ pub enum TransportMode {
 pub struct Config {
     pub engine_ip: String,
     pub engine_port: u16,
-    pub tls_cert: PathBuf,
-    pub node_token: String,
+    pub tls_cert: Option<PathBuf>,
+    pub node_token: Option<String>,
     pub node_name: String,
     pub data_dir: PathBuf,
     pub node_id_override: Option<String>,
@@ -38,6 +39,8 @@ pub struct Config {
     pub iroh_relay_url: Option<String>,
     pub iroh_relay_ca: Option<PathBuf>,
     pub iroh_node_key: PathBuf,
+    pub listen: Option<SocketAddr>,
+    pub pinned_engine_fingerprint: Option<String>,
 }
 
 impl fmt::Debug for Config {
@@ -59,16 +62,25 @@ impl fmt::Debug for Config {
             .field("iroh_relay_url", &self.iroh_relay_url)
             .field("iroh_relay_ca", &self.iroh_relay_ca)
             .field("iroh_node_key", &self.iroh_node_key)
+            .field("listen", &self.listen)
+            .field("pinned_engine_fingerprint", &self.pinned_engine_fingerprint)
             .finish()
     }
 }
 
 impl Config {
-    /// Load from `--config <path>` (or `--config=<path>`) and the process env.
+    /// Whether the node should dial the engine (existing outbound mode).
+    pub fn outbound_enabled(&self) -> bool {
+        self.tls_cert.is_some() && self.node_token.is_some()
+    }
+
+    /// Load from `--config <path>` (or `--config=<path>`), `--listen <addr|port>`
+    /// and the process env.
     pub fn load_from_args(
         args: impl IntoIterator<Item = String>,
     ) -> Result<Config, String> {
         let mut config_path: Option<PathBuf> = None;
+        let mut cli_listen: Option<String> = None;
         let mut iter = args.into_iter().peekable();
         while let Some(arg) = iter.next() {
             if arg == "--help" || arg == "-h" {
@@ -81,12 +93,19 @@ impl Config {
                 config_path = Some(PathBuf::from(path));
             } else if let Some(path) = arg.strip_prefix("--config=") {
                 config_path = Some(PathBuf::from(path));
+            } else if arg == "--listen" {
+                let Some(value) = iter.next() else {
+                    return Err(format!("missing value for {arg}\n{}", usage()));
+                };
+                cli_listen = Some(value);
+            } else if let Some(value) = arg.strip_prefix("--listen=") {
+                cli_listen = Some(value.to_string());
             } else {
                 return Err(format!("unknown argument '{arg}'\n{}", usage()));
             }
         }
         let env: HashMap<String, String> = std::env::vars().collect();
-        Config::resolve(config_path.as_deref(), &env)
+        Config::resolve_with_cli(config_path.as_deref(), &env, cli_listen.as_deref())
     }
 
     /// Resolve config from an optional JSON file plus an explicit env map.
@@ -94,6 +113,14 @@ impl Config {
     pub fn resolve(
         config_path: Option<&Path>,
         env: &HashMap<String, String>,
+    ) -> Result<Config, String> {
+        Config::resolve_with_cli(config_path, env, None)
+    }
+
+    pub fn resolve_with_cli(
+        config_path: Option<&Path>,
+        env: &HashMap<String, String>,
+        cli_listen: Option<&str>,
     ) -> Result<Config, String> {
         let file: Value = match config_path {
             Some(path) => {
@@ -119,12 +146,10 @@ impl Config {
 
         let tls_cert = env_string(env, "COCKATIEL_TLS_CERT")
             .or_else(|| json_string(&file, &["tls_cert", "tlsCert", "COCKATIEL_TLS_CERT"]))
-            .ok_or_else(|| "COCKATIEL_TLS_CERT is required (pinned engine cert PEM)".to_string())?;
-        let tls_cert = expand_tilde(tls_cert.trim());
+            .map(|s| expand_tilde(s.trim()));
 
         let node_token = env_nonempty_raw(env, "COCKATIEL_NODE_TOKEN")
-            .or_else(|| json_string(&file, &["node_token", "nodeToken", "COCKATIEL_NODE_TOKEN"]))
-            .ok_or_else(|| "COCKATIEL_NODE_TOKEN is required".to_string())?;
+            .or_else(|| json_string(&file, &["node_token", "nodeToken", "COCKATIEL_NODE_TOKEN"]));
 
         let node_name = env_string(env, "COCKATIEL_NODE_NAME")
             .or_else(|| json_string(&file, &["node_name", "nodeName", "COCKATIEL_NODE_NAME"]))
@@ -146,6 +171,55 @@ impl Config {
             })
             .map(|s| expand_tilde(s.trim()))
             .unwrap_or_else(|| default_data_dir().join(".cockatiel-node"));
+
+        let listen_from_cli = cli_listen
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|v| parse_listen_value(v, "--listen"))
+            .transpose()?;
+        let listen_from_env = match env_string(env, "COCKATIEL_NODE_LISTEN") {
+            Some(v) => Some(parse_listen_value(&v, "COCKATIEL_NODE_LISTEN")?),
+            None => json_listen(
+                &file,
+                &["listen", "node_listen", "nodeListen", "COCKATIEL_NODE_LISTEN"],
+            )?,
+        };
+        let listen = listen_from_cli
+            .or(listen_from_env)
+            .or_else(|| read_persisted_listen(&data_dir));
+
+        let pinned_engine_fingerprint = env_string(env, "COCKATIEL_PINNED_ENGINE_FINGERPRINT")
+            .or_else(|| {
+                json_string(
+                    &file,
+                    &[
+                        "pinned_engine_fingerprint",
+                        "pinnedEngineFingerprint",
+                        "COCKATIEL_PINNED_ENGINE_FINGERPRINT",
+                    ],
+                )
+            })
+            .map(|s| normalize_fingerprint(&s))
+            .filter(|s| !s.is_empty());
+
+        if listen.is_none() {
+            if tls_cert.is_none() {
+                return Err(
+                    "COCKATIEL_TLS_CERT is required (pinned engine cert PEM) unless listen mode is configured"
+                        .to_string(),
+                );
+            }
+            if node_token.is_none() {
+                return Err(
+                    "COCKATIEL_NODE_TOKEN is required unless listen mode is configured".to_string(),
+                );
+            }
+        } else if tls_cert.is_some() != node_token.is_some() {
+            return Err(
+                "listen mode: set both COCKATIEL_TLS_CERT and COCKATIEL_NODE_TOKEN to enable outbound dialing, or neither"
+                    .to_string(),
+            );
+        }
 
         let node_id_override = env_string(env, "COCKATIEL_NODE_ID")
             .or_else(|| json_string(&file, &["node_id", "nodeId", "COCKATIEL_NODE_ID"]))
@@ -283,19 +357,73 @@ impl Config {
             iroh_relay_url,
             iroh_relay_ca,
             iroh_node_key,
+            listen,
+            pinned_engine_fingerprint,
         })
     }
 }
 
 fn usage() -> String {
-    "usage: cockatiel-node [--config <path>]\n\
+    "usage: cockatiel-node [--config <path>] [--listen <addr|port>]\n\
      env: COCKATIEL_ENGINE_IP, COCKATIEL_ENGINE_PORT, COCKATIEL_TLS_CERT,\n\
-     COCKATIEL_NODE_TOKEN, COCKATIEL_NODE_NAME, COCKATIEL_NODE_DATA_DIR,\n\
-     COCKATIEL_NODE_ID, COCKATIEL_MODULE_PATHS, COCKATIEL_NODE_ENGINE_EPOCH_FILE,\n\
-     COCKATIEL_TRANSPORT=wss|iroh, COCKATIEL_IROH, COCKATIEL_IROH_ENGINE_TICKET,\n\
-     COCKATIEL_IROH_ENGINE_ID, COCKATIEL_IROH_ENGINE_ADDRS,\n\
-     COCKATIEL_IROH_RELAY_URL, COCKATIEL_IROH_RELAY_CA, COCKATIEL_IROH_NODE_KEY"
+     COCKATIEL_NODE_TOKEN, COCKATIEL_NODE_LISTEN (addr or bare port),\n\
+     COCKATIEL_PINNED_ENGINE_FINGERPRINT, COCKATIEL_NODE_NAME,\n\
+     COCKATIEL_NODE_DATA_DIR, COCKATIEL_NODE_ID, COCKATIEL_MODULE_PATHS,\n\
+     COCKATIEL_NODE_ENGINE_EPOCH_FILE, COCKATIEL_TRANSPORT=wss|iroh,\n\
+     COCKATIEL_IROH, COCKATIEL_IROH_ENGINE_TICKET, COCKATIEL_IROH_ENGINE_ID,\n\
+     COCKATIEL_IROH_ENGINE_ADDRS, COCKATIEL_IROH_RELAY_URL,\n\
+     COCKATIEL_IROH_RELAY_CA, COCKATIEL_IROH_NODE_KEY"
         .to_string()
+}
+
+/// Parse `COCKATIEL_NODE_LISTEN` / `--listen`: full socket address or bare port
+/// (mapped to `0.0.0.0:<port>`).
+pub fn parse_listen_value(raw: &str, name: &str) -> Result<SocketAddr, String> {
+    let value = raw.trim();
+    if let Ok(port) = value.parse::<u16>() {
+        return Ok(SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port));
+    }
+    value
+        .parse::<SocketAddr>()
+        .map_err(|e| format!("invalid {name} '{raw}': {e} (expected ADDR:PORT or bare PORT)"))
+}
+
+fn json_listen(value: &Value, keys: &[&str]) -> Result<Option<SocketAddr>, String> {
+    match json_get(value, keys) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => parse_listen_value(s, "listen").map(Some),
+        Some(Value::Number(n)) => {
+            let port = n
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .ok_or_else(|| format!("invalid listen port {n}"))?;
+            Ok(Some(SocketAddr::new(
+                IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                port,
+            )))
+        }
+        Some(_) => Err("listen must be a string or port number".to_string()),
+    }
+}
+
+fn read_persisted_listen(data_dir: &Path) -> Option<SocketAddr> {
+    let path = data_dir.join("listen_addr");
+    let raw = fs::read_to_string(path).ok()?;
+    let value = raw.trim();
+    if value.is_empty() {
+        return None;
+    }
+    parse_listen_value(value, "listen_addr").ok()
+}
+
+fn normalize_fingerprint(raw: &str) -> String {
+    let s = raw.trim().to_ascii_lowercase();
+    s.strip_prefix("sha256:").unwrap_or(&s).to_string()
+}
+
+/// Normalize a SHA-256 fingerprint to lowercase hex without prefix.
+pub fn normalize_fingerprint_hex(raw: &str) -> String {
+    normalize_fingerprint(raw)
 }
 
 fn parse_port(v: &str, name: &str) -> Result<u16, String> {
@@ -533,8 +661,8 @@ mod tests {
         let cfg = Config::resolve(Some(&cfg_path), &env).unwrap();
         assert_eq!(cfg.engine_ip, "127.0.0.9");
         assert_eq!(cfg.engine_port, 9999);
-        assert_eq!(cfg.tls_cert, PathBuf::from("/from/file/cert.pem"));
-        assert_eq!(cfg.node_token, "env-token");
+        assert_eq!(cfg.tls_cert, Some(PathBuf::from("/from/file/cert.pem")));
+        assert_eq!(cfg.node_token.as_deref(), Some("env-token"));
         assert_eq!(cfg.node_name, "file-name");
         assert_eq!(cfg.data_dir, PathBuf::from("/from/file/data"));
         assert_eq!(cfg.module_paths, vec![PathBuf::from("/env/a"), PathBuf::from("/env/b")]);
@@ -623,6 +751,98 @@ mod tests {
             cfg.iroh_engine_ticket.as_deref(),
             Some("/tmp/engine.ticket")
         );
+    }
+
+    #[test]
+    fn listen_mode_does_not_require_tls_or_token() {
+        let base = env(&[
+            ("COCKATIEL_NODE_LISTEN", "12345"),
+            ("COCKATIEL_NODE_DATA_DIR", "/tmp/node-listen-data"),
+        ]);
+        let cfg = Config::resolve(None, &base).unwrap();
+        assert_eq!(
+            cfg.listen,
+            Some("0.0.0.0:12345".parse::<SocketAddr>().unwrap())
+        );
+        assert!(cfg.tls_cert.is_none());
+        assert!(cfg.node_token.is_none());
+        assert!(!cfg.outbound_enabled());
+        assert!(!format!("{:?}", cfg).contains("SECRET"));
+
+        let addr = Config::resolve(
+            None,
+            &env(&[("COCKATIEL_NODE_LISTEN", "0.0.0.0:12000")]),
+        )
+        .unwrap();
+        assert_eq!(
+            addr.listen,
+            Some("0.0.0.0:12000".parse::<SocketAddr>().unwrap())
+        );
+
+        let v6 = Config::resolve(
+            None,
+            &env(&[("COCKATIEL_NODE_LISTEN", "[::]:12001")]),
+        )
+        .unwrap();
+        assert_eq!(v6.listen, Some("[::]:12001".parse::<SocketAddr>().unwrap()));
+
+        let cli = Config::resolve_with_cli(
+            None,
+            &env(&[]),
+            Some("23456"),
+        )
+        .unwrap();
+        assert_eq!(cli.listen, Some("0.0.0.0:23456".parse::<SocketAddr>().unwrap()));
+
+        let bad = Config::resolve(
+            None,
+            &env(&[("COCKATIEL_NODE_LISTEN", "not-an-addr")]),
+        );
+        assert!(bad.is_err());
+
+        let mixed = Config::resolve(
+            None,
+            &env(&[
+                ("COCKATIEL_NODE_LISTEN", "9000"),
+                ("COCKATIEL_TLS_CERT", "/tmp/cert.pem"),
+            ]),
+        );
+        assert!(mixed.is_err());
+    }
+
+    #[test]
+    fn persisted_listen_addr_used_when_env_cli_unset() {
+        let dir = std::env::temp_dir().join(format!("cockatiel-node-listen-{}", Uuid::now_v7()));
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("listen_addr"), "127.0.0.1:34567\n").unwrap();
+        let env = env(&[(
+            "COCKATIEL_NODE_DATA_DIR",
+            dir.to_str().unwrap(),
+        )]);
+        let cfg = Config::resolve(None, &env).unwrap();
+        assert_eq!(
+            cfg.listen,
+            Some("127.0.0.1:34567".parse::<SocketAddr>().unwrap())
+        );
+        let cli = Config::resolve_with_cli(None, &env, Some("45678")).unwrap();
+        assert_eq!(cli.listen, Some("0.0.0.0:45678".parse::<SocketAddr>().unwrap()));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pinned_engine_fingerprint_is_normalized() {
+        let cfg = Config::resolve(
+            None,
+            &env(&[
+                ("COCKATIEL_NODE_LISTEN", "9000"),
+                (
+                    "COCKATIEL_PINNED_ENGINE_FINGERPRINT",
+                    "SHA256:ABCDEF",
+                ),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(cfg.pinned_engine_fingerprint.as_deref(), Some("abcdef"));
     }
 
     #[test]

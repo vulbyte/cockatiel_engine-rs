@@ -3493,100 +3493,97 @@ cockatiel
         format!("TLS certificate: {}", cert_path.display()),
     );
 
-    // Distributed node control plane: only enabled when an operator configured
-    // COCKATIEL_NODE_TOKEN (in `.env` or the environment). A missing token keeps
-    // the listener off so the control plane is never unauthenticated.
+    // Distributed node control plane: the hub is always available (UI-initiated
+    // engine→node dials need it even with no listener token). `COCKATIEL_NODE_TOKEN`
+    // is optional; when set, inbound node registrations must also present it.
     let mut node_listener: Option<node_link::NodeListenerHandle> = None;
     let node_token = env::var("COCKATIEL_NODE_TOKEN")
         .unwrap_or_default()
         .trim()
         .to_string();
-    if node_token.is_empty() {
-        log_event_broadcast(
-            &ui_state,
-            "[node] node link disabled: COCKATIEL_NODE_TOKEN is not set",
-        );
-    } else {
-        let config_dir = config_state
-            .lock()
-            .unwrap()
-            .path
-            .parent()
-            .unwrap_or(Path::new("."))
-            .to_path_buf();
-        match node_link::load_and_increment_epoch(&config_dir) {
-            Ok(engine_epoch) => {
-                let logger_state = Arc::clone(&ui_state);
-                let logger: node_link::NodeLogFn = Arc::new(move |line: String| {
-                    log_event_broadcast(&logger_state, line);
-                });
-                let hub = node_link::NodeHub::new_with_logger(
-                    engine_epoch,
-                    node_token,
-                    config.node_lease_timeout_secs,
-                    config.max_message_bytes as usize,
-                    config.module_placements.clone(),
-                    Some(logger),
-                );
-                node_link::init_global(hub.clone());
-                let node_bind_ip = env::var("COCKATIEL_BIND_IP")
-                    .unwrap_or_else(|_| "127.0.0.1".to_string());
-                let fingerprints = tls::parse_fingerprint_list(
-                    &env::var("COCKATIEL_NODE_FINGERPRINTS").unwrap_or_default(),
-                );
-                let node_tls_acceptor = if fingerprints.is_empty() {
-                    tls_acceptor.clone()
-                } else {
-                    match tls::build_node_tls_acceptor() {
-                        Ok(acceptor) => acceptor,
-                        Err(e) => {
-                            log_event_broadcast(
-                                &ui_state,
-                                format!("[node] failed to build mTLS node acceptor: {e}"),
-                            );
-                            return Err(e.into());
-                        }
-                    }
-                };
-                let auth_mode = if fingerprints.is_empty() {
-                    "token".to_string()
-                } else {
-                    format!("mTLS({} fingerprint(s)) + token", fingerprints.len())
-                };
-                match node_link::spawn_listener_with_fingerprints(
-                    hub,
-                    &node_bind_ip,
-                    config.node_port,
-                    node_tls_acceptor,
-                    config.handshake_timeout_secs,
-                    fingerprints,
-                )
-                .await
-                {
-                    Ok(handle) => {
-                        log_event_broadcast(
-                            &ui_state,
-                            format!(
-                                "Node link listening on {} (WSS, epoch {}, auth: {})",
-                                handle.local_addr, engine_epoch, auth_mode
-                            ),
-                        );
-                        node_listener = Some(handle);
-                    }
+    let config_dir = config_state
+        .lock()
+        .unwrap()
+        .path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    match node_link::load_and_increment_epoch(&config_dir) {
+        Ok(engine_epoch) => {
+            let logger_state = Arc::clone(&ui_state);
+            let logger: node_link::NodeLogFn = Arc::new(move |line: String| {
+                log_event_broadcast(&logger_state, line);
+            });
+            let registry = node_link::NodeRegistry::load(&config_dir);
+            let hub = node_link::NodeHub::new_with_registry_and_logger(
+                engine_epoch,
+                node_token.clone(),
+                config.node_lease_timeout_secs,
+                config.max_message_bytes as usize,
+                config.module_placements.clone(),
+                Some(logger),
+                registry,
+            );
+            node_link::init_global(hub.clone());
+            let node_bind_ip = env::var("COCKATIEL_BIND_IP")
+                .unwrap_or_else(|_| "127.0.0.1".to_string());
+            let fingerprints = tls::parse_fingerprint_list(
+                &env::var("COCKATIEL_NODE_FINGERPRINTS").unwrap_or_default(),
+            );
+            let node_tls_acceptor = if fingerprints.is_empty() {
+                tls_acceptor.clone()
+            } else {
+                match tls::build_node_tls_acceptor() {
+                    Ok(acceptor) => acceptor,
                     Err(e) => {
                         log_event_broadcast(
                             &ui_state,
-                            format!("[node] failed to start node listener: {e}"),
+                            format!("[node] failed to build mTLS node acceptor: {e}"),
                         );
+                        return Err(e.into());
                     }
                 }
+            };
+            let auth_mode = if !fingerprints.is_empty() {
+                format!("mTLS({} fingerprint(s)) + optional token", fingerprints.len())
+            } else if node_token.is_empty() {
+                "optional token (approval-gated)".to_string()
+            } else {
+                "token".to_string()
+            };
+            match node_link::spawn_listener_with_fingerprints(
+                hub,
+                &node_bind_ip,
+                config.node_port,
+                node_tls_acceptor,
+                config.handshake_timeout_secs,
+                fingerprints,
+            )
+            .await
+            {
+                Ok(handle) => {
+                    log_event_broadcast(
+                        &ui_state,
+                        format!(
+                            "Node link listening on {} (WSS, epoch {}, auth: {})",
+                            handle.local_addr, engine_epoch, auth_mode
+                        ),
+                    );
+                    node_listener = Some(handle);
+                }
+                Err(e) => {
+                    log_event_broadcast(
+                        &ui_state,
+                        format!("[node] failed to start node listener: {e}"),
+                    );
+                }
             }
-            Err(e) => {
-                log_event_broadcast(
-                    &ui_state,
-                    format!("[node] node link disabled: could not persist engine epoch: {e}"),
-                );
-            }
+        }
+        Err(e) => {
+            log_event_broadcast(
+                &ui_state,
+                format!("[node] node link disabled: could not persist engine epoch: {e}"),
+            );
         }
     }
 
@@ -3686,6 +3683,43 @@ cockatiel
     // The engine-owned process supervisor: the control surface drives module
     // lifecycle through it. Empty until the first `module_start`.
     let supervisor: SharedSupervisor = Arc::new(Mutex::new(supervision::ProcessTable::new()));
+
+    // When an approved/trusted node comes online (e.g. it reconnects after
+    // approval), immediately start modules placed on it.
+    if let Some(hub) = node_link::global() {
+        let config_state = Arc::clone(&config_state);
+        let discovered_registry = Arc::clone(&discovered_registry);
+        let ui_state = Arc::clone(&ui_state);
+        let supervisor = Arc::clone(&supervisor);
+        hub.set_on_node_accepted(Arc::new(move |node_id: &str| {
+            let Some(hub) = node_link::global() else {
+                return;
+            };
+            let (started, warnings) = queries::start_placed_modules_for_node(
+                &hub,
+                &config_state,
+                &discovered_registry,
+                &ui_state,
+                &supervisor,
+                node_id,
+            );
+            if !started.is_empty() {
+                log_event_broadcast(
+                    &ui_state,
+                    format!(
+                        "[node] started placed module(s) on '{node_id}': {}",
+                        started.join(", ")
+                    ),
+                );
+            }
+            for warning in warnings {
+                log_event_broadcast(
+                    &ui_state,
+                    format!("[node] start placed module on '{node_id}' failed: {warning}"),
+                );
+            }
+        }));
+    }
 
     // Live command-token watcher: initialize the registry with the configured
     // token, then poll config.json for changes. On change, rewrite the registry

@@ -396,6 +396,7 @@ mod tests {
             reason: String::new(),
             exit_code: 0,
             error_code: String::new(),
+            detail: String::new(),
         }
     }
 

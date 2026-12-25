@@ -199,7 +199,9 @@ pub async fn build_endpoint(config: &Config) -> Result<Endpoint, String> {
         Some(path) => CaTlsConfig::custom_roots(load_custom_roots(path)?),
         None if relay_url.is_some() => {
             let mut ca = CaTlsConfig::default();
-            if let Ok(roots) = load_custom_roots(&config.tls_cert) {
+            if let Some(path) = &config.tls_cert
+                && let Ok(roots) = load_custom_roots(path)
+            {
                 ca = ca.with_extra_roots(roots);
             }
             ca
@@ -261,8 +263,8 @@ mod tests {
         let config = Config {
             engine_ip: "127.0.0.1".into(),
             engine_port: 9735,
-            tls_cert: dir.join("cert.pem"),
-            node_token: "tok".into(),
+            tls_cert: Some(dir.join("cert.pem")),
+            node_token: Some("tok".into()),
             node_name: "node".into(),
             data_dir: dir.clone(),
             node_id_override: None,
@@ -275,6 +277,8 @@ mod tests {
             iroh_relay_url: None,
             iroh_relay_ca: None,
             iroh_node_key: dir.join("iroh_node_key"),
+            listen: None,
+            pinned_engine_fingerprint: None,
         };
         (config, dir)
     }

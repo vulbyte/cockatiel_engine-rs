@@ -2,6 +2,7 @@
 
 pub mod config;
 pub mod identity;
+pub mod listener;
 #[cfg(feature = "iroh-transport")]
 pub mod iroh_transport;
 pub mod manifest;

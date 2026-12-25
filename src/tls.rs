@@ -8,11 +8,11 @@
 //! a fresh cert every boot, every client would have to re-fetch it).
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-use tokio_rustls::TlsAcceptor;
 use tokio_rustls::rustls;
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 /// Install the aws-lc-rs rustls CryptoProvider once per process. Needed when
 /// dependency features enable both ring and aws-lc-rs (e.g. iroh-relay), where
@@ -40,8 +40,14 @@ pub fn key_path() -> PathBuf {
 pub fn build_tls_acceptor() -> Result<(TlsAcceptor, PathBuf), String> {
     install_crypto_provider();
     let (cert_der, key_der) = ensure_cert()?;
-    let config = rustls::ServerConfig::builder()
-        .with_no_client_auth()
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to build TLS server config: {}", e))?
+        // Optional client certificates: existing module clients without one keep
+        // working, while node clients can present their self-signed cert so the
+        // node listener can capture its fingerprint during registration.
+        .with_client_cert_verifier(Arc::new(AcceptAnyClientCert { mandatory: false }))
         .with_single_cert(vec![cert_der], key_der)
         .map_err(|e| format!("failed to build TLS server config: {}", e))?;
     Ok((TlsAcceptor::from(Arc::new(config)), cert_path()))
@@ -176,84 +182,203 @@ pub fn parse_fingerprint_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+#[derive(Debug)]
+struct AcceptAnyClientCert {
+    mandatory: bool,
+}
+
+impl tokio_rustls::rustls::server::danger::ClientCertVerifier for AcceptAnyClientCert {
+    fn offer_client_auth(&self) -> bool {
+        true
+    }
+
+    fn client_auth_mandatory(&self) -> bool {
+        self.mandatory
+    }
+
+    fn root_hint_subjects(&self) -> &[tokio_rustls::rustls::DistinguishedName] {
+        &[]
+    }
+
+    fn verify_client_cert(
+        &self,
+        _end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _now: tokio_rustls::rustls::pki_types::UnixTime,
+    ) -> Result<
+        tokio_rustls::rustls::server::danger::ClientCertVerified,
+        tokio_rustls::rustls::Error,
+    > {
+        // Chain validation is intentionally not PKI-based: self-signed node
+        // certs are authenticated by exact SHA-256 fingerprint in the node
+        // registry/listener. Signature verification below still proves
+        // possession of the certificate's private key.
+        Ok(tokio_rustls::rustls::server::danger::ClientCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &tokio_rustls::rustls::DigitallySignedStruct,
+    ) -> Result<
+        tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+        tokio_rustls::rustls::Error,
+    > {
+        tokio_rustls::rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &tokio_rustls::rustls::DigitallySignedStruct,
+    ) -> Result<
+        tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+        tokio_rustls::rustls::Error,
+    > {
+        tokio_rustls::rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
 /// A node-link TLS acceptor that REQUIRES a client certificate. The cert's
 /// SHA-256 fingerprint is checked against the engine's allowlist by the node
 /// listener before any protocol frame is processed.
 pub fn build_node_tls_acceptor() -> Result<TlsAcceptor, String> {
-    use tokio_rustls::rustls::client::danger::HandshakeSignatureValid;
-    use tokio_rustls::rustls::crypto::aws_lc_rs::default_provider;
-    use tokio_rustls::rustls::pki_types::UnixTime;
-    use tokio_rustls::rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
-    use tokio_rustls::rustls::{
-        DigitallySignedStruct, DistinguishedName, Error as TlsError, SignatureScheme,
-    };
-
-    #[derive(Debug)]
-    struct RequireClientCert;
-
-    impl ClientCertVerifier for RequireClientCert {
-        fn root_hint_subjects(&self) -> &[DistinguishedName] {
-            &[]
-        }
-
-        fn verify_client_cert(
-            &self,
-            _end_entity: &CertificateDer<'_>,
-            _intermediates: &[CertificateDer<'_>],
-            _now: UnixTime,
-        ) -> Result<ClientCertVerified, TlsError> {
-            // Chain validation is intentionally not PKI-based: self-signed
-            // node certs are authenticated by exact SHA-256 fingerprint in the
-            // listener. Signature verification below still proves possession
-            // of the certificate's private key.
-            Ok(ClientCertVerified::assertion())
-        }
-
-        fn verify_tls12_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, TlsError> {
-            tokio_rustls::rustls::crypto::verify_tls12_signature(
-                message,
-                cert,
-                dss,
-                &default_provider().signature_verification_algorithms,
-            )
-        }
-
-        fn verify_tls13_signature(
-            &self,
-            message: &[u8],
-            cert: &CertificateDer<'_>,
-            dss: &DigitallySignedStruct,
-        ) -> Result<HandshakeSignatureValid, TlsError> {
-            tokio_rustls::rustls::crypto::verify_tls13_signature(
-                message,
-                cert,
-                dss,
-                &default_provider().signature_verification_algorithms,
-            )
-        }
-
-        fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            default_provider()
-                .signature_verification_algorithms
-                .supported_schemes()
-        }
-    }
-
     install_crypto_provider();
     let (cert_der, key_der) = ensure_cert()?;
-    let provider = std::sync::Arc::new(default_provider());
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
     let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("failed to build TLS server config: {}", e))?
-        .with_client_cert_verifier(std::sync::Arc::new(RequireClientCert))
+        .with_client_cert_verifier(Arc::new(AcceptAnyClientCert { mandatory: true }))
         .with_single_cert(vec![cert_der], key_der)
         .map_err(|e| format!("failed to build TLS server config: {}", e))?;
-    Ok(TlsAcceptor::from(std::sync::Arc::new(config)))
+    Ok(TlsAcceptor::from(Arc::new(config)))
+}
+
+/// A client certificate verifier for dialing nodes: accepts the node's
+/// self-signed certificate on first contact (capturing its exact DER SHA-256
+/// fingerprint), or requires the exact pinned fingerprint when one is known.
+/// Still verifies TLS 1.2/1.3 handshake signatures so the peer proves
+/// possession of the certificate's private key.
+#[derive(Debug)]
+struct CaptureServerCertVerifier {
+    expected_fingerprint: Option<String>,
+    captured: Arc<Mutex<Option<String>>>,
+}
+
+impl tokio_rustls::rustls::client::danger::ServerCertVerifier for CaptureServerCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        _intermediates: &[CertificateDer<'_>],
+        _server_name: &tokio_rustls::rustls::pki_types::ServerName<'_>,
+        _ocsp_response: &[u8],
+        _now: tokio_rustls::rustls::pki_types::UnixTime,
+    ) -> Result<
+        tokio_rustls::rustls::client::danger::ServerCertVerified,
+        tokio_rustls::rustls::Error,
+    > {
+        let fingerprint = fingerprint_der(end_entity);
+        if let Some(expected) = self.expected_fingerprint.as_deref()
+            && !expected.is_empty()
+            && !fingerprint.eq_ignore_ascii_case(expected)
+        {
+            return Err(tokio_rustls::rustls::Error::General(format!(
+                "node certificate fingerprint mismatch: expected {expected}, got {fingerprint}"
+            )));
+        }
+        *self.captured.lock().unwrap() = Some(fingerprint);
+        Ok(tokio_rustls::rustls::client::danger::ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &tokio_rustls::rustls::DigitallySignedStruct,
+    ) -> Result<
+        tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+        tokio_rustls::rustls::Error,
+    > {
+        tokio_rustls::rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &tokio_rustls::rustls::DigitallySignedStruct,
+    ) -> Result<
+        tokio_rustls::rustls::client::danger::HandshakeSignatureValid,
+        tokio_rustls::rustls::Error,
+    > {
+        tokio_rustls::rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+                .signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<tokio_rustls::rustls::SignatureScheme> {
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider()
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// Build a TLS connector that presents the engine's certificate as its client
+/// certificate and captures/verifies the node's server certificate fingerprint.
+pub fn build_node_client_connector(
+    expected_fingerprint: Option<&str>,
+) -> Result<(TlsConnector, Arc<Mutex<Option<String>>>), String> {
+    install_crypto_provider();
+    ensure_cert_files()?;
+    let (certs, key) = load_cert_and_key(&cert_path(), &key_path())?;
+    let expected = expected_fingerprint
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+    let captured = Arc::new(Mutex::new(None));
+    let verifier = CaptureServerCertVerifier {
+        expected_fingerprint: expected,
+        captured: Arc::clone(&captured),
+    };
+    let provider = Arc::new(tokio_rustls::rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("failed to build TLS client config: {}", e))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_client_auth_cert(certs, key)
+        .map_err(|e| format!("failed to build TLS client config: {}", e))?;
+    Ok((TlsConnector::from(Arc::new(config)), captured))
 }
 
 #[cfg(test)]

@@ -16,7 +16,8 @@ use crate::cockatiel_protobuf::{
     NodeStandbyRequest, NodeStartParams, NodeStateReport,
 };
 use crate::node_link::{
-    load_and_increment_epoch, NodeHub, NODE_PROTOCOL_VERSION,
+    load_and_increment_epoch, NodeAddress, NodeHub, NODES_FILE,
+    NODE_PROTOCOL_VERSION,
 };
 
 const TOKEN: &str = "node-secret-token";
@@ -60,6 +61,7 @@ fn register_valid(
     node_id: &str,
     boot_id: &str,
 ) -> (crate::cockatiel_protobuf::NodeRegisterAck, tokio::sync::mpsc::Receiver<NodeEnvelope>) {
+    hub.registry().preapprove_node(node_id, "rig", "");
     register_valid_with(hub, session, node_id, boot_id, TOKEN, NODE_PROTOCOL_VERSION, hub.engine_epoch())
 }
 
@@ -310,6 +312,7 @@ async fn send_operation_offline_errors_and_tracks_ack_progress_result_idempotent
         reason: "started".to_string(),
         exit_code: 0,
         error_code: String::new(),
+        detail: String::new(),
     };
     hub.handle_envelope(
         "node-1",
@@ -528,6 +531,7 @@ async fn wss_listener_register_auth_failure_heartbeat_and_operation_delivery() {
     }
 
     // Valid register, heartbeat ack, then an operation pushed by the hub.
+    hub.registry().preapprove_node("node-1", "rig", "");
     let mut ws = connect_fake_node(addr).await;
     let reg = register_msg("node-1", "boot-wss", TOKEN, NODE_PROTOCOL_VERSION, 0);
     ws_send(&mut ws, &client_register_envelope(reg)).await;
@@ -637,9 +641,9 @@ async fn connect_node_mtls(
 
 #[tokio::test]
 async fn mtls_listener_accepts_only_allowlisted_fingerprint() {
-    use tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer;
     let acceptor = crate::tls::build_node_tls_acceptor().expect("node tls acceptor");
     let hub = silent_hub(11, 30, HashMap::new());
+    hub.registry().preapprove_node("node-1", "rig", "");
     let certified = rcgen::generate_simple_self_signed(vec!["node-1".to_string()]).unwrap();
     let good_der = certified.cert.der().clone();
     let good_key: tokio_rustls::rustls::pki_types::PrivateKeyDer<'static> =
@@ -691,4 +695,460 @@ async fn mtls_listener_accepts_only_allowlisted_fingerprint() {
     assert!(hub.is_online("node-1"));
     let _ = ws.close(None).await;
     handle.shutdown().await;
+}
+
+
+// ── Remote-node connect/approval/placement tests ─────────────────────────
+
+fn node_identity(node_id: &str, name: &str) -> NodeIdentity {
+    NodeIdentity {
+        node_id: node_id.to_string(),
+        node_boot_id: "boot-1".to_string(),
+        name: name.to_string(),
+        os: "linux".to_string(),
+        arch: "x86_64".to_string(),
+        node_version: "0.1.0".to_string(),
+    }
+}
+
+#[test]
+fn registry_persists_owner_only_and_reloads_entries() {
+    use crate::node_link::NodeRegistry as Reg;
+    let dir = std::env::temp_dir().join(format!("cockatiel-nodes-reg-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let registry = Reg::load(&dir);
+    let fp = "ab".repeat(32);
+    let identity = node_identity("node-p", "rig");
+    registry.record_pending(
+        "node-p",
+        &identity,
+        Some(&fp),
+        Some(NodeAddress::new("10.0.0.2", 9735)),
+    );
+    let path = dir.join(NODES_FILE);
+    assert!(path.exists(), "nodes.json should be persisted next to config");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "nodes.json must be owner-only");
+    }
+    let reloaded = Reg::load(&dir);
+    let entry = reloaded.get("node-p").expect("pending entry reloaded");
+    assert!(!entry.approved);
+    assert_eq!(entry.fingerprint, fp);
+    assert_eq!(entry.address, Some(NodeAddress::new("10.0.0.2", 9735)));
+    assert!(entry.pending_since_ms.is_some());
+    assert_eq!(reloaded.pending().len(), 1);
+
+    reloaded.approve("node-p").unwrap();
+    let reloaded2 = Reg::load(&dir);
+    let approved = reloaded2.get("node-p").unwrap();
+    assert!(approved.approved);
+    assert!(approved.approved_at_ms.is_some());
+    assert!(reloaded2.pending().is_empty());
+
+    reloaded2
+        .record_pending("node-d", &node_identity("node-d", "deny"), Some(("cd".repeat(32)).as_str()), None);
+    reloaded2.deny_and_remove("node-d").unwrap();
+    assert!(Reg::load(&dir).get("node-d").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn unknown_node_is_pending_then_approved_auto_accepts_with_fingerprint_and_token_checks() {
+    let hub = silent_hub(4, 30, HashMap::new());
+    let fp = "aa".repeat(32);
+    let reg = register_msg("node-new", "boot-1", TOKEN, NODE_PROTOCOL_VERSION, 0);
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let ack = hub.register_node_inbound(
+        1,
+        &reg,
+        tx.clone(),
+        Some(&fp),
+        Some(NodeAddress::new("10.0.0.9", 9735)),
+    );
+    assert!(!ack.accepted);
+    assert_eq!(ack.reason, "pending_approval");
+    assert!(!hub.is_online("node-new"));
+    let pending = hub.pending_nodes();
+    assert_eq!(pending.len(), 1);
+    assert_eq!(pending[0].node_id, "node-new");
+    assert_eq!(pending[0].fingerprint, fp);
+    assert_eq!(pending[0].address, Some(NodeAddress::new("10.0.0.9", 9735)));
+    assert!(pending[0].pending_since_ms.is_some());
+
+    let approved = hub.approve_node("node-new").unwrap();
+    assert!(approved.approved);
+    assert!(hub.pending_nodes().is_empty());
+
+    // Approved but a different certificate fingerprint is still rejected.
+    let bad_fp = hub.register_node_inbound(
+        2,
+        &reg,
+        tx.clone(),
+        Some(&"bb".repeat(32)),
+        Some(NodeAddress::new("10.0.0.9", 9735)),
+    );
+    assert!(!bad_fp.accepted);
+    assert!(bad_fp.reason.contains("fingerprint"), "reason: {}", bad_fp.reason);
+    assert!(!hub.is_online("node-new"));
+
+    // Approved + matching fingerprint auto-accepts without re-approval.
+    let good = hub.register_node_inbound(
+        3,
+        &reg,
+        tx.clone(),
+        Some(&fp),
+        Some(NodeAddress::new("10.0.0.9", 9735)),
+    );
+    assert!(good.accepted, "reason: {}", good.reason);
+    assert!(hub.is_online("node-new"));
+
+    // Token still enforced when configured, even for an approved node.
+    let mut bad_token = reg.clone();
+    bad_token.auth_token = "wrong-token".to_string();
+    let rejected = hub.register_node_inbound(4, &bad_token, tx, Some(&fp), None);
+    assert!(!rejected.accepted);
+    assert!(rejected.reason.contains("auth"), "reason: {}", rejected.reason);
+}
+
+#[test]
+fn token_is_optional_when_not_configured() {
+    let hub = NodeHub::new_with_logger(1, "", 30, 1024 * 1024, HashMap::new(), Some(Arc::new(|_| {})));
+    hub.registry().preapprove_node("node-open", "rig", "");
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let reg = register_msg("node-open", "boot-1", "", NODE_PROTOCOL_VERSION, 0);
+    let ack = hub.register_node_inbound(1, &reg, tx, None, None);
+    assert!(ack.accepted, "reason: {}", ack.reason);
+    assert!(hub.is_online("node-open"));
+}
+
+#[tokio::test]
+async fn approve_and_start_placed_modules_sends_start_and_marks_manual_running() {
+    let dir = std::env::temp_dir().join(format!("cockatiel-node-start-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let content = r#"{
+        "timeline_database_location": "./test.db",
+        "timeline_database_backup_location": "./test-backup.db",
+        "port": 9734,
+        "module_placements": {"tts": "node-1"}
+    }"#;
+    let config_path = dir.join("config.json");
+    std::fs::write(&config_path, content).unwrap();
+    let config: crate::config::Config = serde_json::from_str(content).unwrap();
+    let config_state = Arc::new(std::sync::Mutex::new(crate::config::ConfigState {
+        path: config_path.clone(),
+        last_size: content.len() as u32,
+        last_modified: None,
+        config: config.clone(),
+        pin: 0,
+        jwt_secret: "test-secret".to_string(),
+    }));
+    let hub = silent_hub(2, 30, config.module_placements.clone());
+    let (ack, mut rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted, "reason: {}", ack.reason);
+    let discovered = Arc::new(std::sync::Mutex::new(crate::module_manager::ModuleRegistry::new()));
+    let ui_state = Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    let supervisor: crate::SharedSupervisor =
+        Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+    let (started, warnings) = crate::queries::start_placed_modules_for_node(
+        &hub,
+        &config_state,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+    );
+    assert_eq!(started, vec!["tts".to_string()]);
+    assert!(warnings.is_empty(), "warnings: {warnings:?}");
+    assert!(supervisor.lock().unwrap().is_manual_running("tts"));
+    let sent = rx.try_recv().expect("START operation sent");
+    let Some(Payload::Operation(op)) = sent.payload else {
+        panic!("expected operation envelope");
+    };
+    assert_eq!(op.kind, NodeOpKind::Start as i32);
+    assert_eq!(op.module_name, "tts");
+    assert_eq!(op.node_id, "node-1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn node_list_json_reports_nodes_instances_placements_and_pending() {
+    let mut placements = HashMap::new();
+    placements.insert("tts".to_string(), "node-a".to_string());
+    let hub = silent_hub(2, 30, placements);
+    let (ack, _rx) = register_valid(&hub, 1, "node-a", "boot-1");
+    assert!(ack.accepted, "reason: {}", ack.reason);
+    hub.registry()
+        .update_address("node-a", NodeAddress::new("127.0.0.1", 9735));
+    hub.record_state_report(
+        "node-a",
+        1,
+        &NodeStateReport {
+            seq: 1,
+            instances: vec![NodeInstance {
+                instance_id: "inst-1".into(),
+                module_name: "tts".into(),
+                state: NodeInstanceState::Running as i32,
+                pid: 123,
+                started_at_ms: 0,
+                restart_count: 0,
+                rss_bytes: 0,
+                pss_bytes: 0,
+                placement_generation: 1,
+            }],
+            generated_at_ms: 0,
+            engine_epoch: 2,
+        },
+    )
+    .unwrap();
+    hub.registry().record_pending(
+        "node-p",
+        &node_identity("node-p", "pending-rig"),
+        Some(&"aa".repeat(32)),
+        Some(NodeAddress::new("10.0.0.3", 9735)),
+    );
+    let config: crate::config::Config = serde_json::from_str(
+        r#"{
+            "timeline_database_location": "./test.db",
+            "timeline_database_backup_location": "./test-backup.db",
+            "port": 9734,
+            "module_placements": {"tts": "node-a"}
+        }"#,
+    )
+    .unwrap();
+    let json = crate::queries::node_list_json(&hub, &config);
+    let nodes = json["nodes"].as_array().unwrap();
+    let pending = json["pending"].as_array().unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(pending.len(), 1);
+    let node_a = nodes.iter().find(|n| n["node_id"] == "node-a").unwrap();
+    assert_eq!(node_a["online"], true);
+    assert_eq!(node_a["approved"], true);
+    assert_eq!(node_a["pending"], false);
+    assert_eq!(node_a["address"], "127.0.0.1:9735");
+    assert_eq!(node_a["placements"], serde_json::json!(["tts"]));
+    assert_eq!(node_a["instances"][0]["instance_id"], "inst-1");
+    assert_eq!(node_a["instances"][0]["state"], "running");
+    assert_eq!(pending[0]["node_id"], "node-p");
+    assert_eq!(pending[0]["pending"], true);
+    assert_eq!(pending[0]["fingerprint"], "aa".repeat(32));
+}
+
+#[tokio::test]
+async fn set_listen_operation_is_sent_and_result_detail_updates_registry_address() {
+    let hub = silent_hub(6, 30, HashMap::new());
+    hub.registry().preapprove_node("node-1", "rig", "");
+    hub.registry()
+        .update_address("node-1", NodeAddress::new("10.0.0.5", 9735));
+    let (ack, mut rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted, "reason: {}", ack.reason);
+    let op_id = "op-listen".to_string();
+    hub.send_operation(
+        "node-1",
+        NodeOperation {
+            op_id: op_id.clone(),
+            kind: NodeOpKind::SetListen as i32,
+            instance_id: String::new(),
+            module_name: String::new(),
+            node_id: "node-1".to_string(),
+            engine_epoch: 6,
+            placement_generation: 0,
+            timeout_secs: 15,
+            params: Some(Params::SetListen(
+                crate::cockatiel_protobuf::NodeListenParams {
+                    bind_addr: "0.0.0.0".to_string(),
+                    port: 12345,
+                    enabled: true,
+                },
+            )),
+        },
+    )
+    .unwrap();
+    let sent = rx.try_recv().expect("SET_LISTEN operation sent");
+    let Some(Payload::Operation(op)) = sent.payload else {
+        panic!("expected operation envelope");
+    };
+    assert_eq!(op.kind, NodeOpKind::SetListen as i32);
+    match op.params {
+        Some(Params::SetListen(p)) => {
+            assert_eq!(p.bind_addr, "0.0.0.0");
+            assert_eq!(p.port, 12345);
+            assert!(p.enabled);
+        }
+        other => panic!("expected SetListen params, got {other:?}"),
+    }
+
+    let result = NodeOperationResult {
+        op_id,
+        outcome: NodeOpOutcome::Succeeded as i32,
+        reason: "listening".to_string(),
+        exit_code: 0,
+        error_code: String::new(),
+        detail: "listening on 0.0.0.0:12345".to_string(),
+    };
+    hub.handle_envelope(
+        "node-1",
+        1,
+        NodeEnvelope {
+            version: NODE_PROTOCOL_VERSION,
+            engine_epoch: 6,
+            node_id: "node-1".to_string(),
+            correlation_id: String::new(),
+            seq: 2,
+            payload: Some(Payload::OperationResult(result)),
+        },
+    )
+    .unwrap();
+    let addr = hub.registry().get("node-1").unwrap().address.unwrap();
+    assert_eq!(addr.host, "10.0.0.5", "unspecified bind host keeps known host");
+    assert_eq!(addr.port, 12345);
+    assert_eq!(
+        crate::node_link::parse_listen_detail("listening on [::1]:4444"),
+        Some(NodeAddress::new("::1", 4444))
+    );
+}
+
+fn mock_node_tls_acceptor() -> (tokio_rustls::TlsAcceptor, String) {
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).unwrap();
+    let cert_der = certified.cert.der().clone();
+    let fingerprint = crate::tls::fingerprint_der(&cert_der);
+    let key: tokio_rustls::rustls::pki_types::PrivateKeyDer<'static> =
+        tokio_rustls::rustls::pki_types::PrivatePkcs8KeyDer::from(
+            certified.key_pair.serialize_der(),
+        )
+        .into();
+    let provider = Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    );
+    let config = tokio_rustls::rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![cert_der], key)
+        .unwrap();
+    (
+        tokio_rustls::TlsAcceptor::from(Arc::new(config)),
+        fingerprint,
+    )
+}
+
+struct MockNode {
+    addr: std::net::SocketAddr,
+    ack_rx: tokio::sync::oneshot::Receiver<crate::cockatiel_protobuf::NodeRegisterAck>,
+    close_tx: tokio::sync::oneshot::Sender<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+async fn spawn_mock_node(node_id: &str, acceptor: tokio_rustls::TlsAcceptor) -> MockNode {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let node_id = node_id.to_string();
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    let (close_tx, close_rx) = tokio::sync::oneshot::channel();
+    let task = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.expect("accept");
+        let tls = acceptor.accept(stream).await.expect("node tls accept");
+        let mut ws = tokio_tungstenite::accept_async(tls).await.expect("ws accept");
+        let reg = NodeEnvelope {
+            version: NODE_PROTOCOL_VERSION,
+            engine_epoch: 0,
+            node_id: String::new(),
+            correlation_id: String::new(),
+            seq: 1,
+            payload: Some(Payload::Register(NodeRegister {
+                identity: Some(node_identity(&node_id, "mock-rig")),
+                protocol_version: NODE_PROTOCOL_VERSION,
+                engine_epoch: 0,
+                auth_token: String::new(),
+            })),
+        };
+        ws.send(WsMessage::Binary(reg.encode_to_vec())).await.unwrap();
+        let ack = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match ws.next().await {
+                    Some(Ok(WsMessage::Binary(data))) => {
+                        let env = NodeEnvelope::decode(data.as_ref()).expect("decode ack");
+                        if let Some(Payload::RegisterAck(ack)) = env.payload {
+                            return ack;
+                        }
+                    }
+                    Some(Ok(_)) => {}
+                    _ => panic!("mock node closed before RegisterAck"),
+                }
+            }
+        })
+        .await
+        .expect("ack timeout");
+        let _ = ack_tx.send(ack);
+        let _ = close_rx.await;
+        let _ = ws.close(None).await;
+    });
+    MockNode {
+        addr,
+        ack_rx,
+        close_tx,
+        task,
+    }
+}
+
+#[tokio::test]
+async fn dial_node_auto_trusts_pins_cert_and_registers() {
+    let hub = silent_hub(3, 30, HashMap::new());
+    let (acceptor, fp) = mock_node_tls_acceptor();
+    let mock = spawn_mock_node("dial-node", acceptor).await;
+    let dialed = crate::node_link::dial_node(&hub, "127.0.0.1", mock.addr.port(), 5)
+        .await
+        .expect("dial node");
+    assert_eq!(dialed.node_id, "dial-node");
+    assert_eq!(dialed.fingerprint, fp);
+    assert_eq!(dialed.address.port, mock.addr.port());
+    let ack = tokio::time::timeout(Duration::from_secs(5), mock.ack_rx)
+        .await
+        .expect("ack timeout")
+        .expect("ack channel");
+    assert!(ack.accepted, "reason: {}", ack.reason);
+    assert_eq!(ack.node_id, "dial-node");
+    assert_eq!(ack.engine_epoch, 3);
+    assert!(hub.is_online("dial-node"));
+    let entry = hub.registry().get("dial-node").expect("registry entry");
+    assert!(entry.approved);
+    assert_eq!(entry.fingerprint, fp);
+    assert_eq!(entry.source, "ui_dial");
+    assert_eq!(entry.address.unwrap().port, mock.addr.port());
+    let _ = mock.close_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), mock.task).await;
+}
+
+#[tokio::test]
+async fn dial_node_rejects_changed_certificate_for_already_trusted_node() {
+    let hub = silent_hub(3, 30, HashMap::new());
+    let (acceptor_a, fp_a) = mock_node_tls_acceptor();
+    let mock_a = spawn_mock_node("dial-node", acceptor_a).await;
+    let dialed = crate::node_link::dial_node(&hub, "127.0.0.1", mock_a.addr.port(), 5)
+        .await
+        .expect("first dial");
+    assert_eq!(dialed.fingerprint, fp_a);
+    let _ = tokio::time::timeout(Duration::from_secs(5), mock_a.ack_rx).await;
+    let _ = mock_a.close_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), mock_a.task).await;
+
+    let (acceptor_b, fp_b) = mock_node_tls_acceptor();
+    assert_ne!(fp_a, fp_b);
+    let mock_b = spawn_mock_node("dial-node", acceptor_b).await;
+    let err = crate::node_link::dial_node(&hub, "127.0.0.1", mock_b.addr.port(), 5)
+        .await
+        .expect_err("changed cert must be rejected");
+    assert!(err.contains("fingerprint mismatch"), "err: {err}");
+    let stored = hub.registry().get("dial-node").unwrap();
+    assert_eq!(stored.fingerprint, fp_a, "trusted pin must not be overwritten");
+    let ack = tokio::time::timeout(Duration::from_secs(5), mock_b.ack_rx)
+        .await
+        .expect("ack timeout")
+        .expect("ack channel");
+    assert!(!ack.accepted);
+    assert!(ack.reason.contains("fingerprint mismatch"), "reason: {}", ack.reason);
+    let _ = mock_b.close_tx.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(2), mock_b.task).await;
 }

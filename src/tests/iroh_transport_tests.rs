@@ -65,6 +65,7 @@ where
 async fn iroh_tunnel_carries_register_heartbeat_and_operation() {
     let (acceptor, _) = crate::tls::build_tls_acceptor().expect("tls acceptor");
     let hub = silent_hub(17);
+    hub.registry().preapprove_node("node-iroh", "rig", "");
     let listener = crate::node_link::spawn_listener(
         hub.clone(),
         "127.0.0.1",

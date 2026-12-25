@@ -17,6 +17,7 @@ use tokio::time::sleep;
 
 use crate::config::{Config, now_ms};
 use crate::identity::{EpochStore, Identity};
+use crate::listener::ListenerManager;
 use crate::manifest::DiscoveredModule;
 use crate::process::{
     self, LaunchSpec, LogChunkSink, LogRing, build_launch_spec, materialize_config, spawn_child,
@@ -32,6 +33,7 @@ pub struct NodeCore {
     pub journal: Mutex<OpJournal>,
     pub runtime: tokio::sync::Mutex<RuntimeState>,
     pub report_seq: AtomicU32,
+    pub listener: ListenerManager,
     outbound: Arc<Mutex<Option<Outbound>>>,
     log_seqs: Arc<Mutex<HashMap<String, u64>>>,
     build_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
@@ -111,6 +113,7 @@ pub struct ProcHandle {
 impl NodeCore {
     pub fn new(config: Config, identity: Identity, epoch_store: EpochStore) -> NodeCore {
         let highest = epoch_store.highest();
+        let listener = ListenerManager::new(&config);
         NodeCore {
             config,
             identity,
@@ -119,6 +122,7 @@ impl NodeCore {
             journal: Mutex::new(OpJournal::new(4096)),
             runtime: tokio::sync::Mutex::new(RuntimeState::default()),
             report_seq: AtomicU32::new(0),
+            listener,
             outbound: Arc::new(Mutex::new(None)),
             log_seqs: Arc::new(Mutex::new(HashMap::new())),
             build_locks: Arc::new(Mutex::new(HashMap::new())),
@@ -812,8 +816,8 @@ mod tests {
         let config = Config {
             engine_ip: "127.0.0.1".into(),
             engine_port: 9735,
-            tls_cert: dir.join("cert.pem"),
-            node_token: "node-token".into(),
+            tls_cert: Some(dir.join("cert.pem")),
+            node_token: Some("node-token".into()),
             node_name: "node".into(),
             data_dir: dir.join("data"),
             node_id_override: None,
@@ -826,6 +830,8 @@ mod tests {
             iroh_relay_url: None,
             iroh_relay_ca: None,
             iroh_node_key: dir.join("data").join("iroh_node_key"),
+            listen: None,
+            pinned_engine_fingerprint: None,
         };
         let identity = Identity {
             node_id: "node-1".into(),

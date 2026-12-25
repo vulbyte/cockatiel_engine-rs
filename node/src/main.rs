@@ -106,11 +106,15 @@ async fn main() {
     }
 
     let epoch = EpochStore::load(config.engine_epoch_file.clone());
+    let listen = config.listen;
+    let outbound_enabled = config.outbound_enabled();
     tracing::info!(
         node_id = %identity.node_id,
         node_boot_id = %identity.node_boot_id,
         name = %identity.name,
         engine = %format!("wss://{}:{}", config.engine_ip, config.engine_port),
+        listen = %listen.map(|a| a.to_string()).unwrap_or_else(|| "off".into()),
+        outbound = outbound_enabled,
         data_dir = %config.data_dir.display(),
         tls_fingerprint = %format!("sha256:{}", tls_identity.fingerprint_hex),
         "starting cockatiel-node (paste tls_fingerprint into engine COCKATIEL_NODE_FINGERPRINTS)"
@@ -120,35 +124,51 @@ async fn main() {
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
     spawn_signal_task(shutdown_tx.clone());
 
-    let mut backoff_ms: u64 = 500;
-    loop {
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        let mut watch_rx = shutdown_rx.clone();
-        let outcome = tokio::select! {
-            _ = wait_shutdown(&mut watch_rx) => None,
-            res = run_session(core.clone(), shutdown_rx.clone()) => Some(res),
-        };
-        if *shutdown_rx.borrow() {
-            break;
-        }
-        match outcome {
-            None => continue,
-            Some(Ok(SessionOutcome::Shutdown)) => break,
-            Some(Ok(SessionOutcome::Disconnected)) => {
-                tracing::info!("node link disconnected; reconnecting");
-                backoff_ms = 500;
-                sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
-            }
-            Some(Err(e)) => {
-                tracing::warn!(error = %e, "node link session failed; retrying");
-                sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
-                backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+    if let Some(addr) = listen {
+        match core.listener.start(&core, addr).await {
+            Ok(bound) => tracing::info!(%bound, "inbound node listener started"),
+            Err(e) => {
+                eprintln!("cockatiel-node: start listener: {e}");
+                tracing::error!(error = %e, "start listener failed");
+                std::process::exit(1);
             }
         }
     }
 
+    if outbound_enabled {
+        let mut backoff_ms: u64 = 500;
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            let mut watch_rx = shutdown_rx.clone();
+            let outcome = tokio::select! {
+                _ = wait_shutdown(&mut watch_rx) => None,
+                res = run_session(core.clone(), shutdown_rx.clone()) => Some(res),
+            };
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            match outcome {
+                None => continue,
+                Some(Ok(SessionOutcome::Shutdown)) => break,
+                Some(Ok(SessionOutcome::Disconnected)) => {
+                    tracing::info!("node link disconnected; reconnecting");
+                    backoff_ms = 500;
+                    sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
+                }
+                Some(Err(e)) => {
+                    tracing::warn!(error = %e, "node link session failed; retrying");
+                    sleep_or_shutdown(Duration::from_millis(backoff_ms), &mut shutdown_rx).await;
+                    backoff_ms = (backoff_ms.saturating_mul(2)).min(30_000);
+                }
+            }
+        }
+    } else {
+        wait_shutdown(&mut shutdown_rx).await;
+    }
+
+    core.listener.stop().await;
     tracing::info!("stopping module processes");
     stop_all(&core, true, 2).await;
     tracing::info!("cockatiel-node exiting");

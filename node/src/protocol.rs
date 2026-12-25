@@ -152,8 +152,11 @@ async fn connect_transport(core: &NodeCore) -> Result<BoxedIo, String> {
 /// (the engine cert's SAN), using a pinned custom root, then run the same WSS
 /// session over it. iroh therefore layers pinned TLS + WebSocket over QUIC.
 async fn connect_ws(core: &NodeCore) -> Result<WsStream, String> {
+    let Some(tls_cert) = &core.config.tls_cert else {
+        return Err("outbound link disabled: COCKATIEL_TLS_CERT is not configured".to_string());
+    };
     let tls_cfg = pinned_tls_config(
-        &core.config.tls_cert,
+        tls_cert,
         &crate::tls_identity::cert_path(&core.config.data_dir),
         &crate::tls_identity::key_path(&core.config.data_dir),
     )?;
@@ -210,12 +213,26 @@ async fn emit_state_report(core: &NodeCore, outbound: &Outbound) {
     outbound.send(NodePayload::StateReport(report), None);
 }
 
-/// Run one connection session: register, heartbeat/report, process operations.
+/// Run one outbound connection session: dial the engine, then run the shared
+/// WebSocket session state machine.
 pub async fn run_session(
     core: Arc<NodeCore>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> Result<SessionOutcome, String> {
     let ws = connect_ws(&core).await?;
+    run_ws_session(core, ws, shutdown_rx).await
+}
+
+/// Run the NodeEnvelope session over any accepted WebSocket stream (outbound
+/// client TLS or inbound server TLS).
+pub async fn run_ws_session<S>(
+    core: Arc<NodeCore>,
+    ws: WebSocketStream<S>,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<SessionOutcome, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
     let (mut sink, mut stream) = ws.split();
 
     let (tx, mut rx) = mpsc::unbounded_channel::<OutMsg>();
@@ -277,7 +294,7 @@ pub async fn run_session(
         identity: Some(core.identity.to_proto()),
         protocol_version: NODE_PROTOCOL_VERSION,
         engine_epoch: stored_epoch,
-        auth_token: core.config.node_token.clone(),
+        auth_token: core.config.node_token.clone().unwrap_or_default(),
     };
     outbound.send(NodePayload::Register(register), None);
 
@@ -426,9 +443,12 @@ pub async fn run_session(
     Ok(outcome)
 }
 
-async fn wait_register_ack(
-    stream: &mut futures_util::stream::SplitStream<WsStream>,
-) -> Result<NodeRegisterAck, String> {
+async fn wait_register_ack<S>(
+    stream: &mut futures_util::stream::SplitStream<WebSocketStream<S>>,
+) -> Result<NodeRegisterAck, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let fut = async {
         loop {
             match stream.next().await {
@@ -491,12 +511,36 @@ fn emit_result(
     exit_code: i32,
     error_code: &str,
 ) {
+    emit_result_detail(
+        core,
+        outbound,
+        op_id,
+        outcome,
+        reason,
+        exit_code,
+        error_code,
+        "",
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_result_detail(
+    core: &NodeCore,
+    outbound: &Outbound,
+    op_id: &str,
+    outcome: NodeOpOutcome,
+    reason: &str,
+    exit_code: i32,
+    error_code: &str,
+    detail: &str,
+) {
     let result = NodeOperationResult {
         op_id: op_id.to_string(),
         outcome: outcome as i32,
         reason: reason.to_string(),
         exit_code,
         error_code: error_code.to_string(),
+        detail: detail.to_string(),
     };
     if let Ok(mut journal) = core.journal.lock() {
         journal.record_result(result.clone());
@@ -605,6 +649,7 @@ pub async fn process_operation(
             reason: "invalid_request".to_string(),
             exit_code: 0,
             error_code: "missing_op_id".to_string(),
+            detail: String::new(),
         };
         outbound.send(NodePayload::OperationResult(result), None);
         return OpAction::Continue;
@@ -701,6 +746,10 @@ pub async fn process_operation(
             handle_standby(core, outbound, op).await;
             OpAction::Continue
         }
+        NodeOpKind::SetListen => {
+            handle_set_listen(core, outbound, op).await;
+            OpAction::Continue
+        }
         NodeOpKind::Shutdown => {
             let op_id = op.op_id.clone();
             let instance_id = op.instance_id.clone();
@@ -739,6 +788,135 @@ pub async fn process_operation(
             OpAction::Continue
         }
     }
+}
+
+async fn handle_set_listen(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperation) {
+    let op_id = op.op_id.clone();
+    let instance_id = op.instance_id.trim().to_string();
+    let params = match op.params {
+        Some(OpParams::SetListen(params)) => params,
+        Some(_) | None => {
+            reject_op(
+                core,
+                outbound,
+                &op_id,
+                &instance_id,
+                "invalid_request",
+                "invalid_params",
+            );
+            return;
+        }
+    };
+    if u32::from(u16::MAX) < params.port {
+        reject_op(
+            core,
+            outbound,
+            &op_id,
+            &instance_id,
+            "invalid_request",
+            "invalid_port",
+        );
+        return;
+    }
+    if !params.enabled {
+        emit_ack(
+            core,
+            outbound,
+            &op_id,
+            &instance_id,
+            NodeOpOutcome::Accepted,
+            "",
+        );
+        core.listener.stop().await;
+        let path = crate::listener::listen_addr_path(&core.config.data_dir);
+        let _ = std::fs::remove_file(&path);
+        emit_result_detail(
+            core,
+            outbound,
+            &op_id,
+            NodeOpOutcome::Succeeded,
+            "",
+            0,
+            "",
+            "listener disabled",
+        );
+        finish_op(core, &op_id);
+        return;
+    }
+
+    let ip = if params.bind_addr.trim().is_empty() {
+        std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
+    } else {
+        match params.bind_addr.trim().parse::<std::net::IpAddr>() {
+            Ok(ip) => ip,
+            Err(e) => {
+                tracing::warn!(op_id = %op_id, bind_addr = %params.bind_addr, error = %e, "set_listen invalid bind_addr");
+                reject_op(
+                    core,
+                    outbound,
+                    &op_id,
+                    &instance_id,
+                    "invalid_request",
+                    "invalid_bind_addr",
+                );
+                return;
+            }
+        }
+    };
+    let requested = std::net::SocketAddr::new(ip, params.port as u16);
+    emit_ack(
+        core,
+        outbound,
+        &op_id,
+        &instance_id,
+        NodeOpOutcome::Accepted,
+        "",
+    );
+    match core.listener.start(core, requested).await {
+        Ok(bound) => {
+            let path = crate::listener::listen_addr_path(&core.config.data_dir);
+            if let Err(e) =
+                crate::config::atomic_write(&path, format!("{bound}\n").as_bytes())
+            {
+                tracing::warn!(op_id = %op_id, error = %e, "persist listen_addr failed");
+                emit_result_detail(
+                    core,
+                    outbound,
+                    &op_id,
+                    NodeOpOutcome::Failed,
+                    &format!("listener started on {bound} but persist failed: {e}"),
+                    0,
+                    "listen_persist_failed",
+                    "",
+                );
+            } else {
+                emit_result_detail(
+                    core,
+                    outbound,
+                    &op_id,
+                    NodeOpOutcome::Succeeded,
+                    "",
+                    0,
+                    "",
+                    &format!("listening on {bound}"),
+                );
+            }
+        }
+        Err(e) => {
+            tracing::warn!(op_id = %op_id, error = %e, "set_listen failed");
+            emit_result_detail(
+                core,
+                outbound,
+                &op_id,
+                NodeOpOutcome::Failed,
+                &e,
+                0,
+                "bind_failed",
+                "",
+            );
+        }
+    }
+    finish_op(core, &op_id);
 }
 
 async fn handle_start(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperation) {
@@ -1845,6 +2023,7 @@ fn spawn_standby_timer(
 mod tests {
     use super::*;
     use crate::config::Config;
+    use cockatiel_proto::proto::NodeListenParams;
     use crate::identity::{EpochStore, Identity};
     use crate::runtime::ProcHandle;
     use std::fs;
@@ -1862,8 +2041,8 @@ mod tests {
         let config = Config {
             engine_ip: "127.0.0.1".into(),
             engine_port: 9735,
-            tls_cert: dir.join("cert.pem"),
-            node_token: "node-token".into(),
+            tls_cert: Some(dir.join("cert.pem")),
+            node_token: Some("node-token".into()),
             node_name: "node".into(),
             data_dir: dir.join("data"),
             node_id_override: None,
@@ -1876,6 +2055,8 @@ mod tests {
             iroh_relay_url: None,
             iroh_relay_ca: None,
             iroh_node_key: dir.join("data").join("iroh_node_key"),
+            listen: None,
+            pinned_engine_fingerprint: None,
         };
         let identity = Identity {
             node_id: "node-1".into(),
@@ -2638,4 +2819,49 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
     }
+    #[tokio::test]
+    async fn set_listen_starts_listener_persists_addr_and_disables() {
+        let dir = temp_dir("proto-set-listen");
+        let mut h = harness(&dir);
+        h.core.set_epoch(1);
+
+        let mut start = op("listen-1", NodeOpKind::SetListen, "", "", 0);
+        start.params = Some(OpParams::SetListen(NodeListenParams {
+            bind_addr: "127.0.0.1".into(),
+            port: 0,
+            enabled: true,
+        }));
+        process_operation(&h.core, &h.outbound, start).await;
+        let (envs, result) = h.wait_for_result("listen-1").await;
+        assert_eq!(result.outcome, NodeOpOutcome::Succeeded as i32, "{}", result.reason);
+        assert!(result.detail.starts_with("listening on 127.0.0.1:"), "detail: {}", result.detail);
+        assert!(outcomes(&envs).contains(&NodeOpOutcome::Accepted));
+        let bound = result.detail.strip_prefix("listening on ").unwrap().to_string();
+        let persisted = fs::read_to_string(
+            crate::listener::listen_addr_path(&h.core.config.data_dir),
+        )
+        .unwrap();
+        assert_eq!(persisted.trim(), bound);
+        assert_eq!(
+            h.core.listener.bound().await.map(|a| a.to_string()),
+            Some(bound)
+        );
+
+        let mut stop = op("listen-2", NodeOpKind::SetListen, "", "", 0);
+        stop.params = Some(OpParams::SetListen(NodeListenParams {
+            bind_addr: String::new(),
+            port: 0,
+            enabled: false,
+        }));
+        process_operation(&h.core, &h.outbound, stop).await;
+        let (envs, result) = h.wait_for_result("listen-2").await;
+        assert_eq!(result.outcome, NodeOpOutcome::Succeeded as i32);
+        assert_eq!(result.detail, "listener disabled");
+        assert!(outcomes(&envs).contains(&NodeOpOutcome::Accepted));
+        assert!(h.core.listener.bound().await.is_none());
+        assert!(!crate::listener::listen_addr_path(&h.core.config.data_dir).exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
 }

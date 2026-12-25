@@ -17,7 +17,7 @@
 use std::{
     collections::HashMap,
     net::SocketAddr,
-    path::Path,
+    path::{Path, PathBuf},
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicU64, Ordering},
@@ -27,6 +27,7 @@ use std::{
 
 use futures_util::{SinkExt, StreamExt};
 use prost::Message;
+use serde::{Deserialize, Serialize};
 use tokio::{
     net::TcpListener,
     sync::{mpsc, watch},
@@ -34,7 +35,7 @@ use tokio::{
 };
 use tokio_rustls::TlsAcceptor;
 use tokio_tungstenite::{
-    accept_async_with_config,
+    accept_async_with_config, client_async,
     tungstenite::protocol::{Message as WsMessage, WebSocketConfig},
 };
 use uuid::Uuid;
@@ -50,6 +51,10 @@ use crate::cockatiel_protobuf::{
 pub const NODE_PROTOCOL_VERSION: i32 = cockatiel_proto::NODE_PROTOCOL_VERSION;
 pub const DEFAULT_HEARTBEAT_INTERVAL_SECS: u32 = 10;
 pub const ENGINE_EPOCH_FILE: &str = "node_epoch";
+/// Engine-side persistent node registry, stored next to `config.json` (0600).
+pub const NODES_FILE: &str = "nodes.json";
+const REGISTRY_SOURCE_UI_DIAL: &str = "ui_dial";
+const REGISTRY_SOURCE_OUTBOUND: &str = "outbound";
 
 pub type NodeLogFn = Arc<dyn Fn(String) + Send + Sync>;
 
@@ -94,6 +99,501 @@ pub fn load_and_increment_epoch(dir: &Path) -> Result<u64, String> {
     Ok(next)
 }
 
+/// Host + port of a node's node-link listener.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeAddress {
+    #[serde(default)]
+    pub host: String,
+    #[serde(default)]
+    pub port: u16,
+}
+
+impl NodeAddress {
+    pub fn new(host: impl Into<String>, port: u16) -> Self {
+        Self {
+            host: host.into(),
+            port,
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        if let Some(rest) = raw.strip_prefix('[') {
+            let (host, port) = rest.split_once("]:")?;
+            let port = port.parse::<u16>().ok()?;
+            if host.is_empty() {
+                return None;
+            }
+            return Some(Self::new(host.to_string(), port));
+        }
+        let (host, port) = raw.rsplit_once(':')?;
+        let port = port.parse::<u16>().ok()?;
+        if host.is_empty() {
+            return None;
+        }
+        Some(Self::new(host.to_string(), port))
+    }
+}
+
+impl std::fmt::Display for NodeAddress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.host.contains(':') && !self.host.starts_with('[') {
+            write!(f, "[{}]:{}", self.host, self.port)
+        } else {
+            write!(f, "{}:{}", self.host, self.port)
+        }
+    }
+}
+
+/// One known remote node (approved or pending approval).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeRegistryEntry {
+    pub node_id: String,
+    #[serde(default)]
+    pub name: String,
+    /// SHA-256 hex fingerprint of the node's self-signed TLS certificate.
+    #[serde(default)]
+    pub fingerprint: String,
+    /// Last known node-link address (host + port).
+    #[serde(default)]
+    pub address: Option<NodeAddress>,
+    #[serde(default)]
+    pub approved: bool,
+    /// `ui_dial` (engine dialed the node) or `outbound` (node dialed engine).
+    #[serde(default)]
+    pub source: String,
+    #[serde(default)]
+    pub os: String,
+    #[serde(default)]
+    pub arch: String,
+    #[serde(default)]
+    pub node_version: String,
+    #[serde(default)]
+    pub created_at_ms: i64,
+    #[serde(default)]
+    pub updated_at_ms: i64,
+    #[serde(default)]
+    pub approved_at_ms: Option<i64>,
+    #[serde(default)]
+    pub last_seen_ms: Option<i64>,
+    #[serde(default)]
+    pub pending_since_ms: Option<i64>,
+    /// Last engine epoch recorded when this node registered (diagnostic).
+    #[serde(default)]
+    pub last_engine_epoch: Option<u64>,
+}
+
+impl NodeRegistryEntry {
+    pub fn pending(&self) -> bool {
+        !self.approved
+    }
+
+    pub fn address_string(&self) -> Option<String> {
+        self.address.as_ref().map(|a| a.to_string())
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct NodeRegistryFile {
+    #[serde(default)]
+    nodes: Vec<NodeRegistryEntry>,
+}
+
+struct NodeRegistryInner {
+    path: Option<PathBuf>,
+    nodes: Vec<NodeRegistryEntry>,
+}
+
+/// Persistent known-node registry. In-memory when constructed with
+/// [`NodeRegistry::in_memory`] (tests); otherwise every mutation atomically
+/// rewrites `nodes.json` owner-only (0600).
+#[derive(Clone)]
+pub struct NodeRegistry {
+    inner: Arc<Mutex<NodeRegistryInner>>,
+}
+
+impl NodeRegistry {
+    pub fn load(dir: &Path) -> Self {
+        let path = dir.join(NODES_FILE);
+        let nodes = std::fs::read_to_string(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<NodeRegistryFile>(&raw).ok())
+            .map(|file| file.nodes)
+            .unwrap_or_default();
+        Self {
+            inner: Arc::new(Mutex::new(NodeRegistryInner {
+                path: Some(path),
+                nodes,
+            })),
+        }
+    }
+
+    pub fn in_memory() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(NodeRegistryInner {
+                path: None,
+                nodes: Vec::new(),
+            })),
+        }
+    }
+
+    fn persist_locked(inner: &NodeRegistryInner) {
+        let Some(path) = inner.path.as_ref() else {
+            return;
+        };
+        let file = NodeRegistryFile {
+            nodes: inner.nodes.clone(),
+        };
+        if let Ok(json) = serde_json::to_string_pretty(&file) {
+            let _ = crate::config::write_atomic(path, &json);
+        }
+    }
+
+    pub fn entries(&self) -> Vec<NodeRegistryEntry> {
+        let mut out = self.inner.lock().unwrap().nodes.clone();
+        out.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        out
+    }
+
+    pub fn get(&self, node_id: &str) -> Option<NodeRegistryEntry> {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .nodes
+            .iter()
+            .find(|e| e.node_id == node_id)
+            .cloned()
+    }
+
+    pub fn pending(&self) -> Vec<NodeRegistryEntry> {
+        let mut out: Vec<NodeRegistryEntry> = self
+            .inner
+            .lock()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|e| !e.approved)
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| a.node_id.cmp(&b.node_id));
+        out
+    }
+
+    pub fn find_by_address(&self, host: &str, port: u16) -> Option<NodeRegistryEntry> {
+        let inner = self.inner.lock().unwrap();
+        inner.nodes.iter().find(|e| {
+            e.address
+                .as_ref()
+                .is_some_and(|a| a.host == host && a.port == port)
+        }).cloned()
+    }
+
+    /// Add or update an approved node explicitly (used by UI dial/auto-trust and
+    /// by tests to pre-approve a node before it dials in).
+    pub fn preapprove_node(
+        &self,
+        node_id: &str,
+        name: &str,
+        fingerprint: &str,
+    ) -> NodeRegistryEntry {
+        let now = now_ms();
+        let mut inner = self.inner.lock().unwrap();
+        let entry = if let Some(existing) = inner.nodes.iter_mut().find(|e| e.node_id == node_id) {
+            if !name.trim().is_empty() {
+                existing.name = name.trim().to_string();
+            }
+            if !fingerprint.trim().is_empty() {
+                existing.fingerprint = fingerprint.trim().to_ascii_lowercase();
+            }
+            existing.approved = true;
+            existing.approved_at_ms.get_or_insert(now);
+            existing.pending_since_ms = None;
+            existing.updated_at_ms = now;
+            existing.clone()
+        } else {
+            let entry = NodeRegistryEntry {
+                node_id: node_id.to_string(),
+                name: name.trim().to_string(),
+                fingerprint: fingerprint.trim().to_ascii_lowercase(),
+                address: None,
+                approved: true,
+                source: REGISTRY_SOURCE_UI_DIAL.to_string(),
+                os: String::new(),
+                arch: String::new(),
+                node_version: String::new(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                approved_at_ms: Some(now),
+                last_seen_ms: None,
+                pending_since_ms: None,
+                last_engine_epoch: None,
+            };
+            inner.nodes.push(entry.clone());
+            entry
+        };
+        Self::persist_locked(&inner);
+        entry
+    }
+
+    /// Record/update a pending (unapproved) node request.
+    pub fn record_pending(
+        &self,
+        node_id: &str,
+        identity: &NodeIdentity,
+        fingerprint: Option<&str>,
+        address: Option<NodeAddress>,
+    ) -> NodeRegistryEntry {
+        let now = now_ms();
+        let mut inner = self.inner.lock().unwrap();
+        let entry = if let Some(existing) = inner.nodes.iter_mut().find(|e| e.node_id == node_id) {
+            if existing.approved {
+                // Already trusted; caller should not demote it.
+                return existing.clone();
+            }
+            if !identity.name.trim().is_empty() {
+                existing.name = identity.name.trim().to_string();
+            }
+            existing.os = identity.os.clone();
+            existing.arch = identity.arch.clone();
+            existing.node_version = identity.node_version.clone();
+            if let Some(fp) = fingerprint.filter(|s| !s.trim().is_empty()) {
+                existing.fingerprint = fp.trim().to_ascii_lowercase();
+            }
+            if address.is_some() {
+                existing.address = address;
+            }
+            existing.pending_since_ms.get_or_insert(now);
+            existing.updated_at_ms = now;
+            existing.clone()
+        } else {
+            let entry = NodeRegistryEntry {
+                node_id: node_id.to_string(),
+                name: identity.name.trim().to_string(),
+                fingerprint: fingerprint
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .unwrap_or_default(),
+                address,
+                approved: false,
+                source: REGISTRY_SOURCE_OUTBOUND.to_string(),
+                os: identity.os.clone(),
+                arch: identity.arch.clone(),
+                node_version: identity.node_version.clone(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                approved_at_ms: None,
+                last_seen_ms: None,
+                pending_since_ms: Some(now),
+                last_engine_epoch: None,
+            };
+            inner.nodes.push(entry.clone());
+            entry
+        };
+        Self::persist_locked(&inner);
+        entry
+    }
+
+    /// Auto-trust a node the operator explicitly dialed from the UI. Verifies
+    /// the captured certificate fingerprint against any existing entry so a
+    /// previously trusted node can never silently change identity.
+    pub fn upsert_ui_trusted(
+        &self,
+        node_id: &str,
+        name: &str,
+        fingerprint: &str,
+        address: NodeAddress,
+    ) -> Result<NodeRegistryEntry, String> {
+        let fingerprint = fingerprint.trim().to_ascii_lowercase();
+        if fingerprint.is_empty() {
+            return Err("node did not present a TLS certificate fingerprint".to_string());
+        }
+        let now = now_ms();
+        let mut inner = self.inner.lock().unwrap();
+        let entry = if let Some(existing) = inner.nodes.iter_mut().find(|e| e.node_id == node_id) {
+            if existing.approved
+                && !existing.fingerprint.trim().is_empty()
+                && !existing.fingerprint.eq_ignore_ascii_case(&fingerprint)
+            {
+                return Err(format!(
+                    "certificate fingerprint mismatch for node '{node_id}': trusted {}, got {}",
+                    existing.fingerprint, fingerprint
+                ));
+            }
+            if !name.trim().is_empty() {
+                existing.name = name.trim().to_string();
+            }
+            existing.fingerprint = fingerprint;
+            existing.address = Some(address);
+            existing.approved = true;
+            existing.source = REGISTRY_SOURCE_UI_DIAL.to_string();
+            existing.approved_at_ms.get_or_insert(now);
+            existing.last_seen_ms = Some(now);
+            existing.updated_at_ms = now;
+            existing.pending_since_ms = None;
+            existing.clone()
+        } else {
+            let entry = NodeRegistryEntry {
+                node_id: node_id.to_string(),
+                name: name.trim().to_string(),
+                fingerprint,
+                address: Some(address),
+                approved: true,
+                source: REGISTRY_SOURCE_UI_DIAL.to_string(),
+                os: String::new(),
+                arch: String::new(),
+                node_version: String::new(),
+                created_at_ms: now,
+                updated_at_ms: now,
+                approved_at_ms: Some(now),
+                last_seen_ms: Some(now),
+                pending_since_ms: None,
+                last_engine_epoch: None,
+            };
+            inner.nodes.push(entry.clone());
+            entry
+        };
+        Self::persist_locked(&inner);
+        Ok(entry)
+    }
+
+    /// Inbound auto-accept checks: returns the entry and updates last-seen /
+    /// address / empty fingerprint. Errors if the presented certificate
+    /// fingerprint conflicts with a stored one.
+    pub fn touch_approved_inbound(
+        &self,
+        node_id: &str,
+        fingerprint: Option<&str>,
+        address: Option<NodeAddress>,
+        identity: &NodeIdentity,
+    ) -> Result<NodeRegistryEntry, String> {
+        let now = now_ms();
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entry) = inner.nodes.iter_mut().find(|e| e.node_id == node_id) else {
+            return Err(format!("unknown node '{node_id}'"));
+        };
+        if !entry.approved {
+            return Err(format!("node '{node_id}' is not approved"));
+        }
+        let provided = fingerprint
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        let stored = entry.fingerprint.trim().to_ascii_lowercase();
+        if !stored.is_empty() {
+            match provided.as_deref() {
+                Some(fp) if fp == stored => {}
+                Some(fp) => {
+                    return Err(format!(
+                        "certificate fingerprint mismatch for node '{node_id}': trusted {stored}, got {fp}"
+                    ));
+                }
+                None => {
+                    return Err(format!(
+                        "node '{node_id}' did not present its trusted client certificate"
+                    ));
+                }
+            }
+        } else if let Some(fp) = provided {
+            entry.fingerprint = fp;
+        }
+        if !identity.name.trim().is_empty() && entry.name.trim().is_empty() {
+            entry.name = identity.name.trim().to_string();
+        }
+        entry.os = identity.os.clone();
+        entry.arch = identity.arch.clone();
+        entry.node_version = identity.node_version.clone();
+        if address.is_some() {
+            entry.address = address;
+        }
+        entry.last_seen_ms = Some(now);
+        entry.updated_at_ms = now;
+        let out = entry.clone();
+        Self::persist_locked(&inner);
+        Ok(out)
+    }
+
+    pub fn approve(&self, node_id: &str) -> Result<NodeRegistryEntry, String> {
+        let now = now_ms();
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entry) = inner.nodes.iter_mut().find(|e| e.node_id == node_id) else {
+            return Err(format!("node '{node_id}' is not pending"));
+        };
+        if entry.approved {
+            return Ok(entry.clone());
+        }
+        entry.approved = true;
+        entry.approved_at_ms = Some(now);
+        entry.pending_since_ms = None;
+        entry.updated_at_ms = now;
+        let out = entry.clone();
+        Self::persist_locked(&inner);
+        Ok(out)
+    }
+
+    pub fn deny_and_remove(&self, node_id: &str) -> Result<NodeRegistryEntry, String> {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(pos) = inner.nodes.iter().position(|e| e.node_id == node_id) else {
+            return Err(format!("node '{node_id}' is not pending"));
+        };
+        if inner.nodes[pos].approved {
+            return Err(format!("node '{node_id}' is approved; unplace/remove it instead"));
+        }
+        let removed = inner.nodes.remove(pos);
+        Self::persist_locked(&inner);
+        Ok(removed)
+    }
+
+    pub fn remove(&self, node_id: &str) -> Option<NodeRegistryEntry> {
+        let mut inner = self.inner.lock().unwrap();
+        let pos = inner.nodes.iter().position(|e| e.node_id == node_id)?;
+        let removed = inner.nodes.remove(pos);
+        Self::persist_locked(&inner);
+        Some(removed)
+    }
+
+    pub fn set_engine_epoch(&self, node_id: &str, epoch: u64) {
+        let mut inner = self.inner.lock().unwrap();
+        if let Some(entry) = inner.nodes.iter_mut().find(|e| e.node_id == node_id) {
+            if entry.last_engine_epoch != Some(epoch) {
+                entry.last_engine_epoch = Some(epoch);
+                Self::persist_locked(&inner);
+            }
+        }
+    }
+
+    pub fn set_name(&self, node_id: &str, name: &str) -> bool {
+        let name = name.trim();
+        if name.is_empty() {
+            return false;
+        }
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entry) = inner.nodes.iter_mut().find(|e| e.node_id == node_id) else {
+            return false;
+        };
+        if entry.name == name {
+            return true;
+        }
+        entry.name = name.to_string();
+        entry.updated_at_ms = now_ms();
+        Self::persist_locked(&inner);
+        true
+    }
+
+    pub fn update_address(&self, node_id: &str, address: NodeAddress) -> bool {
+        let mut inner = self.inner.lock().unwrap();
+        let Some(entry) = inner.nodes.iter_mut().find(|e| e.node_id == node_id) else {
+            return false;
+        };
+        if entry.address.as_ref() == Some(&address) {
+            return true;
+        }
+        entry.address = Some(address);
+        entry.updated_at_ms = now_ms();
+        Self::persist_locked(&inner);
+        true
+    }
+}
+
 /// Constant-time-ish comparison for the shared node token.
 fn token_matches(provided: &str, expected: &str) -> bool {
     if expected.is_empty() {
@@ -132,6 +632,7 @@ pub struct OpRecord {
     pub result_reason: String,
     pub exit_code: i32,
     pub error_code: String,
+    pub result_detail: String,
     pub completed: bool,
     pub last_state: Option<i32>,
     pub last_stage: String,
@@ -194,8 +695,11 @@ struct NodeHubInner {
     nodes: Mutex<HashMap<String, NodeRecord>>,
     placements: Mutex<HashMap<String, String>>,
     placement_instances: Mutex<HashMap<(String, String), PlacementRef>>,
+    registry: NodeRegistry,
+    on_node_accepted: Mutex<Option<Arc<dyn Fn(&str) + Send + Sync>>>,
     log: NodeLogFn,
     seq: AtomicU64,
+    sessions: AtomicU64,
 }
 
 #[derive(Clone)]
@@ -229,10 +733,30 @@ impl NodeHub {
         placements: HashMap<String, String>,
         log: Option<NodeLogFn>,
     ) -> Self {
+        Self::new_with_registry_and_logger(
+            engine_epoch,
+            auth_token,
+            lease_timeout_secs,
+            max_message_bytes,
+            placements,
+            log,
+            NodeRegistry::in_memory(),
+        )
+    }
+
+    pub fn new_with_registry_and_logger(
+        engine_epoch: u64,
+        auth_token: impl Into<String>,
+        lease_timeout_secs: u32,
+        max_message_bytes: usize,
+        placements: HashMap<String, String>,
+        log: Option<NodeLogFn>,
+        registry: NodeRegistry,
+    ) -> Self {
         let log = log.unwrap_or_else(|| Arc::new(|line: String| eprintln!("{line}")));
         let token = auth_token.into();
         if token.trim().is_empty() {
-            log("[node] node link auth token is empty; registrations will be rejected".into());
+            log("[node] node link auth token is empty; token auth is optional".into());
         }
         Self {
             inner: Arc::new(NodeHubInner {
@@ -243,10 +767,50 @@ impl NodeHub {
                 nodes: Mutex::new(HashMap::new()),
                 placements: Mutex::new(placements),
                 placement_instances: Mutex::new(HashMap::new()),
+                registry,
+                on_node_accepted: Mutex::new(None),
                 log,
                 seq: AtomicU64::new(1),
+                sessions: AtomicU64::new(1),
             }),
         }
+    }
+
+    pub fn registry(&self) -> NodeRegistry {
+        self.inner.registry.clone()
+    }
+
+    pub fn set_on_node_accepted(&self, cb: Arc<dyn Fn(&str) + Send + Sync>) {
+        *self.inner.on_node_accepted.lock().unwrap() = Some(cb);
+    }
+
+    /// Notify the engine hook that an approved/trusted node just came online
+    /// (used to immediately start placed modules on reconnect/approval).
+    pub fn notify_node_accepted(&self, node_id: &str) {
+        let cb = self.inner.on_node_accepted.lock().unwrap().clone();
+        if let Some(cb) = cb {
+            cb(node_id);
+        }
+    }
+
+    pub fn next_session_id(&self) -> u64 {
+        self.inner.sessions.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn pending_nodes(&self) -> Vec<NodeRegistryEntry> {
+        self.inner.registry.pending()
+    }
+
+    pub fn approve_node(&self, node_id: &str) -> Result<NodeRegistryEntry, String> {
+        let entry = self.inner.registry.approve(node_id)?;
+        self.log(format!("[node] approved node '{node_id}'"));
+        Ok(entry)
+    }
+
+    pub fn deny_node(&self, node_id: &str) -> Result<NodeRegistryEntry, String> {
+        let entry = self.inner.registry.deny_and_remove(node_id)?;
+        self.log(format!("[node] denied pending node '{node_id}'"));
+        Ok(entry)
     }
 
     fn log(&self, line: impl Into<String>) {
@@ -330,15 +894,55 @@ impl NodeHub {
         entry.clone()
     }
 
-    /// Register a node connection. Returns a `NodeRegisterAck`; `accepted=false`
-    /// carries the rejection reason. A live node id is fenced/replaced by the
-    /// new connection (its old sender is dropped and its cleanup can no longer
-    /// evict the new record because cleanup is keyed by `session_id`).
+    /// Register a node connection using the inbound (node→engine) approval
+    /// policy. Kept for existing tests/helpers; connections without a known
+    /// approved registry entry become pending.
     pub fn register_node(
         &self,
         session_id: u64,
         register: &NodeRegister,
         sender: mpsc::Sender<NodeEnvelope>,
+    ) -> NodeRegisterAck {
+        self.register_node_with_context(session_id, register, sender, None, None, false)
+    }
+
+    /// Node→engine registration: known+approved entries auto-accept (subject to
+    /// optional token and stored-certificate fingerprint checks); unknown or
+    /// unapproved entries are recorded as pending and rejected with
+    /// `pending_approval` so the node retries.
+    pub fn register_node_inbound(
+        &self,
+        session_id: u64,
+        register: &NodeRegister,
+        sender: mpsc::Sender<NodeEnvelope>,
+        fingerprint: Option<&str>,
+        address: Option<NodeAddress>,
+    ) -> NodeRegisterAck {
+        self.register_node_with_context(session_id, register, sender, fingerprint, address, false)
+    }
+
+    /// Engine→node UI-initiated registration: validates protocol/identity and
+    /// pins/verifies the captured certificate fingerprint, auto-approving the
+    /// node without a token or approval prompt.
+    pub fn register_node_trusted(
+        &self,
+        session_id: u64,
+        register: &NodeRegister,
+        sender: mpsc::Sender<NodeEnvelope>,
+        fingerprint: Option<&str>,
+        address: Option<NodeAddress>,
+    ) -> NodeRegisterAck {
+        self.register_node_with_context(session_id, register, sender, fingerprint, address, true)
+    }
+
+    fn register_node_with_context(
+        &self,
+        session_id: u64,
+        register: &NodeRegister,
+        sender: mpsc::Sender<NodeEnvelope>,
+        fingerprint: Option<&str>,
+        address: Option<NodeAddress>,
+        trusted_ui: bool,
     ) -> NodeRegisterAck {
         let reject = |reason: String| {
             self.log(format!("[node] rejected registration: {reason}"));
@@ -351,6 +955,19 @@ impl NodeHub {
                 lease_timeout_secs: self.inner.lease_timeout_secs,
             }
         };
+        let pending = |node_id: String, reason: String| {
+            self.log(format!(
+                "[node] node '{node_id}' requires approval before it can register"
+            ));
+            NodeRegisterAck {
+                accepted: false,
+                reason,
+                node_id,
+                engine_epoch: self.inner.engine_epoch,
+                heartbeat_interval_secs: DEFAULT_HEARTBEAT_INTERVAL_SECS,
+                lease_timeout_secs: self.inner.lease_timeout_secs,
+            }
+        };
 
         if register.protocol_version != NODE_PROTOCOL_VERSION {
             return reject(format!(
@@ -358,7 +975,10 @@ impl NodeHub {
                 register.protocol_version, NODE_PROTOCOL_VERSION
             ));
         }
-        if !token_matches(&register.auth_token, &self.inner.auth_token) {
+        if !trusted_ui
+            && !self.inner.auth_token.trim().is_empty()
+            && !token_matches(&register.auth_token, &self.inner.auth_token)
+        {
             return reject("invalid node auth token".to_string());
         }
         if register.engine_epoch > self.inner.engine_epoch {
@@ -382,6 +1002,40 @@ impl NodeHub {
         identity.node_id = node_id.clone();
         identity.node_boot_id = boot_id.clone();
         let identity_name = identity.name.clone();
+
+        if trusted_ui {
+            let fp = fingerprint.unwrap_or("");
+            match self
+                .inner
+                .registry
+                .upsert_ui_trusted(&node_id, &identity_name, fp, address.unwrap_or_else(|| NodeAddress::new("", 0)))
+            {
+                Ok(_) => {}
+                Err(reason) => return reject(reason),
+            }
+        } else {
+            match self.inner.registry.get(&node_id) {
+                Some(entry) if entry.approved => {
+                    if let Err(reason) = self.inner.registry.touch_approved_inbound(
+                        &node_id,
+                        fingerprint,
+                        address.clone(),
+                        &identity,
+                    ) {
+                        return reject(reason);
+                    }
+                    let _ = entry;
+                }
+                _ => {
+                    let entry = self
+                        .inner
+                        .registry
+                        .record_pending(&node_id, &identity, fingerprint, address);
+                    let _ = entry;
+                    return pending(node_id, "pending_approval".to_string());
+                }
+            }
+        }
 
         let now = now_ms();
         let record = NodeRecord {
@@ -409,9 +1063,14 @@ impl NodeHub {
             }
             nodes.insert(node_id.clone(), record);
         }
+        self.inner
+            .registry
+            .set_engine_epoch(&node_id, self.inner.engine_epoch);
         self.log(format!(
-            "[node] registered node '{node_id}' boot {boot_id} (epoch {}, name '{}')",
-            self.inner.engine_epoch, identity_name
+            "[node] registered node '{node_id}' boot {boot_id} (epoch {}, name '{}', source {})",
+            self.inner.engine_epoch,
+            identity_name,
+            if trusted_ui { REGISTRY_SOURCE_UI_DIAL } else { REGISTRY_SOURCE_OUTBOUND }
         ));
         NodeRegisterAck {
             accepted: true,
@@ -659,6 +1318,7 @@ impl NodeHub {
                     result_reason: String::new(),
                     exit_code: 0,
                     error_code: String::new(),
+                    result_detail: String::new(),
                     completed: false,
                     last_state: None,
                     last_stage: String::new(),
@@ -912,15 +1572,18 @@ impl NodeHub {
         op.result_reason = result.reason.clone();
         op.exit_code = result.exit_code;
         op.error_code = result.error_code.clone();
+        op.result_detail = result.detail.clone();
         op.completed = true;
         op.updated_at_ms = now_ms();
         let module = op.module_name.clone();
+        let kind = op.kind;
         let outcome = outcome_name(result.outcome);
         let reason = result.reason.clone();
         let error_code = result.error_code.clone();
+        let detail = result.detail.clone();
         drop(nodes);
         self.log(format!(
-            "[node] op '{}' for '{}' on '{}': {}{}{}",
+            "[node] op '{}' for '{}' on '{}': {}{}{}{}",
             result.op_id,
             module,
             node_id,
@@ -934,8 +1597,35 @@ impl NodeHub {
                 String::new()
             } else {
                 format!(" ({reason})")
+            },
+            if detail.is_empty() {
+                String::new()
+            } else {
+                format!(" — {detail}")
             }
         ));
+        if kind == NodeOpKind::SetListen as i32
+            && let Some(addr) = parse_listen_detail(&detail)
+        {
+            let existing_host = self
+                .inner
+                .registry
+                .get(node_id)
+                .and_then(|e| e.address)
+                .map(|a| a.host)
+                .unwrap_or_default();
+            let host = if is_unspecified_host(&addr.host) && !existing_host.is_empty() {
+                existing_host
+            } else {
+                addr.host
+            };
+            let updated = NodeAddress::new(host, addr.port);
+            if self.inner.registry.update_address(node_id, updated.clone()) {
+                self.log(format!(
+                    "[node] node '{node_id}' listen address updated to {updated}"
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -1046,6 +1736,26 @@ impl Default for NodeHub {
     }
 }
 
+fn is_unspecified_host(host: &str) -> bool {
+    matches!(
+        host.trim().trim_matches(|c| c == '[' || c == ']'),
+        "" | "0.0.0.0" | "::" | "::0"
+    )
+}
+
+/// Parse a SET_LISTEN result detail such as `"listening on 0.0.0.0:12345"`.
+pub fn parse_listen_detail(detail: &str) -> Option<NodeAddress> {
+    let trimmed = detail.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let rest = if let Some(stripped) = lower.strip_prefix("listening on ") {
+        &trimmed[trimmed.len() - stripped.len()..]
+    } else {
+        trimmed
+    };
+    let token = rest.split_whitespace().next()?;
+    NodeAddress::parse(token)
+}
+
 pub fn op_kind_name(kind: i32) -> &'static str {
     match NodeOpKind::try_from(kind) {
         Ok(NodeOpKind::Start) => "START",
@@ -1055,6 +1765,7 @@ pub fn op_kind_name(kind: i32) -> &'static str {
         Ok(NodeOpKind::Build) => "BUILD",
         Ok(NodeOpKind::ApplyConfig) => "APPLY_CONFIG",
         Ok(NodeOpKind::StandbyRequest) => "STANDBY_REQUEST",
+        Ok(NodeOpKind::SetListen) => "SET_LISTEN",
         _ => "UNKNOWN",
     }
 }
@@ -1197,7 +1908,6 @@ pub async fn spawn_listener_with_fingerprints(
     let allowed_fingerprints = Arc::new(allowed_fingerprints);
     let accept_task = tokio::spawn(async move {
         let mut shutdown_rx = shutdown_rx;
-        let session_counter = Arc::new(AtomicU64::new(1));
         loop {
             let accepted = tokio::select! {
                 _ = shutdown_rx.changed() => {
@@ -1218,7 +1928,7 @@ pub async fn spawn_listener_with_fingerprints(
             let hub = hub_for_accept.clone();
             let acceptor = tls_acceptor.clone();
             let allowed = Arc::clone(&allowed_fingerprints);
-            let session_id = session_counter.fetch_add(1, Ordering::Relaxed);
+            let session_id = hub_for_accept.next_session_id();
             let mut conn_shutdown = shutdown_rx.clone();
             tokio::spawn(async move {
                 tokio::select! {
@@ -1252,18 +1962,19 @@ async fn handle_node_connection(
     handshake_timeout: Duration,
     allowed_fingerprints: Arc<Vec<String>>,
 ) -> Result<(), String> {
+    let peer_addr = stream.peer_addr().ok().map(|a| NodeAddress::new(a.ip().to_string(), a.port()));
     let tls_stream = tokio::time::timeout(handshake_timeout, tls_acceptor.accept(stream))
         .await
         .map_err(|_| "TLS handshake timed out".to_string())?
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
 
+    let fingerprint = tls_stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(crate::tls::fingerprint_der);
     if !allowed_fingerprints.is_empty() {
-        let fingerprint = tls_stream
-            .get_ref()
-            .1
-            .peer_certificates()
-            .and_then(|certs| certs.first())
-            .map(crate::tls::fingerprint_der);
         let allowed = fingerprint
             .as_deref()
             .is_some_and(|fp| allowed_fingerprints.iter().any(|a| a == fp));
@@ -1274,13 +1985,13 @@ async fn handle_node_connection(
             ));
             return Err("client certificate fingerprint not allowed".to_string());
         }
-        if let Some(fp) = fingerprint {
-            hub.log(format!("[node] client certificate fingerprint {}", fp));
-        }
+    }
+    if let Some(fp) = fingerprint.as_deref() {
+        hub.log(format!("[node] client certificate fingerprint {fp}"));
     }
 
     let max = hub.max_message_bytes();
-    let websocket = tokio::time::timeout(
+    let mut websocket = tokio::time::timeout(
         handshake_timeout,
         accept_async_with_config(
             tls_stream,
@@ -1295,10 +2006,57 @@ async fn handle_node_connection(
     .map_err(|_| "WebSocket handshake timed out".to_string())?
     .map_err(|e| format!("WebSocket handshake failed: {e}"))?;
 
-    let (mut sink, mut reader) = websocket.split();
+    let register = read_node_register(&mut websocket, max, handshake_timeout).await?;
 
+    let (tx, rx) = mpsc::channel::<NodeEnvelope>(64);
+    let ack = hub.register_node_inbound(
+        session_id,
+        &register,
+        tx.clone(),
+        fingerprint.as_deref(),
+        peer_addr.clone(),
+    );
+    let accepted = ack.accepted;
+    let node_id = ack.node_id.clone();
+    let ack_envelope = NodeEnvelope {
+        version: NODE_PROTOCOL_VERSION,
+        engine_epoch: hub.engine_epoch(),
+        node_id: node_id.clone(),
+        correlation_id: String::new(),
+        seq: hub.next_seq(),
+        payload: Some(NodePayload::RegisterAck(ack)),
+    };
+
+    if !accepted {
+        let bytes = ack_envelope.encode_to_vec();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            websocket.send(WsMessage::Binary(bytes)),
+        )
+        .await;
+        let _ = websocket.close(None).await;
+        return Ok(());
+    }
+
+    if let Err(e) = tx.try_send(ack_envelope) {
+        let _ = hub.remove_node_if_same(&node_id, session_id);
+        return Err(format!("node writer closed before register ack: {e}"));
+    }
+    let (sink, reader) = websocket.split();
+    hub.notify_node_accepted(&node_id);
+    run_registered_session(hub.clone(), node_id, session_id, tx, rx, sink, reader, max).await
+}
+
+async fn read_node_register<S>(
+    websocket: &mut tokio_tungstenite::WebSocketStream<S>,
+    max: usize,
+    timeout: Duration,
+) -> Result<NodeRegister, String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     // First frame MUST be a version-1 NodeEnvelope carrying Register.
-    let first = tokio::time::timeout(handshake_timeout, reader.next())
+    let first = tokio::time::timeout(timeout, websocket.next())
         .await
         .map_err(|_| "timed out waiting for node register".to_string())?
         .ok_or_else(|| "connection closed before register".to_string())?
@@ -1319,35 +2077,32 @@ async fn handle_node_connection(
             envelope.version, NODE_PROTOCOL_VERSION
         ));
     }
-    let register = match envelope.payload {
-        Some(NodePayload::Register(register)) => register,
-        _ => return Err("first node payload must be Register".to_string()),
-    };
-
-    let (tx, mut rx) = mpsc::channel::<NodeEnvelope>(64);
-    let ack = hub.register_node(session_id, &register, tx.clone());
-    let accepted = ack.accepted;
-    let node_id = ack.node_id.clone();
-    let ack_envelope = NodeEnvelope {
-        version: NODE_PROTOCOL_VERSION,
-        engine_epoch: hub.engine_epoch(),
-        node_id: node_id.clone(),
-        correlation_id: String::new(),
-        seq: hub.next_seq(),
-        payload: Some(NodePayload::RegisterAck(ack)),
-    };
-
-    if !accepted {
-        let bytes = ack_envelope.encode_to_vec();
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            sink.send(WsMessage::Binary(bytes.into())),
-        )
-        .await;
-        let _ = sink.close().await;
-        return Ok(());
+    match envelope.payload {
+        Some(NodePayload::Register(register)) => Ok(register),
+        _ => Err("first node payload must be Register".to_string()),
     }
+}
 
+/// Drive an already-registered node session: writer drains `rx`, reader handles
+/// inbound envelopes via the same `NodeHub::handle_envelope` path for both
+/// inbound (node→engine) and outbound (engine→node) connections.
+#[allow(clippy::too_many_arguments)]
+async fn run_registered_session<S>(
+    hub: NodeHub,
+    node_id: String,
+    session_id: u64,
+    tx: mpsc::Sender<NodeEnvelope>,
+    mut rx: mpsc::Receiver<NodeEnvelope>,
+    mut sink: futures_util::stream::SplitSink<
+        tokio_tungstenite::WebSocketStream<S>,
+        WsMessage,
+    >,
+    mut reader: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
+    max: usize,
+) -> Result<(), String>
+where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
     let writer_hub = hub.clone();
     let writer_task = tokio::spawn(async move {
         while let Some(out) = rx.recv().await {
@@ -1361,7 +2116,7 @@ async fn handle_node_connection(
             }
             match tokio::time::timeout(
                 Duration::from_secs(5),
-                sink.send(WsMessage::Binary(bytes.into())),
+                sink.send(WsMessage::Binary(bytes)),
             )
             .await
             {
@@ -1372,53 +2127,199 @@ async fn handle_node_connection(
         let _ = sink.close().await;
     });
 
-    // Queue the register ack through the writer (keeps wire ordering).
-    if tx.send(ack_envelope).await.is_err() {
-        let _ = hub.remove_node_if_same(&node_id, session_id);
-        writer_task.abort();
-        return Err("node writer closed before register ack".to_string());
-    }
-
-    let mut active_check = tokio::time::interval(Duration::from_millis(500));
-    active_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        tokio::select! {
-            _ = active_check.tick() => {
-                if !hub.session_active(&node_id, session_id) {
-                    break;
-                }
-            }
-            incoming = reader.next() => {
-                let Some(incoming) = incoming else { break; };
-                let message = incoming.map_err(|e| format!("read error: {e}"))?;
-                let WsMessage::Binary(data) = message else {
-                    if matches!(message, WsMessage::Close(_)) {
+    let result: Result<(), String> = async {
+        let mut active_check = tokio::time::interval(Duration::from_millis(500));
+        active_check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = active_check.tick() => {
+                    if !hub.session_active(&node_id, session_id) {
                         break;
                     }
-                    continue;
-                };
-                if data.len() > max {
-                    return Err(format!("node frame exceeds {} bytes", max));
                 }
-                let env = NodeEnvelope::decode(data.as_ref())
-                    .map_err(|e| format!("decode node envelope: {e}"))?;
-                match hub.handle_envelope(&node_id, session_id, env) {
-                    Ok(Some(reply)) => {
-                        if tx.send(reply).await.is_err() {
+                incoming = reader.next() => {
+                    let Some(incoming) = incoming else { break; };
+                    let message = incoming.map_err(|e| format!("read error: {e}"))?;
+                    let WsMessage::Binary(data) = message else {
+                        if matches!(message, WsMessage::Close(_)) {
                             break;
                         }
+                        continue;
+                    };
+                    if data.len() > max {
+                        return Err(format!("node frame exceeds {} bytes", max));
                     }
-                    Ok(None) => {}
-                    Err(e) => return Err(e),
+                    let env = NodeEnvelope::decode(data.as_ref())
+                        .map_err(|e| format!("decode node envelope: {e}"))?;
+                    match hub.handle_envelope(&node_id, session_id, env) {
+                        Ok(Some(reply)) => {
+                            if tx.send(reply).await.is_err() {
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => return Err(e),
+                    }
                 }
             }
         }
+        Ok(())
     }
+    .await;
 
     hub.remove_node_if_same(&node_id, session_id);
     drop(tx);
     let _ = tokio::time::timeout(Duration::from_secs(2), writer_task).await;
-    Ok(())
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_registered_session<S>(
+    hub: NodeHub,
+    node_id: String,
+    session_id: u64,
+    tx: mpsc::Sender<NodeEnvelope>,
+    rx: mpsc::Receiver<NodeEnvelope>,
+    sink: futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<S>, WsMessage>,
+    reader: futures_util::stream::SplitStream<tokio_tungstenite::WebSocketStream<S>>,
+    max: usize,
+) where
+    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let hub_for_log = hub.clone();
+    let node_for_log = node_id.clone();
+    tokio::spawn(async move {
+        if let Err(e) =
+            run_registered_session(hub, node_id, session_id, tx, rx, sink, reader, max).await
+        {
+            hub_for_log.log(format!(
+                "[node] session for node '{node_for_log}' ended: {e}"
+            ));
+        }
+    });
+}
+
+/// Result of an engine→node dial + registration.
+#[derive(Debug, Clone)]
+pub struct DialedNode {
+    pub node_id: String,
+    pub fingerprint: String,
+    pub address: NodeAddress,
+}
+
+/// Dial a remote node's WSS listener, present the engine's client certificate,
+/// accept/pin the node's self-signed certificate (or enforce an already-trusted
+/// fingerprint), then complete the NodeRegister handshake and keep the session
+/// running in the background. The node sends `NodeRegister` as its first frame.
+pub async fn dial_node(
+    hub: &NodeHub,
+    host: &str,
+    port: u16,
+    handshake_timeout_secs: u32,
+) -> Result<DialedNode, String> {
+    let host = host.trim();
+    if host.is_empty() {
+        return Err("node host must not be empty".to_string());
+    }
+    if port == 0 {
+        return Err("node port must be non-zero".to_string());
+    }
+    let address = NodeAddress::new(host.to_string(), port);
+    let expected_fingerprint = hub
+        .registry()
+        .find_by_address(host, port)
+        .filter(|e| e.approved && !e.fingerprint.trim().is_empty())
+        .map(|e| e.fingerprint);
+    let timeout = Duration::from_secs(handshake_timeout_secs.max(1) as u64);
+    let (connector, captured) = crate::tls::build_node_client_connector(
+        expected_fingerprint.as_deref(),
+    )?;
+    let tcp = tokio::time::timeout(timeout, tokio::net::TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| format!("TCP connect to {address} timed out"))?
+        .map_err(|e| format!("TCP connect to {address} failed: {e}"))?;
+    let server_name = tokio_rustls::rustls::pki_types::ServerName::try_from("localhost".to_string())
+        .map_err(|e| format!("invalid TLS server name: {e}"))?;
+    let tls = tokio::time::timeout(timeout, connector.connect(server_name, tcp))
+        .await
+        .map_err(|_| "TLS handshake timed out".to_string())?
+        .map_err(|e| format!("TLS handshake failed: {e}"))?;
+
+    let peer_fingerprint = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .map(crate::tls::fingerprint_der)
+        .or_else(|| captured.lock().unwrap().clone())
+        .ok_or_else(|| "node did not present a TLS certificate".to_string())?;
+
+    let max = hub.max_message_bytes();
+    let (mut websocket, _response) = tokio::time::timeout(
+        timeout,
+        client_async(format!("wss://localhost:{port}/"), tls),
+    )
+    .await
+    .map_err(|_| "WebSocket handshake timed out".to_string())?
+    .map_err(|e| format!("WebSocket handshake failed: {e}"))?;
+
+    let register = read_node_register(&mut websocket, max, timeout).await?;
+    let (tx, rx) = mpsc::channel::<NodeEnvelope>(64);
+    let session_id = hub.next_session_id();
+    let ack = hub.register_node_trusted(
+        session_id,
+        &register,
+        tx.clone(),
+        Some(&peer_fingerprint),
+        Some(address.clone()),
+    );
+    let accepted = ack.accepted;
+    let node_id = ack.node_id.clone();
+    let ack_envelope = NodeEnvelope {
+        version: NODE_PROTOCOL_VERSION,
+        engine_epoch: hub.engine_epoch(),
+        node_id: node_id.clone(),
+        correlation_id: String::new(),
+        seq: hub.next_seq(),
+        payload: Some(NodePayload::RegisterAck(ack)),
+    };
+    if !accepted {
+        let bytes = ack_envelope.encode_to_vec();
+        let _ = tokio::time::timeout(
+            Duration::from_secs(5),
+            websocket.send(WsMessage::Binary(bytes)),
+        )
+        .await;
+        let _ = websocket.close(None).await;
+        return Err(format!(
+            "node registration rejected: {}",
+            match ack_envelope.payload {
+                Some(NodePayload::RegisterAck(a)) => a.reason,
+                _ => String::new(),
+            }
+        ));
+    }
+    if let Err(e) = tx.try_send(ack_envelope) {
+        let _ = hub.remove_node_if_same(&node_id, session_id);
+        return Err(format!("node writer closed before register ack: {e}"));
+    }
+    let (sink, reader) = websocket.split();
+    spawn_registered_session(
+        hub.clone(),
+        node_id.clone(),
+        session_id,
+        tx,
+        rx,
+        sink,
+        reader,
+        max,
+    );
+    hub.notify_node_accepted(&node_id);
+    Ok(DialedNode {
+        node_id,
+        fingerprint: peer_fingerprint,
+        address,
+    })
 }
 
 #[cfg(test)]
@@ -1434,6 +2335,7 @@ mod tests {
             HashMap::new(),
             Some(Arc::new(move |line| logs.lock().unwrap().push(line))),
         );
+        hub.registry().preapprove_node("node-1", "node", "");
         let (tx, _rx) = mpsc::channel(8);
         let ack = hub.register_node(
             1,

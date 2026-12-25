@@ -17,8 +17,9 @@ COCKATIEL_TLS_CERT=... COCKATIEL_NODE_TOKEN=... \
   cockatiel_engine-rs/target/release/cockatiel-node [--config <path>]
 ```
 
-CLI args: `--config <path>` / `-c <path>` / `--config=<path>`, `--help`.
-Any other argument is an error (`cockatiel-node` exits 2). The daemon logs to
+CLI args: `--config <path>` / `-c <path>` / `--config=<path>`, `--listen <addr|port>` / `--listen=<addr|port>`, `--help`.
+Any other argument is an error (`cockatiel-node` exits 2). `--listen` accepts
+`0.0.0.0:PORT`, `[::]:PORT`, or a bare `PORT` (`0.0.0.0:PORT`). The daemon logs to
 stderr (tracing, INFO), reconnects with backoff (500 ms doubling to 30 s),
 and stops all child modules on SIGINT/SIGTERM or an engine `Shutdown` op.
 
@@ -31,8 +32,10 @@ Secrets are redacted in `Debug`.
 |---|---|---|---|
 | `COCKATIEL_ENGINE_IP` | `engine_ip`, `engineIp`, `COCKATIEL_ENGINE_IP` | `127.0.0.1` | Engine host/IP |
 | `COCKATIEL_ENGINE_PORT` | `engine_port`, `enginePort`, `COCKATIEL_ENGINE_PORT` | `9735` | Engine WSS port |
-| `COCKATIEL_TLS_CERT` | `tls_cert`, `tlsCert`, `COCKATIEL_TLS_CERT` | **required** | Path to engine cert PEM to pin; `~` expanded |
-| `COCKATIEL_NODE_TOKEN` | `node_token`, `nodeToken`, `COCKATIEL_NODE_TOKEN` | **required** | Shared token sent in `Register` |
+| `COCKATIEL_TLS_CERT` | `tls_cert`, `tlsCert`, `COCKATIEL_TLS_CERT` | **required unless listen mode** | Path to engine cert PEM to pin; `~` expanded. Enables outbound dialing when set with token |
+| `COCKATIEL_NODE_TOKEN` | `node_token`, `nodeToken`, `COCKATIEL_NODE_TOKEN` | **required unless listen mode** | Shared token sent in `Register` (in listen mode, engine sends token) |
+| `COCKATIEL_NODE_LISTEN` | `listen`, `node_listen`, `nodeListen`, `COCKATIEL_NODE_LISTEN` | unset / persisted `listen_addr` | Inbound WSS address (`ADDR:PORT` or bare `PORT`); enables listen mode and disables outbound dialing unless TLS cert + token are also set |
+| `COCKATIEL_PINNED_ENGINE_FINGERPRINT` | `pinned_engine_fingerprint`, `pinnedEngineFingerprint`, `COCKATIEL_PINNED_ENGINE_FINGERPRINT` | unset | Optional `sha256:<hex>` engine client-cert fingerprint override/pre-seed for inbound listen mode |
 | `COCKATIEL_NODE_NAME` | `node_name`, `nodeName`, `COCKATIEL_NODE_NAME` | `$HOSTNAME` / `$COMPUTERNAME` / `/etc/hostname` / `node` | Display name |
 | `COCKATIEL_NODE_DATA_DIR` | `node_data_dir`, `data_dir`, `dataDir`, `COCKATIEL_NODE_DATA_DIR` | `~/.cockatiel-node` | Data/state directory; `~` expanded |
 | `COCKATIEL_NODE_ID` | `node_id`, `nodeId`, `COCKATIEL_NODE_ID` | persisted `node_id` or generated UUID7 | Explicit node id override |
@@ -46,6 +49,14 @@ All under `data_dir`, written atomically (`0600`):
 - `node_id` — persisted UUID7 node id (when `COCKATIEL_NODE_ID` is unset).
 - `engine_epoch` — highest accepted engine epoch; stale `RegisterAck` epochs
   are rejected.
+- `listen_addr` — effective bound address of the inbound listener, written by
+  `SET_LISTEN` and honored at startup when env/CLI don't set a listen address.
+- `pinned_engine_fingerprint` — SHA-256 hex of the engine client certificate,
+  pinned TOFU on the first accepted inbound connection (or from env). Later
+  connections with a different fingerprint are dropped.
+- `engine-cert.pem` — node-local PEM copy of the engine client certificate
+  captured during an accepted inbound handshake, used as `COCKATIEL_TLS_CERT`
+  for modules launched by a listen-only node.
 - `modules/<name>/config.json` — last `config_json` pushed by the engine via
   `Start` / `ApplyConfig`; used as `cwd` for prebuilt module binaries.
 - **Logs:** no log files. Child stdout/stderr is prefixed
@@ -82,9 +93,10 @@ custom root = pinned `tls_cert` only). Envelopes carry `version`,
 - **Operations:** engine sends `Operation` with idempotent `op_id` (journal
   capped at 4096, completed responses cached across reconnects), epoch fence,
   and per-instance placement-generation fence. Kinds: `Start`, `Stop`,
-  `Restart`, `Build`, `ApplyConfig`, `StandbyRequest`, `Shutdown`; replies are
+  `Restart`, `Build`, `ApplyConfig`, `StandbyRequest`, `SetListen`, `Shutdown`; replies are
   `OperationAck` → `OperationProgress` → `OperationResult` (or
-  `StandbyDecision`). `Build` runs the manifest `build_command`/`build_flags`
+  `StandbyDecision`). `SetListen` starts/replaces or stops the inbound WSS
+  listener and returns detail `listening on <addr>` / `listener disabled`. `Build` runs the manifest `build_command`/`build_flags`
   (default `cargo build --release`) in the module dir in a background task,
   reporting `Building` progress and a bounded output tail on failure; it does
   not start the module. Builds are serialized per instance/module and killed on
@@ -109,6 +121,19 @@ cold-starts. Any new operation for the instance, an explicit `STOP`, node
 `SHUTDOWN`, or an unexpected exit cancels the pending timer; explicit `STOP`
 always wins (`STOPPED`, not `STANDBY`).
 
+## Inbound listen mode
+
+With `COCKATIEL_NODE_LISTEN` / `--listen` (or persisted `listen_addr`) the node
+binds an inbound mTLS WebSocket listener using its own `TlsIdentity` cert/key.
+TLS requires a client certificate (accepted at handshake by a custom verifier,
+then checked against `pinned_engine_fingerprint`), and the accepted WebSocket
+runs the same `run_ws_session` register/heartbeat/inventory/ops state machine
+as outbound mode. Multiple sequential engine connections are accepted. The
+engine dials the node, presents its certificate, and sends `RegisterAck` with
+the auth token expected from the node. Outbound dialing still works when
+`COCKATIEL_TLS_CERT` + `COCKATIEL_NODE_TOKEN` are explicitly set; with neither,
+listen-only mode requires no outbound settings.
+
 ## Notes
 
 - **NixOS / runtime libraries:** prebuilt C++-linked modules (e.g.
@@ -118,7 +143,8 @@ always wins (`STOPPED`, not `STANDBY`).
   build the module with an appropriate rpath; a bare SSH shell may not have it.
 - **Remote module TLS:** modules connect to the engine's module WSS port and
   pin the engine certificate (`COCKATIEL_TLS_CERT`, injected by the node from
-  its own config). The shared client verifies the pinned cert using SNI
+  its own `tls_cert` config or, in listen-only mode, from the captured
+  `engine-cert.pem`). The shared client verifies the pinned cert using SNI
   `localhost` while dialing the configured IP, so remote modules work without
   adding IP SANs to the engine cert.
 - **Manual starts:** a control-surface `module_start` for a placed module marks

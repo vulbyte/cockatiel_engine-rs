@@ -24,7 +24,30 @@ pub fn key_path(data_dir: &Path) -> PathBuf {
     data_dir.join("tls").join("node-key.pem")
 }
 
-fn fingerprint_der(der: &[u8]) -> String {
+/// Node-local copy of the engine's TLS cert, captured from the engine's client
+/// certificate during an inbound (listen-mode) mTLS handshake. Modules launched
+/// by a listen-only node get this path as `COCKATIEL_TLS_CERT`.
+pub fn engine_cert_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("engine-cert.pem")
+}
+
+pub fn write_engine_cert_der(data_dir: &Path, der: &[u8]) -> Result<(), String> {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(der);
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in encoded.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).map_err(|e| e.to_string())?);
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    let path = engine_cert_path(data_dir);
+    if fs::read_to_string(&path).ok().as_deref() != Some(pem.as_str()) {
+        atomic_write(&path, pem.as_bytes()).map_err(|e| format!("write {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+pub fn fingerprint_der(der: &[u8]) -> String {
     let digest = Sha256::digest(der);
     let mut out = String::with_capacity(digest.len() * 2);
     for b in digest {

@@ -226,11 +226,23 @@ pub fn build_launch_spec(
         config.data_dir.to_string_lossy().to_string(),
     );
     // The module runs on the node's host, so it needs the node-local copy of
-    // the pinned engine cert (never the engine host's path).
-    env.insert(
-        "COCKATIEL_TLS_CERT".to_string(),
-        config.tls_cert.to_string_lossy().to_string(),
-    );
+    // the pinned engine cert (never the engine host's path). A listen-only node
+    // has no configured engine cert; use the one captured from the inbound
+    // engine handshake instead.
+    if let Some(tls_cert) = &config.tls_cert {
+        env.insert(
+            "COCKATIEL_TLS_CERT".to_string(),
+            tls_cert.to_string_lossy().to_string(),
+        );
+    } else {
+        let captured = crate::tls_identity::engine_cert_path(&config.data_dir);
+        if captured.is_file() {
+            env.insert(
+                "COCKATIEL_TLS_CERT".to_string(),
+                captured.to_string_lossy().to_string(),
+            );
+        }
+    }
     env.remove("COCKATIEL_NODE_TOKEN");
 
     Ok(LaunchSpec {
@@ -402,8 +414,8 @@ mod tests {
         Config {
             engine_ip: "127.0.0.1".into(),
             engine_port: 9735,
-            tls_cert: dir.join("cert.pem"),
-            node_token: "super-secret-node-token".into(),
+            tls_cert: Some(dir.join("cert.pem")),
+            node_token: Some("super-secret-node-token".into()),
             node_name: "node".into(),
             data_dir: dir.join("data"),
             node_id_override: None,
@@ -416,6 +428,8 @@ mod tests {
             iroh_relay_url: None,
             iroh_relay_ca: None,
             iroh_node_key: dir.join("data").join("iroh_node_key"),
+            listen: None,
+            pinned_engine_fingerprint: None,
         }
     }
 
@@ -510,7 +524,7 @@ mod tests {
         );
         assert_eq!(
             spec.env.get("COCKATIEL_TLS_CERT").map(String::as_str),
-            Some(cfg.tls_cert.to_string_lossy().as_ref())
+            Some(cfg.tls_cert.as_ref().unwrap().to_string_lossy().as_ref())
         );
         assert!(!spec.env.contains_key("COCKATIEL_NODE_TOKEN"));
         let _ = fs::remove_dir_all(&dir);

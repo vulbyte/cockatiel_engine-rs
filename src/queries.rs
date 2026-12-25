@@ -494,6 +494,22 @@ pub(crate) enum QueryRoute {
     PlatformPollStatus,
     /// Start a module's child process (`module_start`). Control surface only.
     ModuleStart,
+    /// List known/pending nodes and placements (`node_list`). Control surface only.
+    NodeList,
+    /// Dial + auto-trust a remote node (`node_connect`). Control surface only.
+    NodeConnect,
+    /// Approve a pending node (`node_approve`). Control surface only.
+    NodeApprove,
+    /// Deny/remove a pending node (`node_deny`). Control surface only.
+    NodeDeny,
+    /// Place a module on a node (`node_place`). Control surface only.
+    NodePlace,
+    /// Remove a module placement (`node_unplace`). Control surface only.
+    NodeUnplace,
+    /// Send SET_LISTEN to an online node (`node_set_listen`). Control surface only.
+    NodeSetListen,
+    /// Remove a node registry entry + placements (`node_remove`). Control surface only.
+    NodeRemove,
     /// Stop a module's child process (`module_stop`). Control surface only.
     ModuleStop,
     /// Restart a module's child process (`module_restart`). Control surface only.
@@ -738,6 +754,14 @@ pub(crate) fn classify_query(query_id: &str) -> QueryRoute {
         "platform_poll_control" => QueryRoute::PlatformPollControl,
         "platform_poll_report" => QueryRoute::PlatformPollReport,
         "platform_poll_status" => QueryRoute::PlatformPollStatus,
+        "node_list" => QueryRoute::NodeList,
+        "node_connect" => QueryRoute::NodeConnect,
+        "node_approve" => QueryRoute::NodeApprove,
+        "node_deny" => QueryRoute::NodeDeny,
+        "node_place" => QueryRoute::NodePlace,
+        "node_unplace" => QueryRoute::NodeUnplace,
+        "node_set_listen" => QueryRoute::NodeSetListen,
+        "node_remove" => QueryRoute::NodeRemove,
         "module_start" => QueryRoute::ModuleStart,
         "module_stop" => QueryRoute::ModuleStop,
         "module_restart" => QueryRoute::ModuleRestart,
@@ -942,6 +966,16 @@ pub(crate) fn caller_gate(
             .then_some("platform_poll_status denied: not the control surface or a module with poll:integrate"),
         QueryRoute::ModuleStart | QueryRoute::ModuleStop | QueryRoute::ModuleRestart => {
             (!control_surface).then_some("module lifecycle denied: not the control surface")
+        }
+        QueryRoute::NodeList
+        | QueryRoute::NodeConnect
+        | QueryRoute::NodeApprove
+        | QueryRoute::NodeDeny
+        | QueryRoute::NodePlace
+        | QueryRoute::NodeUnplace
+        | QueryRoute::NodeSetListen
+        | QueryRoute::NodeRemove => {
+            (!control_surface).then_some("node management denied: not the control surface")
         }
         QueryRoute::ModuleDelete
         | QueryRoute::ModuleSetAutostart
@@ -1816,6 +1850,636 @@ fn remote_send_stop(
     };
     hub.send_operation(node_id, op)?;
     Ok(op_id)
+}
+
+fn node_proto_state_name(state: i32) -> &'static str {
+    match crate::cockatiel_protobuf::NodeInstanceState::try_from(state) {
+        Ok(crate::cockatiel_protobuf::NodeInstanceState::Stopped) => "stopped",
+        Ok(crate::cockatiel_protobuf::NodeInstanceState::Building) => "building",
+        Ok(crate::cockatiel_protobuf::NodeInstanceState::Starting) => "starting",
+        Ok(crate::cockatiel_protobuf::NodeInstanceState::Running) => "running",
+        Ok(crate::cockatiel_protobuf::NodeInstanceState::Stopping) => "stopping",
+        Ok(crate::cockatiel_protobuf::NodeInstanceState::Standby) => "standby",
+        Ok(crate::cockatiel_protobuf::NodeInstanceState::Failed) => "failed",
+        _ => "unspecified",
+    }
+}
+
+fn node_instance_json(inst: &crate::cockatiel_protobuf::NodeInstance) -> serde_json::Value {
+    serde_json::json!({
+        "instance_id": inst.instance_id,
+        "module_name": inst.module_name,
+        "state": node_proto_state_name(inst.state),
+        "state_code": inst.state,
+        "pid": inst.pid,
+        "started_at_ms": inst.started_at_ms,
+        "restart_count": inst.restart_count,
+        "rss_bytes": inst.rss_bytes,
+        "pss_bytes": inst.pss_bytes,
+        "placement_generation": inst.placement_generation,
+    })
+}
+
+fn node_placements_for_config(config: &Config, node_id: &str) -> Vec<String> {
+    let mut out: Vec<String> = config
+        .module_placements
+        .iter()
+        .filter(|(_, n)| n.trim() == node_id)
+        .map(|(m, _)| m.clone())
+        .collect();
+    out.sort();
+    out
+}
+
+fn node_registry_json(entry: &crate::node_link::NodeRegistryEntry, online: bool) -> serde_json::Value {
+    serde_json::json!({
+        "node_id": entry.node_id,
+        "name": entry.name,
+        "online": online,
+        "approved": entry.approved,
+        "pending": entry.pending(),
+        "source": entry.source,
+        "address": entry.address_string(),
+        "fingerprint": entry.fingerprint,
+        "os": entry.os,
+        "arch": entry.arch,
+        "node_version": entry.node_version,
+        "created_at_ms": entry.created_at_ms,
+        "updated_at_ms": entry.updated_at_ms,
+        "approved_at_ms": entry.approved_at_ms,
+        "last_seen_ms": entry.last_seen_ms,
+        "pending_since_ms": entry.pending_since_ms,
+    })
+}
+
+fn node_list_query(ctx: &QueryContext<'_>) -> QueryOutcome {
+    let Some(hub) = crate::node_link::global() else {
+        return QueryOutcome::success(
+            serde_json::json!({"nodes": [], "pending": []})
+                .to_string()
+                .into_bytes(),
+        );
+    };
+    let config = get_config(ctx.config_state);
+    QueryOutcome::success(node_list_json(&hub, &config).to_string().into_bytes())
+}
+
+/// Pure `node_list` payload builder (also used by unit tests).
+pub(crate) fn node_list_json(
+    hub: &crate::node_link::NodeHub,
+    config: &Config,
+) -> serde_json::Value {
+    let mut nodes: Vec<serde_json::Value> = Vec::new();
+    let mut pending: Vec<serde_json::Value> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in hub.registry().entries() {
+        seen.insert(entry.node_id.clone());
+        let online = hub.is_online(&entry.node_id);
+        let snap = hub.node_snapshot(&entry.node_id);
+        let mut instances: Vec<serde_json::Value> = snap
+            .as_ref()
+            .map(|s| s.instances.values().map(node_instance_json).collect())
+            .unwrap_or_default();
+        instances.sort_by(|a, b| {
+            a.get("instance_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .cmp(b.get("instance_id").and_then(|v| v.as_str()).unwrap_or(""))
+        });
+        let placements = node_placements_for_config(config, &entry.node_id);
+        let mut obj = node_registry_json(&entry, online);
+        obj["instances"] = serde_json::json!(instances);
+        obj["placements"] = serde_json::json!(placements);
+        if entry.pending() {
+            let mut p = node_registry_json(&entry, false);
+            p["requested_at_ms"] = serde_json::json!(entry.pending_since_ms);
+            pending.push(p);
+        }
+        nodes.push(obj);
+    }
+    // Include live hub records that somehow are not in the registry (e.g. an
+    // old in-memory test registration) so node_list never hides an online node.
+    for snap in hub.list_nodes() {
+        if seen.contains(&snap.node_id) {
+            continue;
+        }
+        let mut instances: Vec<serde_json::Value> = snap
+            .instances
+            .values()
+            .map(node_instance_json)
+            .collect();
+        instances.sort_by(|a, b| {
+            a.get("instance_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .cmp(b.get("instance_id").and_then(|v| v.as_str()).unwrap_or(""))
+        });
+        let placements = node_placements_for_config(config, &snap.node_id);
+        let name = snap
+            .identity
+            .as_ref()
+            .map(|i| i.name.clone())
+            .unwrap_or_default();
+        nodes.push(serde_json::json!({
+            "node_id": snap.node_id,
+            "name": name,
+            "online": hub.is_online(&snap.node_id),
+            "approved": true,
+            "pending": false,
+            "source": "outbound",
+            "address": null,
+            "fingerprint": "",
+            "instances": instances,
+            "placements": placements,
+        }));
+    }
+    nodes.sort_by(|a, b| {
+        a.get("node_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .cmp(b.get("node_id").and_then(|v| v.as_str()).unwrap_or(""))
+    });
+    pending.sort_by(|a, b| {
+        a.get("node_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .cmp(b.get("node_id").and_then(|v| v.as_str()).unwrap_or(""))
+    });
+    serde_json::json!({"nodes": nodes, "pending": pending})
+}
+
+fn start_remote_module_for_node(
+    hub: &crate::node_link::NodeHub,
+    config_state: &Arc<Mutex<ConfigState>>,
+    discovered_registry: &Arc<Mutex<ModuleRegistry>>,
+    ui_state: &Arc<Mutex<EngineState>>,
+    supervisor: &crate::SharedSupervisor,
+    node_id: &str,
+    module: &str,
+) -> Result<String, String> {
+    if !hub.is_online(node_id) {
+        return Err(format!("node {node_id} offline"));
+    }
+    if let Some(existing) = hub.pending_operation(
+        node_id,
+        module,
+        &[
+            crate::cockatiel_protobuf::NodeOpKind::Start as i32,
+            crate::cockatiel_protobuf::NodeOpKind::Restart as i32,
+        ],
+    ) {
+        supervisor.lock().unwrap().mark_manual_running(module);
+        return Ok(existing);
+    }
+    if hub.remote_instance_active(node_id, module) {
+        supervisor.lock().unwrap().mark_manual_running(module);
+        return Ok(String::new());
+    }
+    let op_id = remote_send_start(
+        hub,
+        config_state,
+        discovered_registry,
+        ui_state,
+        node_id,
+        module,
+        false,
+        false,
+    )?;
+    // Explicit connect/approve/place starts keep a remote module wanted against
+    // profile reconcile even when it is not in the active profile.
+    supervisor.lock().unwrap().mark_manual_running(module);
+    Ok(op_id)
+}
+
+/// Start every module currently placed on `node_id` (used on approval/reconnect
+/// and by connect/place). Returns (started module names, warnings).
+pub(crate) fn start_placed_modules_for_node(
+    hub: &crate::node_link::NodeHub,
+    config_state: &Arc<Mutex<ConfigState>>,
+    discovered_registry: &Arc<Mutex<ModuleRegistry>>,
+    ui_state: &Arc<Mutex<EngineState>>,
+    supervisor: &crate::SharedSupervisor,
+    node_id: &str,
+) -> (Vec<String>, Vec<String>) {
+    let mut started = Vec::new();
+    let mut warnings = Vec::new();
+    if !hub.is_online(node_id) {
+        return (started, warnings);
+    }
+    let config = get_config(config_state);
+    for module in node_placements_for_config(&config, node_id) {
+        match start_remote_module_for_node(
+            hub,
+            config_state,
+            discovered_registry,
+            ui_state,
+            supervisor,
+            node_id,
+            &module,
+        ) {
+            Ok(_) => started.push(module),
+            Err(e) => warnings.push(format!("{module}: {e}")),
+        }
+    }
+    (started, warnings)
+}
+
+async fn node_connect_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
+    let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or(serde_json::Value::Null);
+    let host = payload
+        .get("host")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if host.is_empty() {
+        return QueryOutcome::denied("node_connect requires host");
+    }
+    let Some(port_num) = payload.get("port").and_then(|v| v.as_u64()) else {
+        return QueryOutcome::denied("node_connect requires port");
+    };
+    if port_num == 0 || port_num > u16::MAX as u64 {
+        return QueryOutcome::denied("node_connect port must be 1..=65535");
+    }
+    let port = port_num as u16;
+    let name = payload
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut modules: Vec<String> = Vec::new();
+    if let Some(arr) = payload.get("modules").and_then(|v| v.as_array()) {
+        for item in arr {
+            let Some(m) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            if !modules.iter().any(|x| x == m) {
+                modules.push(m.to_string());
+            }
+        }
+    }
+    let start = payload
+        .get("start")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let Some(hub) = crate::node_link::global() else {
+        return QueryOutcome::denied("node link unavailable");
+    };
+    let dialed = match crate::node_link::dial_node(&hub, host, port, 10).await {
+        Ok(d) => d,
+        Err(e) => return QueryOutcome::denied(format!("node_connect failed: {e}")),
+    };
+    if let Some(name) = name.as_deref() {
+        hub.registry().set_name(&dialed.node_id, name);
+    }
+    if !modules.is_empty() {
+        let node_id = dialed.node_id.clone();
+        crate::config::update_config(ctx.config_state, |config| {
+            for module in &modules {
+                config
+                    .module_placements
+                    .insert(module.clone(), node_id.clone());
+            }
+        });
+        let config = get_config(ctx.config_state);
+        hub.set_placements(config.module_placements.clone());
+    }
+    let config = get_config(ctx.config_state);
+    let placements = node_placements_for_config(&config, &dialed.node_id);
+    let mut started = Vec::new();
+    let mut warnings = Vec::new();
+    if start {
+        let mut to_start = modules.clone();
+        for module in &placements {
+            if !to_start.iter().any(|m| m == module) {
+                to_start.push(module.clone());
+            }
+        }
+        for module in &to_start {
+            match start_remote_module_for_node(
+                &hub,
+                ctx.config_state,
+                ctx.discovered_registry,
+                ctx.ui_state,
+                ctx.supervisor,
+                &dialed.node_id,
+                module,
+            ) {
+                Ok(_) => started.push(module.clone()),
+                Err(e) => warnings.push(format!("{module}: {e}")),
+            }
+        }
+    }
+    let mut response = serde_json::json!({
+        "node_id": dialed.node_id,
+        "accepted": true,
+        "online": true,
+        "address": dialed.address.to_string(),
+        "fingerprint": dialed.fingerprint,
+        "placements": placements,
+        "started": started,
+    });
+    if !warnings.is_empty() {
+        response["warning"] = serde_json::json!(warnings.join("; "));
+    }
+    QueryOutcome::success(response.to_string().into_bytes())
+}
+
+fn node_approve_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
+    let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or(serde_json::Value::Null);
+    let node_id = payload
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if node_id.is_empty() {
+        return QueryOutcome::denied("node_approve requires node_id");
+    }
+    let Some(hub) = crate::node_link::global() else {
+        return QueryOutcome::denied("node link unavailable");
+    };
+    let entry = match hub.approve_node(node_id) {
+        Ok(e) => e,
+        Err(e) => return QueryOutcome::denied(e),
+    };
+    let config = get_config(ctx.config_state);
+    let placements = node_placements_for_config(&config, node_id);
+    let online = hub.is_online(node_id);
+    let (started, warnings) = if online {
+        start_placed_modules_for_node(
+            &hub,
+            ctx.config_state,
+            ctx.discovered_registry,
+            ctx.ui_state,
+            ctx.supervisor,
+            node_id,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let mut response = serde_json::json!({
+        "node_id": node_id,
+        "approved": true,
+        "pending": entry.pending(),
+        "online": online,
+        "fingerprint": entry.fingerprint,
+        "address": entry.address_string(),
+        "placements": placements,
+        "started": started,
+    });
+    if !online && !placements.is_empty() {
+        response["warning"] = serde_json::json!(
+            "node offline; placed modules will start automatically when it reconnects"
+        );
+    } else if !warnings.is_empty() {
+        response["warning"] = serde_json::json!(warnings.join("; "));
+    }
+    QueryOutcome::success(response.to_string().into_bytes())
+}
+
+fn node_deny_query(_ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
+    let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or(serde_json::Value::Null);
+    let node_id = payload
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if node_id.is_empty() {
+        return QueryOutcome::denied("node_deny requires node_id");
+    }
+    let Some(hub) = crate::node_link::global() else {
+        return QueryOutcome::denied("node link unavailable");
+    };
+    match hub.deny_node(node_id) {
+        Ok(removed) => QueryOutcome::success(
+            serde_json::json!({
+                "node_id": node_id,
+                "denied": true,
+                "removed": true,
+                "fingerprint": removed.fingerprint,
+                "address": removed.address_string(),
+            })
+            .to_string()
+            .into_bytes(),
+        ),
+        Err(e) => QueryOutcome::denied(e),
+    }
+}
+
+fn node_place_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
+    let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or(serde_json::Value::Null);
+    let module = payload
+        .get("module_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let node_id = payload
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if module.is_empty() || node_id.is_empty() {
+        return QueryOutcome::denied("node_place requires module_name and node_id");
+    }
+    let module = module.to_string();
+    let node_id = node_id.to_string();
+    crate::config::update_config(ctx.config_state, |config| {
+        config
+            .module_placements
+            .insert(module.clone(), node_id.clone());
+    });
+    let config = get_config(ctx.config_state);
+    let hub = crate::node_link::global();
+    if let Some(hub) = hub.as_ref() {
+        hub.set_placements(config.module_placements.clone());
+    }
+    let mut started = false;
+    let mut op_id: Option<String> = None;
+    let mut warning: Option<String> = None;
+    if let Some(hub) = hub.as_ref()
+        && hub.is_online(&node_id)
+    {
+        match start_remote_module_for_node(
+            hub,
+            ctx.config_state,
+            ctx.discovered_registry,
+            ctx.ui_state,
+            ctx.supervisor,
+            &node_id,
+            &module,
+        ) {
+            Ok(id) => {
+                started = true;
+                if !id.is_empty() {
+                    op_id = Some(id);
+                }
+            }
+            Err(e) => warning = Some(e),
+        }
+    }
+    let placements = node_placements_for_config(&config, &node_id);
+    let mut response = serde_json::json!({
+        "module_name": module,
+        "node_id": node_id,
+        "placements": placements,
+        "started": started,
+        "op_id": op_id,
+    });
+    if let Some(w) = warning {
+        response["warning"] = serde_json::json!(w);
+    }
+    QueryOutcome::success(response.to_string().into_bytes())
+}
+
+fn node_unplace_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
+    let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or(serde_json::Value::Null);
+    let module = payload
+        .get("module_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if module.is_empty() {
+        return QueryOutcome::denied("node_unplace requires module_name");
+    }
+    let module = module.to_string();
+    let mut removed = false;
+    crate::config::update_config(ctx.config_state, |config| {
+        removed = config.module_placements.remove(&module).is_some();
+    });
+    let config = get_config(ctx.config_state);
+    if let Some(hub) = crate::node_link::global() {
+        hub.set_placements(config.module_placements.clone());
+    }
+    QueryOutcome::success(
+        serde_json::json!({
+            "module_name": module,
+            "removed": removed,
+            "placements": config.module_placements,
+        })
+        .to_string()
+        .into_bytes(),
+    )
+}
+
+fn node_set_listen_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
+    let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or(serde_json::Value::Null);
+    let node_id = payload
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if node_id.is_empty() {
+        return QueryOutcome::denied("node_set_listen requires node_id");
+    }
+    let Some(port_num) = payload.get("port").and_then(|v| v.as_u64()) else {
+        return QueryOutcome::denied("node_set_listen requires port");
+    };
+    if port_num > u16::MAX as u64 {
+        return QueryOutcome::denied("node_set_listen port must be 0..=65535");
+    }
+    let port = port_num as u32;
+    let bind_addr = payload
+        .get("bind_addr")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("0.0.0.0")
+        .to_string();
+    let enabled = payload
+        .get("enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let Some(hub) = crate::node_link::global() else {
+        return QueryOutcome::denied("node link unavailable");
+    };
+    if !hub.is_online(node_id) {
+        return QueryOutcome::denied(format!("node {node_id} offline"));
+    }
+    let op_id = uuid::Uuid::now_v7().to_string();
+    let op = crate::cockatiel_protobuf::NodeOperation {
+        op_id: op_id.clone(),
+        kind: crate::cockatiel_protobuf::NodeOpKind::SetListen as i32,
+        instance_id: String::new(),
+        module_name: String::new(),
+        node_id: node_id.to_string(),
+        engine_epoch: hub.engine_epoch(),
+        placement_generation: 0,
+        timeout_secs: 15,
+        params: Some(
+            crate::cockatiel_protobuf::node_operation::Params::SetListen(
+                crate::cockatiel_protobuf::NodeListenParams {
+                    bind_addr: bind_addr.clone(),
+                    port,
+                    enabled,
+                },
+            ),
+        ),
+    };
+    if let Err(e) = hub.send_operation(node_id, op) {
+        return QueryOutcome::denied(e);
+    }
+    log_event_broadcast(
+        ctx.ui_state,
+        format!(
+            "[node] requested listen {}:{} (enabled {enabled}) on node '{node_id}' (op {op_id})",
+            bind_addr, port
+        ),
+    );
+    QueryOutcome::success(
+        serde_json::json!({
+            "node_id": node_id,
+            "op_id": op_id,
+            "pending": true,
+            "bind_addr": bind_addr,
+            "port": port,
+            "enabled": enabled,
+        })
+        .to_string()
+        .into_bytes(),
+    )
+}
+
+fn node_remove_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
+    let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or(serde_json::Value::Null);
+    let node_id = payload
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if node_id.is_empty() {
+        return QueryOutcome::denied("node_remove requires node_id");
+    }
+    let node_id = node_id.to_string();
+    let removed_entry = crate::node_link::global()
+        .and_then(|hub| hub.registry().remove(&node_id));
+    let mut placements_removed = Vec::new();
+    crate::config::update_config(ctx.config_state, |config| {
+        let keys: Vec<String> = config
+            .module_placements
+            .iter()
+            .filter(|(_, n)| n.trim() == node_id)
+            .map(|(m, _)| m.clone())
+            .collect();
+        for key in keys {
+            config.module_placements.remove(&key);
+            placements_removed.push(key);
+        }
+    });
+    placements_removed.sort();
+    let config = get_config(ctx.config_state);
+    if let Some(hub) = crate::node_link::global() {
+        hub.set_placements(config.module_placements.clone());
+    }
+    QueryOutcome::success(
+        serde_json::json!({
+            "node_id": node_id,
+            "removed": removed_entry.is_some(),
+            "placements_removed": placements_removed,
+            "placements": config.module_placements,
+        })
+        .to_string()
+        .into_bytes(),
+    )
 }
 
 /// Build the connection/data-dir environment injected into a module child.
@@ -3595,6 +4259,16 @@ async fn dispatch(
         QueryRoute::PlatformPollStatus => {
             platform_poll_status_read(ctx.platform_polls, sql)
         }
+        QueryRoute::NodeList => node_list_query(ctx),
+        QueryRoute::NodeConnect => node_connect_query(ctx, sql).await,
+        QueryRoute::NodeApprove => {
+            node_approve_query(ctx, sql)
+        }
+        QueryRoute::NodeDeny => node_deny_query(ctx, sql),
+        QueryRoute::NodePlace => node_place_query(ctx, sql),
+        QueryRoute::NodeUnplace => node_unplace_query(ctx, sql),
+        QueryRoute::NodeSetListen => node_set_listen_query(ctx, sql),
+        QueryRoute::NodeRemove => node_remove_query(ctx, sql),
         QueryRoute::ModuleStart => {
             // The control surface asks the engine to launch a module child.
             module_lifecycle(supervisor, config_state, discovered_registry, ui_state, ModuleAction::Start, sql)
@@ -8731,6 +9405,15 @@ mod tests {
         ("module_metrics_report", QueryRoute::ModuleMetricsReport),
         // Predictions read surface.
         ("prediction_get_score", QueryRoute::PredictionGetScore),
+        // Remote-node management (control surface).
+        ("node_list", QueryRoute::NodeList),
+        ("node_connect", QueryRoute::NodeConnect),
+        ("node_approve", QueryRoute::NodeApprove),
+        ("node_deny", QueryRoute::NodeDeny),
+        ("node_place", QueryRoute::NodePlace),
+        ("node_unplace", QueryRoute::NodeUnplace),
+        ("node_set_listen", QueryRoute::NodeSetListen),
+        ("node_remove", QueryRoute::NodeRemove),
         // One-shot timeline aggregates (control surface).
         ("stats", QueryRoute::Stats),
         // Platform poll broker.
@@ -8886,6 +9569,14 @@ mod tests {
             QueryRoute::Stats,
             QueryRoute::Unsupported,
             QueryRoute::PredictionGetScore,
+            QueryRoute::NodeList,
+            QueryRoute::NodeConnect,
+            QueryRoute::NodeApprove,
+            QueryRoute::NodeDeny,
+            QueryRoute::NodePlace,
+            QueryRoute::NodeUnplace,
+            QueryRoute::NodeSetListen,
+            QueryRoute::NodeRemove,
             QueryRoute::PlatformPollCommand,
             QueryRoute::PlatformPollControl,
             QueryRoute::PlatformPollReport,
