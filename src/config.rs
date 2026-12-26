@@ -1627,6 +1627,9 @@ pub fn reset_dev_runtime_state(config_dir: &std::path::Path) {
     let _ = fs::remove_file(runtime_state_path(config_dir, "nodes.json"));
     let _ = fs::remove_file(&aliases_file);
     let _ = fs::remove_dir_all(runtime_state_path(config_dir, "remote_modules"));
+    // Registered-module approvals/aliases are dev-scoped too: a clean --dev run
+    // must not remember modules from the previous one.
+    let _ = fs::remove_file(runtime_state_path(config_dir, "modules.json"));
 }
 
 /// In dev, reset `dev-config.json` from `default-config.json` (copy), or remove
@@ -1689,11 +1692,11 @@ pub fn chmod_owner_only(path: &Path) -> std::io::Result<()> {
 
 pub fn modules_path(config_state: &Arc<Mutex<ConfigState>>) -> PathBuf {
     let state = config_state.lock().unwrap();
-    state
-        .path
-        .parent()
-        .unwrap_or(&PathBuf::from("."))
-        .join("modules.json")
+    let dir = state.path.parent().unwrap_or_else(|| Path::new("."));
+    // Dev mode keeps its own approval registry (`dev-modules.json`) so modules
+    // registered in one dev run (e.g. remote aliases) do not leak into the next
+    // clean `--dev` run or into production.
+    runtime_state_path(dir, "modules.json")
 }
 
 pub fn get_config(state: &Arc<Mutex<ConfigState>>) -> Config {
