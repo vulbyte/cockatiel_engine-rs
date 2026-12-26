@@ -1368,6 +1368,12 @@ async fn execute_build_process(
         error_code: "cancelled".to_string(),
     };
 
+    // Global build chain: only one compile at a time on the node.
+    let chain = core.build_chain_lock();
+    let _chain_guard = chain.lock().await;
+    if is_cancelled(&cancel) {
+        return cancelled_outcome();
+    }
     let _serial_guard = serial.lock().await;
     if is_cancelled(&cancel) {
         return cancelled_outcome();

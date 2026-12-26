@@ -37,6 +37,8 @@ pub struct NodeCore {
     outbound: Arc<Mutex<Option<Outbound>>>,
     log_seqs: Arc<Mutex<HashMap<String, u64>>>,
     build_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    /// Global build chain: only one module build runs at a time on the node.
+    build_chain: Arc<tokio::sync::Mutex<()>>,
     lifecycle_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     active_builds: Arc<Mutex<HashMap<String, u32>>>,
     instance_builds: Arc<Mutex<HashMap<String, InstanceBuild>>>,
@@ -133,6 +135,7 @@ impl NodeCore {
             outbound: Arc::new(Mutex::new(None)),
             log_seqs: Arc::new(Mutex::new(HashMap::new())),
             build_locks: Arc::new(Mutex::new(HashMap::new())),
+            build_chain: Arc::new(tokio::sync::Mutex::new(())),
             lifecycle_locks: Mutex::new(HashMap::new()),
             active_builds: Arc::new(Mutex::new(HashMap::new())),
             instance_builds: Arc::new(Mutex::new(HashMap::new())),
@@ -153,6 +156,11 @@ impl NodeCore {
             seqs: self.log_seqs.clone(),
             instance_id: instance_id.into(),
         }
+    }
+
+    /// Serialize all module builds across the node (one cargo/build at a time).
+    pub fn build_chain_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
+        Arc::clone(&self.build_chain)
     }
 
     pub fn build_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
