@@ -192,6 +192,7 @@ pub fn tick(
             engine_epoch: hub.engine_epoch(),
             placement_generation: inst.placement_generation,
             timeout_secs: STANDBY_OP_TIMEOUT_SECS,
+            source_module_name: String::new(),
             params: Some(OpParams::StandbyRequest(NodeStandbyRequest {
                 idle_secs,
                 queue_cap: 0,

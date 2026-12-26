@@ -919,10 +919,41 @@ async fn handle_set_listen(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOp
     finish_op(core, &op_id);
 }
 
+/// When the engine starts an alias, the alias carries the identity everywhere
+/// while the source manifest name locates the node-local manifest/workspace.
+fn source_name_for_op(op: &NodeOperation, module_name: &str) -> (String, bool) {
+    let source = op.source_module_name.trim();
+    if source.is_empty() {
+        (module_name.to_string(), false)
+    } else {
+        (source.to_string(), true)
+    }
+}
+
+/// Ensure the effective config.json names the alias module (only when the op is
+/// an alias start/restart, so non-alias config payloads stay byte-identical).
+fn rewrite_config_module_name(config_json: &[u8], alias: &str) -> Vec<u8> {
+    if config_json.is_empty() {
+        return Vec::new();
+    }
+    let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(config_json) else {
+        return config_json.to_vec();
+    };
+    let Some(obj) = value.as_object_mut() else {
+        return config_json.to_vec();
+    };
+    obj.insert(
+        "module_name".to_string(),
+        serde_json::Value::String(alias.to_string()),
+    );
+    serde_json::to_vec(&value).unwrap_or_else(|_| config_json.to_vec())
+}
+
 async fn handle_start(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperation) {
     let op_id = op.op_id.clone();
     let instance_id = op.instance_id.trim().to_string();
     let module_name = op.module_name.trim().to_string();
+    let (source_name, is_alias) = source_name_for_op(&op, &module_name);
     if instance_id.is_empty() || module_name.is_empty() {
         reject_op(
             core,
@@ -935,7 +966,7 @@ async fn handle_start(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperati
         return;
     }
 
-    let params = match op.params {
+    let mut params = match op.params {
         Some(OpParams::Start(params)) => params,
         Some(_) => {
             reject_op(
@@ -975,6 +1006,9 @@ async fn handle_start(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperati
         );
         return;
     }
+    if is_alias {
+        params.config_json = rewrite_config_module_name(&params.config_json, &module_name);
+    }
 
     {
         let rt = core.runtime.lock().await;
@@ -996,7 +1030,7 @@ async fn handle_start(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperati
         }
     }
 
-    let Some(module) = resolve_module(&core.config.module_paths, &module_name) else {
+    let Some(module) = resolve_module(&core.config.module_paths, &source_name) else {
         reject_op(
             core,
             outbound,
@@ -1187,6 +1221,7 @@ async fn handle_build(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperati
     let op_id = op.op_id.clone();
     let instance_id = op.instance_id.trim().to_string();
     let module_name = op.module_name.trim().to_string();
+    let (source_name, _is_alias) = source_name_for_op(&op, &module_name);
     if module_name.is_empty() {
         reject_op(
             core,
@@ -1210,7 +1245,7 @@ async fn handle_build(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperati
         return;
     }
 
-    let Some(module) = resolve_module(&core.config.module_paths, &module_name) else {
+    let Some(module) = resolve_module(&core.config.module_paths, &source_name) else {
         reject_op(
             core,
             outbound,
@@ -1479,6 +1514,8 @@ async fn handle_stop(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperatio
 async fn handle_restart(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperation) {
     let op_id = op.op_id.clone();
     let instance_id = op.instance_id.trim().to_string();
+    let op_source_name = op.source_module_name.trim().to_string();
+    let op_module_name = op.module_name.trim().to_string();
     if instance_id.is_empty() {
         reject_op(
             core,
@@ -1551,7 +1588,10 @@ async fn handle_restart(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOpera
                 .and_then(|p| p.last_start.clone()),
         )
     };
-    let params = explicit_start.or(existing_last).unwrap_or_default();
+    let mut params = explicit_start.or(existing_last).unwrap_or_default();
+    if !op_source_name.is_empty() {
+        params.config_json = rewrite_config_module_name(&params.config_json, &module_name);
+    }
     if let Err(e) = validate_config_json(&params.config_json) {
         tracing::warn!(op_id = %op_id, error = %e, "restart rejected: bad config_json");
         reject_op(
@@ -1576,7 +1616,14 @@ async fn handle_restart(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOpera
         );
         return;
     }
-    let Some(module) = resolve_module(&core.config.module_paths, &module_name) else {
+    let source_name = if !op_source_name.is_empty() {
+        op_source_name.clone()
+    } else if !op_module_name.is_empty() {
+        op_module_name.clone()
+    } else {
+        module_name.clone()
+    };
+    let Some(module) = resolve_module(&core.config.module_paths, &source_name) else {
         reject_op(
             core,
             outbound,
@@ -2200,6 +2247,7 @@ mod tests {
             engine_epoch: 1,
             placement_generation: generation,
             timeout_secs: 0,
+            source_module_name: String::new(),
             params: None,
         }
     }
@@ -2861,6 +2909,86 @@ mod tests {
         assert!(h.core.listener.bound().await.is_none());
         assert!(!crate::listener::listen_addr_path(&h.core.config.data_dir).exists());
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn alias_start_uses_source_manifest_but_alias_identity_data_dir_and_args() {
+        let dir = temp_dir("proto-alias");
+        let mut h = harness(&dir);
+        h.core.set_epoch(1);
+        let alias = "stream-rig-tts-rs";
+        write_fake_module(
+            &dir,
+            "tts-rs",
+            "printf '%s\\n' \"$@\" > args.txt; sleep 30",
+        );
+
+        let mut start = op("op-alias", NodeOpKind::Start, "inst-alias", alias, 1);
+        start.source_module_name = "tts-rs".to_string();
+        start.params = Some(OpParams::Start(NodeStartParams {
+            config_json: br#"{"module_name":"tts-rs","keep":true}"#.to_vec(),
+            ..Default::default()
+        }));
+        process_operation(&h.core, &h.outbound, start).await;
+        let (_envs, result) = h.wait_for_result("op-alias").await;
+        assert_eq!(
+            result.outcome,
+            NodeOpOutcome::Succeeded as i32,
+            "reason: {}",
+            result.reason
+        );
+
+        // Source manifest/workspace located by source name; data dir by alias.
+        let alias_config =
+            fs::read_to_string(dir.join("data/modules").join(alias).join("config.json")).unwrap();
+        let alias_config: serde_json::Value = serde_json::from_str(&alias_config).unwrap();
+        assert_eq!(alias_config["module_name"], alias);
+        assert_eq!(alias_config["keep"], true);
+        assert!(!dir.join("data/modules/tts-rs/config.json").exists());
+
+        // Launch args carry --name <alias> (wait for the child script to write).
+        let args_path = dir.join("mods/tts-rs/args.txt");
+        let mut args_raw = String::new();
+        for _ in 0..100 {
+            if let Ok(raw) = fs::read_to_string(&args_path) {
+                args_raw = raw;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(!args_raw.is_empty(), "child did not write args.txt");
+        let args: Vec<&str> = args_raw.lines().collect();
+        let name_pos = args.iter().position(|a| *a == "--name").expect("--name arg");
+        assert_eq!(args[name_pos + 1], alias);
+
+        // Runtime/state identity is the alias.
+        let report = h.core.state_report().await;
+        let inst = report
+            .instances
+            .iter()
+            .find(|i| i.instance_id == "inst-alias")
+            .expect("instance reported");
+        assert_eq!(inst.module_name, alias);
+        {
+            let rt = h.core.runtime.lock().await;
+            let rec = rt.table.get("inst-alias").unwrap();
+            assert_eq!(rec.module_name, alias);
+            assert_eq!(
+                rt.procs.get("inst-alias").unwrap().data_dir,
+                dir.join("data/modules").join(alias)
+            );
+        }
+
+        let mut stop = op("op-alias-stop", NodeOpKind::Stop, "inst-alias", alias, 1);
+        stop.params = Some(OpParams::Stop(NodeStopParams {
+            graceful: true,
+            grace_secs: 1,
+        }));
+        process_operation(&h.core, &h.outbound, stop).await;
+        let (_envs, result) = h.wait_for_result("op-alias-stop").await;
+        assert_eq!(result.outcome, NodeOpOutcome::Succeeded as i32);
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -36,6 +36,8 @@ mod tls;
 
 mod node_link;
 
+mod remote_modules;
+
 #[cfg(feature = "iroh-transport")]
 mod iroh_transport;
 
@@ -2383,7 +2385,7 @@ cockatiel
     let ui_state = Arc::new(Mutex::new(EngineState::new()));
     let modules: Arc<Mutex<HashMap<String, ModuleInfo>>> = Arc::new(Mutex::new(HashMap::new()));
 
-    let search_paths = module_search_paths();
+    let mut search_paths = module_search_paths();
     log_event_broadcast(
         &ui_state,
         format!("Searching for modules in {} paths...", search_paths.len()),
@@ -2469,6 +2471,20 @@ cockatiel
     let auth_store = AuthStore::new(jwt_secret);
     let module_registry = ModuleRegistryPersistence::load(&config_state);
 
+    // Engine-managed remote aliases live next to config.json; include that root
+    // in hot-discovery rescans so their synthetic manifests survive pruning.
+    let remote_config_dir = config_state
+        .lock()
+        .unwrap()
+        .path
+        .parent()
+        .unwrap_or(Path::new("."))
+        .to_path_buf();
+    let remote_modules_root = remote_modules::modules_root(&remote_config_dir);
+    if !search_paths.iter().any(|p| p == &remote_modules_root) {
+        search_paths.push(remote_modules_root);
+    }
+
     // Auto-configure discovered modules: register them in modules.json, wire
     // them into the pipeline ordering, and give each a connection config.json
     // pointing at this engine (only filling missing keys — existing configs and
@@ -2482,6 +2498,15 @@ cockatiel
     }
 
     let discovered_registry = Arc::new(Mutex::new(discovered_registry_inner));
+    let restored_remote = remote_modules::restore_on_startup(
+        &remote_config_dir,
+        &config_state,
+        &discovered_registry,
+        &module_registry,
+    );
+    for alias in &restored_remote {
+        log_event_broadcast(&ui_state, format!("Restored remote module alias: {alias}"));
+    }
 
     // Reap orphaned module children from a previous run before the reconcile
     // loop/autostart can launch a fresh copy: a stale web-chat/web-control can
@@ -3417,7 +3442,7 @@ cockatiel
         let config_state = Arc::clone(&config_state);
         let orchestrator = orchestrator.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+            let mut interval = tokio::time::interval(std::time::Duration::from_secs(1));
             loop {
                 interval.tick().await;
                 // Bypass the size gate: a TUI stage move can rewrite the

@@ -119,3 +119,9 @@ cockatiel_data.db.*
 currency_rates.json
 command_aliases.json
 dev-config.json
+
+# Runtime node registry/epoch/remote-module state (engine-owned, per config dir)
+nodes.json
+node_epoch
+remote_modules.json
+remote_modules/

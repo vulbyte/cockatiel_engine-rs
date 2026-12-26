@@ -1196,6 +1196,13 @@ impl NodeHub {
         nodes.get(node_id).map(|r| r.snapshot())
     }
 
+    /// The last inventory reported by `node_id` (available while the node's hub
+    /// record exists, including after its lease expires / it goes offline).
+    pub fn node_inventory(&self, node_id: &str) -> Option<NodeInventory> {
+        let nodes = self.inner.nodes.lock().unwrap();
+        nodes.get(node_id).and_then(|r| r.inventory.clone())
+    }
+
     pub fn list_nodes(&self) -> Vec<NodeSnapshot> {
         let nodes = self.inner.nodes.lock().unwrap();
         let mut out: Vec<NodeSnapshot> = nodes.values().map(|r| r.snapshot()).collect();

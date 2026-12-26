@@ -215,6 +215,7 @@ async fn iroh_tunnel_carries_register_heartbeat_and_operation() {
             engine_epoch: 17,
             placement_generation: 1,
             timeout_secs: 60,
+            source_module_name: String::new(),
             params: Some(Params::Start(NodeStartParams {
                 config_revision: "r1".to_string(),
                 config_json: b"{\"ip\":\"127.0.0.1\"}".to_vec(),

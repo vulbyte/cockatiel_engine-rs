@@ -572,6 +572,22 @@ impl ModuleRegistry {
         delta
     }
 
+    /// Insert a synthetic/discovered module directly (used for engine-managed
+    /// remote aliases whose manifest lives under `<config_dir>/remote_modules`).
+    /// Keeping it in the map here means discovery rescans merge it normally when
+    /// the remote-modules root is on the search path.
+    pub fn insert_discovered(&mut self, manifest: ModuleManifest, directory: PathBuf) {
+        let name = manifest.name.clone();
+        self.modules.insert(
+            name,
+            DiscoveredModule {
+                manifest,
+                directory,
+                git_revision: None,
+            },
+        );
+    }
+
     pub fn get(&self, name: &str) -> Option<&DiscoveredModule> {
         self.modules.get(name)
     }

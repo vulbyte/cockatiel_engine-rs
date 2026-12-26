@@ -242,6 +242,7 @@ async fn send_operation_offline_errors_and_tracks_ack_progress_result_idempotent
         engine_epoch: 0,
         placement_generation: 1,
         timeout_secs: 60,
+        source_module_name: String::new(),
         params: Some(Params::Start(NodeStartParams::default())),
     };
     let err = hub.send_operation("node-1", op.clone()).unwrap_err();
@@ -373,6 +374,7 @@ fn standby_state_is_not_active_and_standby_decision_completes_pending_op() {
             engine_epoch: 1,
             placement_generation: 1,
             timeout_secs: 30,
+            source_module_name: String::new(),
             params: Some(Params::StandbyRequest(NodeStandbyRequest {
                 idle_secs: 10,
                 queue_cap: 0,
@@ -577,6 +579,7 @@ async fn wss_listener_register_auth_failure_heartbeat_and_operation_delivery() {
             engine_epoch: 9,
             placement_generation: 1,
             timeout_secs: 60,
+            source_module_name: String::new(),
             params: Some(Params::Start(NodeStartParams {
                 config_revision: "r1".to_string(),
                 config_json: b"{\"ip\":\"127.0.0.1\"}".to_vec(),
@@ -956,6 +959,7 @@ async fn set_listen_operation_is_sent_and_result_detail_updates_registry_address
             engine_epoch: 6,
             placement_generation: 0,
             timeout_secs: 15,
+            source_module_name: String::new(),
             params: Some(Params::SetListen(
                 crate::cockatiel_protobuf::NodeListenParams {
                     bind_addr: "0.0.0.0".to_string(),
@@ -1151,4 +1155,401 @@ async fn dial_node_rejects_changed_certificate_for_already_trusted_node() {
     assert!(ack.reason.contains("fingerprint mismatch"), "reason: {}", ack.reason);
     let _ = mock_b.close_tx.send(());
     let _ = tokio::time::timeout(Duration::from_secs(2), mock_b.task).await;
+}
+
+// ── Remote alias / node inventory tests ──────────────────────────────────
+
+fn inventory_module(name: &str, capabilities: &str, manifest: serde_json::Value) -> crate::cockatiel_protobuf::NodeModuleInventory {
+    crate::cockatiel_protobuf::NodeModuleInventory {
+        module_name: name.to_string(),
+        description: format!("{name} module"),
+        version: "1.2.3".to_string(),
+        capabilities: capabilities.to_string(),
+        manifest_json: manifest.to_string(),
+        artifact_hash: "sha256:abc".to_string(),
+        has_binary: true,
+    }
+}
+
+fn tts_inventory_module() -> crate::cockatiel_protobuf::NodeModuleInventory {
+    inventory_module(
+        "tts-rs",
+        "inprocess",
+        serde_json::json!({
+            "name": "tts-rs",
+            "description": "TTS module",
+            "version": "1.2.3",
+            "capabilities": "inprocess",
+            "kind": "module",
+            "launch_command": "cargo",
+            "command_flags": ["run", "--release"],
+            "binary": {"linux": {"x86_64": "target/release/tts-rs"}},
+            "autostart": true,
+            "permissions": ["adapter:send"]
+        }),
+    )
+}
+
+fn report_inventory(
+    hub: &NodeHub,
+    node_id: &str,
+    session: u64,
+    epoch: u64,
+    modules: Vec<crate::cockatiel_protobuf::NodeModuleInventory>,
+) {
+    hub.handle_envelope(
+        node_id,
+        session,
+        NodeEnvelope {
+            version: NODE_PROTOCOL_VERSION,
+            engine_epoch: epoch,
+            node_id: node_id.to_string(),
+            correlation_id: String::new(),
+            seq: 1,
+            payload: Some(Payload::Inventory(
+                crate::cockatiel_protobuf::NodeInventory {
+                    modules,
+                    cpu_cores: 4,
+                    ram_bytes: 8 * 1024 * 1024 * 1024,
+                    labels: Vec::new(),
+                },
+            )),
+        },
+    )
+    .expect("inventory accepted");
+}
+
+fn temp_alias_state() -> (
+    std::path::PathBuf,
+    Arc<std::sync::Mutex<crate::config::ConfigState>>,
+    crate::module_registry::ModuleRegistryPersistence,
+) {
+    let dir = std::env::temp_dir().join(format!("cockatiel-alias-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let content = r#"{
+        "timeline_database_location": "./test.db",
+        "timeline_database_backup_location": "./test-backup.db",
+        "port": 9734
+    }"#;
+    let config_path = dir.join("config.json");
+    std::fs::write(&config_path, content).unwrap();
+    let config: crate::config::Config = serde_json::from_str(content).unwrap();
+    let config_state = Arc::new(std::sync::Mutex::new(crate::config::ConfigState {
+        path: config_path,
+        last_size: content.len() as u32,
+        last_modified: None,
+        config,
+        pin: 0,
+        jwt_secret: "test-secret".to_string(),
+    }));
+    let module_registry = crate::module_registry::ModuleRegistryPersistence::load(&config_state);
+    (dir, config_state, module_registry)
+}
+
+#[test]
+fn node_add_modules_creates_alias_manifest_config_registry_and_start_op() {
+    let (dir, config_state, module_registry) = temp_alias_state();
+    let hub = silent_hub(2, 30, HashMap::new());
+    let (ack, mut rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted, "reason: {}", ack.reason);
+    hub.registry().set_name("node-1", "stream-rig");
+    report_inventory(&hub, "node-1", 1, 2, vec![tts_inventory_module()]);
+    let discovered = Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let ui_state = Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    let supervisor: crate::SharedSupervisor =
+        Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+
+    let outcome = crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+        None,
+        &["tts-rs".to_string()],
+        true,
+    )
+    .expect("add modules succeeds");
+    assert_eq!(outcome.system_name, "stream-rig");
+    assert_eq!(outcome.added, vec!["stream-rig-tts-rs".to_string()]);
+    assert_eq!(outcome.started, vec!["stream-rig-tts-rs".to_string()]);
+    assert!(outcome.skipped.is_empty(), "skipped: {:?}", outcome.skipped);
+    assert!(outcome.warnings.is_empty(), "warnings: {:?}", outcome.warnings);
+
+    let alias = "stream-rig-tts-rs";
+    // Synthetic manifest on disk.
+    let manifest_path = dir
+        .join(crate::remote_modules::REMOTE_MODULES_DIR)
+        .join(alias)
+        .join("cockatiel_module_info.json");
+    let manifest: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+    assert_eq!(manifest["name"], alias);
+    assert_eq!(manifest["kind"], "module");
+    assert_eq!(manifest["capabilities"], "inprocess");
+    assert_eq!(manifest["launch_command"], "");
+    assert!(manifest["binary"].is_null());
+    assert_eq!(manifest["permissions"], serde_json::json!(["adapter:send"]));
+
+    // Discovered first-class module + auto-approved in modules.json.
+    assert!(discovered.lock().unwrap().get(alias).is_some());
+    let reg_entry = module_registry.find(alias).expect("modules.json entry");
+    assert!(reg_entry.auto_auth);
+    assert_eq!(reg_entry.position, "inprocess");
+    assert_eq!(reg_entry.priority, 100);
+
+    // Config placement, pipeline list and profile membership.
+    let cfg = crate::config::get_config(&config_state);
+    assert_eq!(cfg.module_placements.get(alias).map(String::as_str), Some("node-1"));
+    assert!(cfg.inprocess_modules.iter().any(|m| m.name == alias && m.priority == 100));
+    assert!(cfg.profiles.not_live.modules.iter().any(|m| m == alias));
+    assert!(cfg.profiles.currently_live.modules.iter().any(|m| m == alias));
+
+    // remote_modules.json persisted owner-only and maps alias -> source.
+    let mapping_path = dir.join(crate::remote_modules::REMOTE_MODULES_FILE);
+    let mapping: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&mapping_path).unwrap()).unwrap();
+    assert_eq!(mapping[alias]["node_id"], "node-1");
+    assert_eq!(mapping[alias]["source_module_name"], "tts-rs");
+    assert_eq!(mapping[alias]["system_name"], "stream-rig");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&mapping_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "remote_modules.json must be owner-only");
+    }
+
+    // START operation carries alias identity + original source manifest name.
+    let sent = rx.try_recv().expect("START operation sent");
+    let Some(Payload::Operation(op)) = sent.payload else {
+        panic!("expected operation envelope");
+    };
+    assert_eq!(op.kind, NodeOpKind::Start as i32);
+    assert_eq!(op.module_name, alias);
+    assert_eq!(op.source_module_name, "tts-rs");
+    assert!(supervisor.lock().unwrap().is_manual_running(alias));
+
+    // Simulated restart: remove the synthetic manifest dir, then restore from
+    // remote_modules.json into a fresh discovered registry.
+    std::fs::remove_dir_all(dir.join(crate::remote_modules::REMOTE_MODULES_DIR).join(alias)).unwrap();
+    let fresh_discovered = Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let fresh_persist = crate::module_registry::ModuleRegistryPersistence::load(&config_state);
+    let restored = crate::remote_modules::restore_on_startup(
+        &dir,
+        &config_state,
+        &fresh_discovered,
+        &fresh_persist,
+    );
+    assert_eq!(restored, vec![alias.to_string()]);
+    assert!(manifest_path.is_file(), "manifest restored");
+    assert!(fresh_discovered.lock().unwrap().get(alias).is_some());
+    assert!(fresh_persist.find(alias).map(|m| m.auto_auth).unwrap_or(false));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn node_add_modules_sanitizes_system_name_and_dedups_aliases() {
+    let (dir, config_state, module_registry) = temp_alias_state();
+    let hub = silent_hub(2, 30, HashMap::new());
+    let (ack, _rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted);
+    report_inventory(&hub, "node-1", 1, 2, vec![tts_inventory_module()]);
+    let discovered = Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let ui_state = Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    let supervisor: crate::SharedSupervisor =
+        Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+
+    let first = crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+        Some("  Stream Rig / 01  "),
+        &["tts-rs".to_string()],
+        false,
+    )
+    .unwrap();
+    assert_eq!(first.system_name, "stream-rig-01");
+    assert_eq!(first.added, vec!["stream-rig-01-tts-rs".to_string()]);
+    assert!(first.started.is_empty());
+
+    let second = crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+        Some("  Stream Rig / 01  "),
+        &[
+            "tts-rs".to_string(),
+            "../escape".to_string(),
+            "missing-module".to_string(),
+        ],
+        false,
+    )
+    .unwrap();
+    assert!(second.added.is_empty());
+    assert!(second.skipped.iter().any(|s| s.contains("alias already exists")));
+    assert!(second.skipped.iter().any(|s| s.contains("invalid source")));
+    assert!(second.skipped.iter().any(|s| s.contains("not in node inventory")));
+
+    // A system name that sanitizes to nothing is rejected.
+    let err = crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+        Some("../.."),
+        &["tts-rs".to_string()],
+        false,
+    )
+    .err()
+    .expect("invalid system name rejected");
+    assert!(err.contains("invalid system_name"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn node_add_modules_offline_persists_alias_and_warns_start_skipped() {
+    let (dir, config_state, module_registry) = temp_alias_state();
+    let hub = silent_hub(2, 30, HashMap::new());
+    let (ack, _rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted);
+    hub.registry().set_name("node-1", "rig");
+    report_inventory(&hub, "node-1", 1, 2, vec![tts_inventory_module()]);
+    // Expire the lease while keeping the hub record (and cached inventory).
+    hub.expire_leases(crate::node_link::now_ms() + 60_000);
+    assert!(!hub.is_online("node-1"));
+    let discovered = Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let ui_state = Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    let supervisor: crate::SharedSupervisor =
+        Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+
+    let outcome = crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+        None,
+        &["tts-rs".to_string()],
+        true,
+    )
+    .unwrap();
+    assert_eq!(outcome.added, vec!["rig-tts-rs".to_string()]);
+    assert!(outcome.started.is_empty());
+    assert!(outcome.warnings.iter().any(|w| w.contains("offline")));
+    assert!(crate::config::get_config(&config_state)
+        .module_placements
+        .contains_key("rig-tts-rs"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn node_connect_response_and_node_list_expose_node_inventory() {
+    let hub = silent_hub(2, 30, HashMap::new());
+    let (ack, _rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted);
+    hub.registry().set_name("node-1", "stream-rig");
+    report_inventory(&hub, "node-1", 1, 2, vec![tts_inventory_module()]);
+
+    let connect = crate::queries::node_connect_response_json(
+        &hub,
+        "node-1",
+        "127.0.0.1:9735",
+        "fp",
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    );
+    assert_eq!(connect["node_id"], "node-1");
+    assert_eq!(connect["name"], "stream-rig");
+    assert_eq!(connect["online"], true);
+    assert_eq!(connect["modules"][0]["name"], "tts-rs");
+    assert_eq!(connect["modules"][0]["module_name"], "tts-rs");
+    assert_eq!(connect["modules"][0]["version"], "1.2.3");
+    assert_eq!(connect["modules"][0]["capabilities"], "inprocess");
+    assert_eq!(connect["modules"][0]["has_binary"], true);
+
+    let config: crate::config::Config = serde_json::from_str(
+        r#"{
+            "timeline_database_location": "./test.db",
+            "timeline_database_backup_location": "./test-backup.db",
+            "port": 9734
+        }"#,
+    )
+    .unwrap();
+    let list = crate::queries::node_list_json(&hub, &config);
+    let node = &list["nodes"][0];
+    assert_eq!(node["modules"][0]["name"], "tts-rs");
+    assert_eq!(node["available_modules"][0]["module_name"], "tts-rs");
+    assert_eq!(node["available_modules"][0]["has_binary"], true);
+}
+
+#[test]
+fn cleanup_remote_alias_removes_mapping_manifest_discovered_and_config_lists() {
+    let (dir, config_state, module_registry) = temp_alias_state();
+    let hub = silent_hub(2, 30, HashMap::new());
+    let (ack, _rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted);
+    report_inventory(&hub, "node-1", 1, 2, vec![tts_inventory_module()]);
+    let discovered = Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let ui_state = Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    let supervisor: crate::SharedSupervisor =
+        Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+    crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+        Some("rig"),
+        &["tts-rs".to_string()],
+        false,
+    )
+    .unwrap();
+    let alias = "rig-tts-rs";
+    let removed = crate::queries::cleanup_remote_alias(
+        &dir,
+        alias,
+        &config_state,
+        &discovered,
+        &module_registry,
+    );
+    assert!(removed.is_some());
+    assert!(discovered.lock().unwrap().get(alias).is_none());
+    assert!(module_registry.find(alias).is_none());
+    assert!(!dir.join(crate::remote_modules::REMOTE_MODULES_DIR).join(alias).exists());
+    let cfg = crate::config::get_config(&config_state);
+    assert!(!cfg.module_placements.contains_key(alias));
+    assert!(!cfg.inprocess_modules.iter().any(|m| m.name == alias));
+    assert!(!cfg.profiles.not_live.modules.iter().any(|m| m == alias));
+    assert!(!cfg.profiles.currently_live.modules.iter().any(|m| m == alias));
+    let _ = std::fs::remove_dir_all(&dir);
 }

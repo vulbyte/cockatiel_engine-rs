@@ -498,6 +498,9 @@ pub(crate) enum QueryRoute {
     NodeList,
     /// Dial + auto-trust a remote node (`node_connect`). Control surface only.
     NodeConnect,
+    /// Add selected modules from a node's inventory as local aliases
+    /// (`node_add_modules`). Control surface only.
+    NodeAddModules,
     /// Approve a pending node (`node_approve`). Control surface only.
     NodeApprove,
     /// Deny/remove a pending node (`node_deny`). Control surface only.
@@ -756,6 +759,7 @@ pub(crate) fn classify_query(query_id: &str) -> QueryRoute {
         "platform_poll_status" => QueryRoute::PlatformPollStatus,
         "node_list" => QueryRoute::NodeList,
         "node_connect" => QueryRoute::NodeConnect,
+        "node_add_modules" => QueryRoute::NodeAddModules,
         "node_approve" => QueryRoute::NodeApprove,
         "node_deny" => QueryRoute::NodeDeny,
         "node_place" => QueryRoute::NodePlace,
@@ -969,6 +973,7 @@ pub(crate) fn caller_gate(
         }
         QueryRoute::NodeList
         | QueryRoute::NodeConnect
+        | QueryRoute::NodeAddModules
         | QueryRoute::NodeApprove
         | QueryRoute::NodeDeny
         | QueryRoute::NodePlace
@@ -1780,6 +1785,15 @@ fn remote_send_start(
     let placement = hub.placement_instance_for_start(node_id, name);
     let params =
         remote_start_params(config_state, discovered_registry, hub, node_id, name, &placement);
+    let config_dir = config_state
+        .lock()
+        .unwrap()
+        .path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .to_path_buf();
+    let source_module_name =
+        crate::remote_modules::source_for_alias(&config_dir, name).unwrap_or_default();
     let op_id = uuid::Uuid::now_v7().to_string();
     let kind = if restart {
         crate::cockatiel_protobuf::NodeOpKind::Restart
@@ -1795,6 +1809,7 @@ fn remote_send_start(
         engine_epoch: hub.engine_epoch(),
         placement_generation: placement.generation,
         timeout_secs: 60,
+        source_module_name: source_module_name.clone(),
         params: Some(
             crate::cockatiel_protobuf::node_operation::Params::Start(params),
         ),
@@ -1839,6 +1854,7 @@ fn remote_send_stop(
         engine_epoch: hub.engine_epoch(),
         placement_generation: placement.generation,
         timeout_secs: 10,
+        source_module_name: String::new(),
         params: Some(
             crate::cockatiel_protobuf::node_operation::Params::Stop(
                 crate::cockatiel_protobuf::NodeStopParams {
@@ -1878,6 +1894,36 @@ fn node_instance_json(inst: &crate::cockatiel_protobuf::NodeInstance) -> serde_j
         "pss_bytes": inst.pss_bytes,
         "placement_generation": inst.placement_generation,
     })
+}
+
+fn node_inventory_module_json(
+    m: &crate::cockatiel_protobuf::NodeModuleInventory,
+) -> serde_json::Value {
+    serde_json::json!({
+        "name": m.module_name,
+        "module_name": m.module_name,
+        "description": m.description,
+        "version": m.version,
+        "capabilities": m.capabilities,
+        "manifest_json": m.manifest_json,
+        "artifact_hash": m.artifact_hash,
+        "has_binary": m.has_binary,
+    })
+}
+
+fn node_inventory_modules_json(
+    inventory: Option<&crate::cockatiel_protobuf::NodeInventory>,
+) -> Vec<serde_json::Value> {
+    let mut out: Vec<serde_json::Value> = inventory
+        .map(|inv| inv.modules.iter().map(node_inventory_module_json).collect())
+        .unwrap_or_default();
+    out.sort_by(|a, b| {
+        a.get("module_name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .cmp(b.get("module_name").and_then(|v| v.as_str()).unwrap_or(""))
+    });
+    out
 }
 
 fn node_placements_for_config(config: &Config, node_id: &str) -> Vec<String> {
@@ -1947,9 +1993,14 @@ pub(crate) fn node_list_json(
                 .cmp(b.get("instance_id").and_then(|v| v.as_str()).unwrap_or(""))
         });
         let placements = node_placements_for_config(config, &entry.node_id);
+        let modules = node_inventory_modules_json(
+            snap.as_ref().and_then(|s| s.inventory.as_ref()),
+        );
         let mut obj = node_registry_json(&entry, online);
         obj["instances"] = serde_json::json!(instances);
         obj["placements"] = serde_json::json!(placements);
+        obj["modules"] = serde_json::json!(modules);
+        obj["available_modules"] = serde_json::json!(modules);
         if entry.pending() {
             let mut p = node_registry_json(&entry, false);
             p["requested_at_ms"] = serde_json::json!(entry.pending_since_ms);
@@ -1975,6 +2026,7 @@ pub(crate) fn node_list_json(
                 .cmp(b.get("instance_id").and_then(|v| v.as_str()).unwrap_or(""))
         });
         let placements = node_placements_for_config(config, &snap.node_id);
+        let modules = node_inventory_modules_json(snap.inventory.as_ref());
         let name = snap
             .identity
             .as_ref()
@@ -1991,6 +2043,8 @@ pub(crate) fn node_list_json(
             "fingerprint": "",
             "instances": instances,
             "placements": placements,
+            "modules": modules,
+            "available_modules": modules,
         }));
     }
     nodes.sort_by(|a, b| {
@@ -2084,6 +2138,360 @@ pub(crate) fn start_placed_modules_for_node(
     (started, warnings)
 }
 
+fn node_config_dir(config_state: &Arc<Mutex<ConfigState>>) -> std::path::PathBuf {
+    config_state
+        .lock()
+        .unwrap()
+        .path
+        .parent()
+        .unwrap_or(std::path::Path::new("."))
+        .to_path_buf()
+}
+
+fn registered_node_name(hub: &crate::node_link::NodeHub, node_id: &str) -> String {
+    hub.registry()
+        .get(node_id)
+        .map(|e| e.name.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            hub.node_snapshot(node_id)
+                .and_then(|s| s.identity.map(|i| i.name.trim().to_string()))
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default()
+}
+
+fn profile_list_contains(list: &[String], name: &str) -> bool {
+    list.iter().any(|m| m == name)
+}
+
+fn add_profile_member(list: &mut Vec<String>, name: &str) {
+    if !profile_list_contains(list, name) {
+        list.push(name.to_string());
+        list.sort();
+        list.dedup();
+    }
+}
+
+/// Add a remote alias to the config placement map, the capability-appropriate
+/// pipeline list (priority 100 when new), and the reserved profiles so profile
+/// reconcile can start/stop it like a local module.
+fn place_remote_alias_in_config(
+    config_state: &Arc<Mutex<ConfigState>>,
+    alias: &str,
+    node_id: &str,
+    stage: &str,
+    live_only: bool,
+) {
+    let alias = alias.to_string();
+    let node_id = node_id.to_string();
+    let stage = stage.to_string();
+    crate::config::update_config(config_state, |cfg| {
+        cfg.module_placements.insert(alias.clone(), node_id);
+        let already_placed = [
+            &cfg.inputs,
+            &cfg.preprocess_modules,
+            &cfg.inprocess_modules,
+            &cfg.postprocess_modules,
+        ]
+        .iter()
+        .any(|list| list.iter().any(|e| e.name == alias));
+        if !already_placed {
+            let list = match stage.as_str() {
+                "input" => &mut cfg.inputs,
+                "preprocess" => &mut cfg.preprocess_modules,
+                "inprocess" => &mut cfg.inprocess_modules,
+                "postprocess" => &mut cfg.postprocess_modules,
+                _ => &mut cfg.preprocess_modules,
+            };
+            list.push(crate::ModuleEntry {
+                name: alias.clone(),
+                priority: 100,
+            });
+            list.sort_by_key(|e| e.priority);
+        }
+        if !live_only {
+            add_profile_member(&mut cfg.profiles.not_live.modules, &alias);
+        }
+        add_profile_member(&mut cfg.profiles.currently_live.modules, &alias);
+    });
+}
+
+/// Remove a remote alias's mapping, synthetic manifest, discovered entry,
+/// modules.json approval, placement, pipeline ordering and profile membership.
+/// Returns the removed mapping when the name was a remote alias.
+pub(crate) fn cleanup_remote_alias(
+    config_dir: &std::path::Path,
+    alias: &str,
+    config_state: &Arc<Mutex<ConfigState>>,
+    discovered_registry: &Arc<Mutex<ModuleRegistry>>,
+    module_registry: &ModuleRegistryPersistence,
+) -> Option<crate::remote_modules::RemoteModuleRecord> {
+    let removed = crate::remote_modules::remove_alias(config_dir, alias);
+    if removed.is_some() {
+        if let Ok(mut reg) = discovered_registry.lock() {
+            reg.remove(alias);
+        }
+        module_registry.remove(alias);
+        let alias_owned = alias.to_string();
+        crate::config::update_config(config_state, |cfg| {
+            cfg.module_placements.remove(&alias_owned);
+            for list in [
+                &mut cfg.inputs,
+                &mut cfg.preprocess_modules,
+                &mut cfg.inprocess_modules,
+                &mut cfg.postprocess_modules,
+            ] {
+                list.retain(|e| e.name != alias_owned);
+            }
+            cfg.profiles
+                .not_live
+                .modules
+                .retain(|m| m != &alias_owned);
+            cfg.profiles
+                .currently_live
+                .modules
+                .retain(|m| m != &alias_owned);
+            for def in cfg.profiles.custom.values_mut() {
+                def.modules.retain(|m| m != &alias_owned);
+            }
+        });
+    }
+    removed
+}
+
+pub(crate) struct NodeModuleAddOutcome {
+    pub(crate) system_name: String,
+    pub(crate) added: Vec<String>,
+    pub(crate) skipped: Vec<String>,
+    pub(crate) placements: Vec<String>,
+    pub(crate) started: Vec<String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_node_modules(
+    hub: &crate::node_link::NodeHub,
+    config_state: &Arc<Mutex<ConfigState>>,
+    module_registry: &ModuleRegistryPersistence,
+    discovered_registry: &Arc<Mutex<ModuleRegistry>>,
+    ui_state: &Arc<Mutex<EngineState>>,
+    supervisor: &crate::SharedSupervisor,
+    node_id: &str,
+    system_name_override: Option<&str>,
+    modules: &[String],
+    start: bool,
+) -> Result<NodeModuleAddOutcome, String> {
+    if hub.registry().get(node_id).is_none() && hub.node_snapshot(node_id).is_none() {
+        return Err(format!("unknown node: {node_id}"));
+    }
+    let raw_system_name = system_name_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| registered_node_name(hub, node_id));
+    if raw_system_name.trim().is_empty() {
+        return Err("node_add_modules requires system_name (node has no registered name)".to_string());
+    }
+    let system_name = crate::remote_modules::sanitize_system_name(&raw_system_name);
+    if system_name.is_empty() {
+        return Err(format!("invalid system_name '{raw_system_name}'"));
+    }
+    let inventory = hub
+        .node_inventory(node_id)
+        .ok_or_else(|| format!("node {node_id} has no reported module inventory"))?;
+    let config_dir = node_config_dir(config_state);
+    let mut remote_map = crate::remote_modules::load(&config_dir);
+
+    let offline = !hub.is_online(node_id);
+    let mut offline_warned = false;
+    let mut added = Vec::new();
+    let mut skipped = Vec::new();
+    let mut started = Vec::new();
+    let mut warnings = Vec::new();
+    let mut seen_sources = std::collections::HashSet::new();
+
+    for raw in modules {
+        let source = raw.trim();
+        if source.is_empty() {
+            skipped.push("empty source module name".to_string());
+            continue;
+        }
+        if !crate::remote_modules::valid_source_name(source) {
+            skipped.push(format!("{source}: invalid source module name"));
+            continue;
+        }
+        if !seen_sources.insert(source.to_string()) {
+            skipped.push(format!("{source}: duplicate source module"));
+            continue;
+        }
+        let Some(inv_module) = inventory
+            .modules
+            .iter()
+            .find(|m| m.module_name == source)
+        else {
+            skipped.push(format!("{source}: not in node inventory"));
+            continue;
+        };
+        let alias = crate::remote_modules::alias_for(&system_name, source);
+        if !crate::remote_modules::valid_alias_name(&alias) {
+            skipped.push(format!("{source}: invalid alias '{alias}'"));
+            continue;
+        }
+        let alias_exists = remote_map.contains_key(&alias)
+            || discovered_registry
+                .lock()
+                .unwrap()
+                .get(&alias)
+                .is_some()
+            || get_config(config_state)
+                .module_placements
+                .contains_key(&alias);
+        if alias_exists {
+            skipped.push(format!("{alias}: alias already exists"));
+            continue;
+        }
+        let manifest_json = crate::remote_modules::synthetic_manifest_json(
+            &alias,
+            &inv_module.module_name,
+            &inv_module.description,
+            &inv_module.version,
+            &inv_module.capabilities,
+            &inv_module.manifest_json,
+        );
+        let manifest: crate::module_manager::ModuleManifest =
+            match serde_json::from_value(manifest_json.clone()) {
+                Ok(m) => m,
+                Err(e) => {
+                    skipped.push(format!("{alias}: invalid source manifest: {e}"));
+                    continue;
+                }
+            };
+        let dir = match crate::remote_modules::write_alias_manifest(&config_dir, &alias, &manifest_json)
+        {
+            Ok(dir) => dir,
+            Err(e) => {
+                skipped.push(format!("{alias}: {e}"));
+                continue;
+            }
+        };
+        let record = crate::remote_modules::RemoteModuleRecord {
+            node_id: node_id.to_string(),
+            source_module_name: source.to_string(),
+            system_name: system_name.clone(),
+            autostart: manifest.autostart,
+            manifest: manifest_json,
+        };
+        if let Err(e) = crate::remote_modules::put_record(&config_dir, &alias, record.clone()) {
+            let _ = std::fs::remove_dir_all(&dir);
+            skipped.push(format!("{alias}: persist remote mapping failed: {e}"));
+            continue;
+        }
+        remote_map.insert(alias.clone(), record);
+        let capabilities = manifest.capabilities.clone();
+        let live_only = manifest.live_only;
+        let stage = crate::remote_modules::stage_for_capabilities(&capabilities).to_string();
+        discovered_registry
+            .lock()
+            .unwrap()
+            .insert_discovered(manifest, dir);
+        module_registry.register(crate::module_registry::RegisteredModule {
+            name: alias.clone(),
+            instance_uuid7: uuid::Uuid::now_v7().to_string(),
+            position: stage.clone(),
+            priority: 100,
+            auto_auth: true,
+            auth_token: String::new(),
+        });
+        place_remote_alias_in_config(config_state, &alias, node_id, &stage, live_only);
+        added.push(alias.clone());
+
+        if start {
+            if offline {
+                if !offline_warned {
+                    warnings.push(format!(
+                        "node {node_id} offline; aliases persisted but start skipped"
+                    ));
+                    offline_warned = true;
+                }
+            } else {
+                match start_remote_module_for_node(
+                    hub,
+                    config_state,
+                    discovered_registry,
+                    ui_state,
+                    supervisor,
+                    node_id,
+                    &alias,
+                ) {
+                    Ok(_) => started.push(alias.clone()),
+                    Err(e) => warnings.push(format!("{alias}: {e}")),
+                }
+            }
+        }
+    }
+
+    let config = get_config(config_state);
+    let placements = node_placements_for_config(&config, node_id);
+    Ok(NodeModuleAddOutcome {
+        system_name,
+        added,
+        skipped,
+        placements,
+        started,
+        warnings,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn node_connect_response_json(
+    hub: &crate::node_link::NodeHub,
+    node_id: &str,
+    address: &str,
+    fingerprint: &str,
+    placements: Vec<String>,
+    added: Vec<String>,
+    skipped: Vec<String>,
+    started: Vec<String>,
+    warnings: Vec<String>,
+) -> serde_json::Value {
+    let modules = node_inventory_modules_json(hub.node_inventory(node_id).as_ref());
+    let mut response = serde_json::json!({
+        "node_id": node_id,
+        "accepted": true,
+        "online": true,
+        "address": address,
+        "name": registered_node_name(hub, node_id),
+        "fingerprint": fingerprint,
+        "modules": modules,
+        "placements": placements,
+        "added": added,
+        "skipped": skipped,
+        "started": started,
+    });
+    if !warnings.is_empty() {
+        response["warning"] = serde_json::json!(warnings.join("; "));
+    }
+    response
+}
+
+async fn wait_for_node_inventory(
+    hub: &crate::node_link::NodeHub,
+    node_id: &str,
+    timeout: Duration,
+) -> Option<crate::cockatiel_protobuf::NodeInventory> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(inv) = hub.node_inventory(node_id) {
+            return Some(inv);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+}
+
 async fn node_connect_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
     let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or(serde_json::Value::Null);
     let host = payload
@@ -2132,57 +2540,115 @@ async fn node_connect_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
     if let Some(name) = name.as_deref() {
         hub.registry().set_name(&dialed.node_id, name);
     }
+    // A freshly registered node sends its inventory immediately; wait briefly so
+    // connect returns the reported module list and alias-add can validate it.
+    let _ = wait_for_node_inventory(&hub, &dialed.node_id, Duration::from_millis(1500)).await;
+    let mut added = Vec::new();
+    let mut skipped = Vec::new();
+    let mut started = Vec::new();
+    let mut warnings = Vec::new();
     if !modules.is_empty() {
-        let node_id = dialed.node_id.clone();
-        crate::config::update_config(ctx.config_state, |config| {
-            for module in &modules {
-                config
-                    .module_placements
-                    .insert(module.clone(), node_id.clone());
+        match add_node_modules(
+            &hub,
+            ctx.config_state,
+            ctx.module_registry,
+            ctx.discovered_registry,
+            ctx.ui_state,
+            ctx.supervisor,
+            &dialed.node_id,
+            None,
+            &modules,
+            start,
+        ) {
+            Ok(outcome) => {
+                added = outcome.added;
+                skipped = outcome.skipped;
+                started = outcome.started;
+                warnings.extend(outcome.warnings);
             }
-        });
-        let config = get_config(ctx.config_state);
-        hub.set_placements(config.module_placements.clone());
+            Err(e) => warnings.push(e),
+        }
     }
     let config = get_config(ctx.config_state);
     let placements = node_placements_for_config(&config, &dialed.node_id);
-    let mut started = Vec::new();
-    let mut warnings = Vec::new();
-    if start {
-        let mut to_start = modules.clone();
-        for module in &placements {
-            if !to_start.iter().any(|m| m == module) {
-                to_start.push(module.clone());
-            }
-        }
-        for module in &to_start {
-            match start_remote_module_for_node(
-                &hub,
-                ctx.config_state,
-                ctx.discovered_registry,
-                ctx.ui_state,
-                ctx.supervisor,
-                &dialed.node_id,
-                module,
-            ) {
-                Ok(_) => started.push(module.clone()),
-                Err(e) => warnings.push(format!("{module}: {e}")),
-            }
-        }
-    }
-    let mut response = serde_json::json!({
-        "node_id": dialed.node_id,
-        "accepted": true,
-        "online": true,
-        "address": dialed.address.to_string(),
-        "fingerprint": dialed.fingerprint,
-        "placements": placements,
-        "started": started,
-    });
-    if !warnings.is_empty() {
-        response["warning"] = serde_json::json!(warnings.join("; "));
-    }
+    let response = node_connect_response_json(
+        &hub,
+        &dialed.node_id,
+        &dialed.address.to_string(),
+        &dialed.fingerprint,
+        placements,
+        added,
+        skipped,
+        started,
+        warnings,
+    );
     QueryOutcome::success(response.to_string().into_bytes())
+}
+
+fn node_add_modules_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
+    let payload: serde_json::Value = serde_json::from_str(sql).unwrap_or(serde_json::Value::Null);
+    let node_id = payload
+        .get("node_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if node_id.is_empty() {
+        return QueryOutcome::denied("node_add_modules requires node_id");
+    }
+    let system_name = payload
+        .get("system_name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let modules: Vec<String> = payload
+        .get("modules")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if modules.is_empty() {
+        return QueryOutcome::denied("node_add_modules requires modules");
+    }
+    let start = payload
+        .get("start")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let Some(hub) = crate::node_link::global() else {
+        return QueryOutcome::denied("node link unavailable");
+    };
+    match add_node_modules(
+        &hub,
+        ctx.config_state,
+        ctx.module_registry,
+        ctx.discovered_registry,
+        ctx.ui_state,
+        ctx.supervisor,
+        node_id,
+        system_name,
+        &modules,
+        start,
+    ) {
+        Ok(outcome) => {
+            let mut response = serde_json::json!({
+                "node_id": node_id,
+                "system_name": outcome.system_name,
+                "added": outcome.added,
+                "skipped": outcome.skipped,
+                "placements": outcome.placements,
+                "started": outcome.started,
+            });
+            if !outcome.warnings.is_empty() {
+                response["warning"] = serde_json::json!(outcome.warnings.join("; "));
+            }
+            QueryOutcome::success(response.to_string().into_bytes())
+        }
+        Err(e) => QueryOutcome::denied(e),
+    }
 }
 
 fn node_approve_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
@@ -2346,6 +2812,18 @@ fn node_unplace_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
     crate::config::update_config(ctx.config_state, |config| {
         removed = config.module_placements.remove(&module).is_some();
     });
+    // A remote alias only exists as long as it is mapped to its node: clean up
+    // its synthetic manifest, discovered entry, registry approval, ordering and
+    // profile memberships too.
+    let config_dir = node_config_dir(ctx.config_state);
+    let removed_alias = cleanup_remote_alias(
+        &config_dir,
+        &module,
+        ctx.config_state,
+        ctx.discovered_registry,
+        ctx.module_registry,
+    )
+    .is_some();
     let config = get_config(ctx.config_state);
     if let Some(hub) = crate::node_link::global() {
         hub.set_placements(config.module_placements.clone());
@@ -2354,6 +2832,7 @@ fn node_unplace_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
         serde_json::json!({
             "module_name": module,
             "removed": removed,
+            "removed_alias": removed_alias,
             "placements": config.module_placements,
         })
         .to_string()
@@ -2405,6 +2884,7 @@ fn node_set_listen_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
         engine_epoch: hub.engine_epoch(),
         placement_generation: 0,
         timeout_secs: 15,
+        source_module_name: String::new(),
         params: Some(
             crate::cockatiel_protobuf::node_operation::Params::SetListen(
                 crate::cockatiel_protobuf::NodeListenParams {
@@ -2466,6 +2946,27 @@ fn node_remove_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
         }
     });
     placements_removed.sort();
+    let config_dir = node_config_dir(ctx.config_state);
+    let aliases: Vec<String> = crate::remote_modules::load(&config_dir)
+        .into_iter()
+        .filter(|(_, rec)| rec.node_id.trim() == node_id)
+        .map(|(alias, _)| alias)
+        .collect();
+    let mut aliases_removed = Vec::new();
+    for alias in aliases {
+        if cleanup_remote_alias(
+            &config_dir,
+            &alias,
+            ctx.config_state,
+            ctx.discovered_registry,
+            ctx.module_registry,
+        )
+        .is_some()
+        {
+            aliases_removed.push(alias);
+        }
+    }
+    aliases_removed.sort();
     let config = get_config(ctx.config_state);
     if let Some(hub) = crate::node_link::global() {
         hub.set_placements(config.module_placements.clone());
@@ -2475,6 +2976,7 @@ fn node_remove_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
             "node_id": node_id,
             "removed": removed_entry.is_some(),
             "placements_removed": placements_removed,
+            "aliases_removed": aliases_removed,
             "placements": config.module_placements,
         })
         .to_string()
@@ -3003,11 +3505,25 @@ fn module_delete(
     if let Ok(mut reg) = discovered_registry.lock() {
         reg.remove(&name);
     }
+    let config_dir = node_config_dir(config_state);
+    let removed_alias = cleanup_remote_alias(
+        &config_dir,
+        &name,
+        config_state,
+        discovered_registry,
+        module_registry,
+    )
+    .is_some();
     log_event_broadcast(ui_state, format!("[supervision] deleted {name}"));
     QueryOutcome::success(
-        serde_json::json!({ "name": name, "deleted": true, "stopped": stopped })
-            .to_string()
-            .into_bytes(),
+        serde_json::json!({
+            "name": name,
+            "deleted": true,
+            "stopped": stopped,
+            "removed_alias": removed_alias,
+        })
+        .to_string()
+        .into_bytes(),
     )
 }
 
@@ -4261,6 +4777,7 @@ async fn dispatch(
         }
         QueryRoute::NodeList => node_list_query(ctx),
         QueryRoute::NodeConnect => node_connect_query(ctx, sql).await,
+        QueryRoute::NodeAddModules => node_add_modules_query(ctx, sql),
         QueryRoute::NodeApprove => {
             node_approve_query(ctx, sql)
         }
@@ -9408,6 +9925,7 @@ mod tests {
         // Remote-node management (control surface).
         ("node_list", QueryRoute::NodeList),
         ("node_connect", QueryRoute::NodeConnect),
+        ("node_add_modules", QueryRoute::NodeAddModules),
         ("node_approve", QueryRoute::NodeApprove),
         ("node_deny", QueryRoute::NodeDeny),
         ("node_place", QueryRoute::NodePlace),
