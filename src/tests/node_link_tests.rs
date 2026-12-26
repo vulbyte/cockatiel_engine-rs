@@ -1459,7 +1459,11 @@ fn node_add_modules_sanitizes_system_name_and_dedups_aliases() {
     )
     .unwrap();
     assert!(second.added.is_empty());
-    assert!(second.skipped.iter().any(|s| s.contains("alias already exists")));
+    assert!(
+        second.skipped.iter().any(|s| s.contains("already added")),
+        "skipped: {:?}",
+        second.skipped
+    );
     assert!(second.skipped.iter().any(|s| s.contains("invalid source")));
     assert!(second.skipped.iter().any(|s| s.contains("not in node inventory")));
 
@@ -1820,5 +1824,270 @@ fn restore_on_startup_suppresses_local_source_for_restored_alias() {
         .custom
         .values()
         .any(|d| d.modules.iter().any(|m| m == source)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+
+#[test]
+fn node_add_modules_re_add_same_alias_is_fully_idempotent() {
+    let (dir, config_state, module_registry) = temp_alias_state();
+    let hub = silent_hub(2, 30, HashMap::new());
+    let (ack, _rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted);
+    hub.registry().set_name("node-1", "rig");
+    report_inventory(&hub, "node-1", 1, 2, vec![tts_inventory_module()]);
+    let discovered = Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let ui_state = Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    let supervisor: crate::SharedSupervisor =
+        Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+
+    let first = crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+        None,
+        &["tts-rs".to_string()],
+        false,
+    )
+    .unwrap();
+    assert_eq!(first.added, vec!["rig-tts-rs".to_string()]);
+    for _ in 0..2 {
+        let repeat = crate::queries::add_node_modules(
+            &hub,
+            &config_state,
+            &module_registry,
+            &discovered,
+            &ui_state,
+            &supervisor,
+            "node-1",
+            None,
+            &["tts-rs".to_string()],
+            false,
+        )
+        .unwrap();
+        assert!(repeat.added.is_empty());
+        assert!(
+            repeat
+                .skipped
+                .iter()
+                .any(|s| s == "rig-tts-rs: already added"),
+            "skipped: {:?}",
+            repeat.skipped
+        );
+    }
+
+    let alias = "rig-tts-rs";
+    let map = crate::remote_modules::load(&dir);
+    assert_eq!(map.len(), 1);
+    assert!(map.contains_key(alias));
+    let cfg = crate::config::get_config(&config_state);
+    let total_alias_entries: usize = [
+        &cfg.inputs,
+        &cfg.preprocess_modules,
+        &cfg.inprocess_modules,
+        &cfg.postprocess_modules,
+    ]
+    .iter()
+    .map(|list| list.iter().filter(|m| m.name == alias).count())
+    .sum();
+    assert_eq!(total_alias_entries, 1);
+    assert_eq!(cfg.module_placements.len(), 1);
+    assert_eq!(
+        cfg.profiles
+            .not_live
+            .modules
+            .iter()
+            .filter(|m| m.as_str() == alias)
+            .count(),
+        1
+    );
+    assert_eq!(
+        cfg.profiles
+            .currently_live
+            .modules
+            .iter()
+            .filter(|m| m.as_str() == alias)
+            .count(),
+        1
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn node_add_modules_reports_existing_alias_for_changed_system_name_or_node() {
+    let (dir, config_state, module_registry) = temp_alias_state();
+    let hub = silent_hub(2, 30, HashMap::new());
+    let (ack, _rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted);
+    let (ack2, _rx2) = register_valid(&hub, 2, "node-2", "boot-2");
+    assert!(ack2.accepted);
+    report_inventory(&hub, "node-1", 1, 2, vec![tts_inventory_module()]);
+    report_inventory(&hub, "node-2", 2, 2, vec![tts_inventory_module()]);
+    let discovered = Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let ui_state = Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    let supervisor: crate::SharedSupervisor =
+        Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+
+    let first = crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+        Some("rig"),
+        &["tts-rs".to_string()],
+        false,
+    )
+    .unwrap();
+    assert_eq!(first.added, vec!["rig-tts-rs".to_string()]);
+
+    // Same node, changed system name → must not create a second alias.
+    let renamed = crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+        Some("other"),
+        &["tts-rs".to_string()],
+        false,
+    )
+    .unwrap();
+    assert!(renamed.added.is_empty());
+    assert!(
+        renamed
+            .skipped
+            .iter()
+            .any(|s| s == "other-tts-rs: already added as rig-tts-rs"),
+        "skipped: {:?}",
+        renamed.skipped
+    );
+
+    // Different node, same source → also skipped with the existing alias.
+    let other_node = crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-2",
+        Some("rig2"),
+        &["tts-rs".to_string()],
+        false,
+    )
+    .unwrap();
+    assert!(other_node.added.is_empty());
+    assert!(
+        other_node
+            .skipped
+            .iter()
+            .any(|s| s == "rig2-tts-rs: already added as rig-tts-rs"),
+        "skipped: {:?}",
+        other_node.skipped
+    );
+
+    let map = crate::remote_modules::load(&dir);
+    assert_eq!(map.len(), 1);
+    assert!(map.contains_key("rig-tts-rs"));
+    assert_eq!(
+        map["rig-tts-rs"].source_module_name, "tts-rs",
+        "existing mapping untouched"
+    );
+    assert_eq!(map["rig-tts-rs"].node_id, "node-1");
+    let cfg = crate::config::get_config(&config_state);
+    assert!(!cfg.module_placements.contains_key("other-tts-rs"));
+    assert!(!cfg.module_placements.contains_key("rig2-tts-rs"));
+    assert!(!cfg.inprocess_modules.iter().any(|m| m.name == "other-tts-rs"));
+    assert!(!cfg.inprocess_modules.iter().any(|m| m.name == "rig2-tts-rs"));
+    assert_eq!(cfg.module_placements.len(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restore_on_startup_skips_duplicate_alias_for_same_source() {
+    let (dir, config_state, module_registry) = temp_alias_state();
+    let hub = silent_hub(2, 30, HashMap::new());
+    let (ack, _rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted);
+    report_inventory(&hub, "node-1", 1, 2, vec![tts_inventory_module()]);
+    let discovered = Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let ui_state = Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    let supervisor: crate::SharedSupervisor =
+        Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+    crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+        Some("rig"),
+        &["tts-rs".to_string()],
+        false,
+    )
+    .unwrap();
+    // Simulate a legacy duplicate mapping for the same source under another alias.
+    let mut map = crate::remote_modules::load(&dir);
+    let mut dup = map["rig-tts-rs"].clone();
+    dup.system_name = "old".to_string();
+    if let Some(obj) = dup.manifest.as_object_mut() {
+        obj.insert("name".to_string(), serde_json::json!("old-tts-rs"));
+    }
+    map.insert("old-tts-rs".to_string(), dup);
+    crate::remote_modules::save(&dir, &map).unwrap();
+
+    let fresh_discovered = Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let fresh_persist = crate::module_registry::ModuleRegistryPersistence::load(&config_state);
+    let restored = crate::remote_modules::restore_on_startup(
+        &dir,
+        &config_state,
+        &fresh_discovered,
+        &fresh_persist,
+    );
+    assert_eq!(restored, vec!["rig-tts-rs".to_string()]);
+    assert!(fresh_discovered.lock().unwrap().get("rig-tts-rs").is_some());
+    assert!(fresh_discovered.lock().unwrap().get("old-tts-rs").is_none());
+    assert!(!dir
+        .join(crate::remote_modules::REMOTE_MODULES_DIR)
+        .join("old-tts-rs")
+        .exists());
+    // The duplicate mapping is not deleted automatically.
+    assert!(crate::remote_modules::load(&dir).contains_key("old-tts-rs"));
+
+    let cfg = crate::config::get_config(&config_state);
+    assert_eq!(
+        cfg.inprocess_modules
+            .iter()
+            .filter(|m| m.name == "rig-tts-rs")
+            .count(),
+        1
+    );
+    assert_eq!(
+        cfg.profiles
+            .not_live
+            .modules
+            .iter()
+            .filter(|m| m.as_str() == "rig-tts-rs")
+            .count(),
+        1
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

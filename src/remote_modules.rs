@@ -368,9 +368,44 @@ pub fn restore_on_startup(
     module_registry: &ModuleRegistryPersistence,
 ) -> Vec<String> {
     let map = load(config_dir);
+    // Guard against duplicate mappings for the same source module (an older
+    // bug could import the same source under two aliases). Pick one winner per
+    // source (the canonical `<system>-<source>` alias when present, otherwise
+    // the first) and skip the rest; mappings are left on disk untouched.
+    let mut preferred_for_source: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
+    for (alias, record) in &map {
+        let source = record.source_module_name.trim();
+        if source.is_empty() {
+            continue;
+        }
+        let canonical = {
+            let sys = sanitize_system_name(&record.system_name);
+            if sys.is_empty() {
+                String::new()
+            } else {
+                alias_for(&sys, source)
+            }
+        };
+        match preferred_for_source.get(source).cloned() {
+            None => {
+                preferred_for_source.insert(source.to_string(), alias.clone());
+            }
+            Some(current) if current != canonical && alias == &canonical => {
+                preferred_for_source.insert(source.to_string(), alias.clone());
+            }
+            Some(_) => {}
+        }
+    }
     let mut restored = Vec::new();
     for (alias, record) in map {
         if !valid_alias_name(&alias) {
+            continue;
+        }
+        let source = record.source_module_name.trim();
+        if !source.is_empty()
+            && preferred_for_source.get(source).map(String::as_str) != Some(alias.as_str())
+        {
             continue;
         }
         let manifest_json = manifest_from_record(&alias, &record);

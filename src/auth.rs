@@ -29,6 +29,13 @@ pub struct AuthSession {
     pub probe_deadline_ms: i64,
     /// Set when a probe window expired: the module is unresponsive.
     pub unresponsive: bool,
+    /// Last measured engine <-> module AuthVerify round-trip latency in ms.
+    /// 0 when unknown (never measured / reset on reconnect).
+    pub ping_ms: u32,
+    /// Time (ms epoch) the latest latency ping was sent; 0 = none outstanding.
+    /// Kept separate from `last_probe_at_ms` so the latency ping task never
+    /// starts a liveness deadline or evicts a module.
+    pub ping_sent_at_ms: i64,
     /// Whether the peer connected from loopback (127.0.0.1/::1). Loopback
     /// TUI control-surface connections may exercise privileged userdb
     /// mutations with owner perms; remote connections must supply a verified
@@ -141,7 +148,45 @@ impl AuthStore {
             session.last_activity_ms = now_ms;
             session.probe_deadline_ms = 0;
             session.unresponsive = false;
+            session.ping_ms = 0;
+            session.ping_sent_at_ms = 0;
         }
+    }
+
+    /// Record that a latency-measurement AuthVerify was sent. Does NOT touch
+    /// the liveness probe fields (`last_probe_at_ms` / `probe_deadline_ms`).
+    pub fn mark_ping_sent(&self, instance_uuid7: &str, now_ms: i64) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.get_mut(instance_uuid7) {
+            session.ping_sent_at_ms = now_ms;
+        }
+    }
+
+    /// Clear an outstanding ping timestamp (send failed). Leaves the last
+    /// measured `ping_ms` untouched.
+    pub fn clear_ping_sent(&self, instance_uuid7: &str, sent_at_ms: i64) {
+        let mut sessions = self.sessions.lock().unwrap();
+        if let Some(session) = sessions.get_mut(instance_uuid7)
+            && session.ping_sent_at_ms == sent_at_ms
+        {
+            session.ping_sent_at_ms = 0;
+        }
+    }
+
+    /// Record an AuthVerify response and, if a latency ping was outstanding,
+    /// update `ping_ms` with the round-trip time. Returns the new latency when
+    /// updated. Does not affect liveness probe state or activity timestamps.
+    pub fn record_ping_response(&self, instance_uuid7: &str, now_ms: i64) -> Option<u32> {
+        let mut sessions = self.sessions.lock().unwrap();
+        let session = sessions.get_mut(instance_uuid7)?;
+        if session.ping_sent_at_ms <= 0 {
+            return None;
+        }
+        let rtt = now_ms.saturating_sub(session.ping_sent_at_ms).max(0);
+        let rtt = rtt.min(u32::MAX as i64) as u32;
+        session.ping_sent_at_ms = 0;
+        session.ping_ms = rtt;
+        Some(rtt)
     }
 
     /// True when `socket_token` is the connection currently authorized to

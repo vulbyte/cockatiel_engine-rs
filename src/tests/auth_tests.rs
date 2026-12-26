@@ -21,6 +21,8 @@ fn session(module_name: &str, token: &str, authenticated: bool, last_activity_ms
         last_activity_ms,
         last_probe_at_ms: 0,
         probe_deadline_ms: 0,
+        ping_ms: 0,
+        ping_sent_at_ms: 0,
         unresponsive: false,
         peer_loopback: true,
         socket_token: 1,
@@ -252,4 +254,40 @@ fn socket_ownership_tracks_reconnect_takeover() {
     assert!(store.is_socket_owner("mod-uuid", 11));
     assert!(store.remove_if_socket("mod-uuid", 11));
     assert!(!store.is_socket_owner("mod-uuid", 11));
+}
+
+#[test]
+fn ping_rtt_updates_without_touching_liveness_probe_and_resets_on_reconnect() {
+    let store = AuthStore::new("secret".to_string());
+    let mut s = session("mod", "tok", true, 1_000);
+    s.last_probe_at_ms = 900;
+    s.probe_deadline_ms = 5_000;
+    store.insert(s);
+
+    store.mark_ping_sent("mod-uuid", 2_000);
+    assert_eq!(store.record_ping_response("mod-uuid", 2_042), Some(42));
+    let got = store.get("mod-uuid").unwrap();
+    assert_eq!(got.ping_ms, 42);
+    assert_eq!(got.ping_sent_at_ms, 0);
+    // Liveness probe state is untouched by the latency ping/response.
+    assert_eq!(got.probe_deadline_ms, 5_000);
+    assert_eq!(got.last_probe_at_ms, 900);
+
+    // A response with no ping outstanding leaves the last measurement alone.
+    assert_eq!(store.record_ping_response("mod-uuid", 3_000), None);
+    assert_eq!(store.get("mod-uuid").unwrap().ping_ms, 42);
+
+    // A failed send clears the pending timestamp but keeps the last RTT.
+    store.mark_ping_sent("mod-uuid", 3_500);
+    store.clear_ping_sent("mod-uuid", 3_500);
+    assert_eq!(store.record_ping_response("mod-uuid", 3_600), None);
+    assert_eq!(store.get("mod-uuid").unwrap().ping_ms, 42);
+
+    // Reconnect resets the measurement.
+    store.mark_ping_sent("mod-uuid", 4_000);
+    store.claim_socket("mod-uuid", 2, 4_100);
+    let got = store.get("mod-uuid").unwrap();
+    assert_eq!(got.ping_ms, 0);
+    assert_eq!(got.ping_sent_at_ms, 0);
+    assert_eq!(store.record_ping_response("mod-uuid", 4_200), None);
 }

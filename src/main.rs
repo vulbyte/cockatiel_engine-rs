@@ -2707,6 +2707,9 @@ cockatiel
                     {
                         let deadline = now_ms + (response * 1000) as i64;
                         auth_store.mark_probed(&session.instance_uuid7, now_ms, deadline);
+                        // Also use this probe to refresh RTT (same AuthVerify
+                        // response path), without changing liveness semantics.
+                        auth_store.mark_ping_sent(&session.instance_uuid7, now_ms);
                         let probe = ContainerForModule {
                             version: 3,
                             auth_token: String::new(),
@@ -2717,13 +2720,77 @@ cockatiel
                                 },
                             )),
                         };
-                        let _ = crate::pipeline::send_to_module(
+                        let outcome = crate::pipeline::send_to_module(
                             &module_senders,
                             &session.module_name,
                             probe,
                             "probe",
                         )
                         .await;
+                        if outcome != crate::pipeline::SendOutcome::Sent {
+                            auth_store.clear_ping_sent(&session.instance_uuid7, now_ms);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Periodic latency pings: a lightweight AuthVerify round-trip every
+    // `module_ping_interval_secs` for connected authenticated sessions, feeding
+    // `module_list`'s `ping_ms`. This task NEVER touches `probe_deadline_ms`, so
+    // a missed ping cannot mark a module unresponsive or evict it.
+    {
+        let auth_store = auth_store.clone();
+        let module_senders = Arc::clone(&module_senders);
+        let interval_secs = config.module_ping_interval_secs.max(1);
+        tokio::spawn(async move {
+            let interval = std::time::Duration::from_secs(interval_secs as u64);
+            loop {
+                tokio::time::sleep(interval).await;
+                let mut targets: HashMap<String, AuthSession> = HashMap::new();
+                for session in auth_store.values() {
+                    if !session.authenticated
+                        || session.shutdown_at.is_some()
+                        || session.unresponsive
+                    {
+                        continue;
+                    }
+                    let newer = targets
+                        .get(&session.module_name)
+                        .map(|cur| {
+                            cur.connected_at.unwrap_or(0) <= session.connected_at.unwrap_or(0)
+                        })
+                        .unwrap_or(true);
+                    if newer {
+                        targets.insert(session.module_name.clone(), session);
+                    }
+                }
+                for session in targets.values() {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64;
+                    auth_store.mark_ping_sent(&session.instance_uuid7, now_ms);
+                    let ping = ContainerForModule {
+                        version: 3,
+                        auth_token: String::new(),
+                        module_instance_uuid7: String::new(),
+                        payload: Some(ModulePayload::AuthVerify(
+                            cockatiel_protobuf::AuthVerify {
+                                cur_auth: String::new(),
+                            },
+                        )),
+                    };
+                    let outcome = crate::pipeline::send_to_module(
+                        &module_senders,
+                        &session.module_name,
+                        ping,
+                        "ping",
+                    )
+                    .await;
+                    if outcome != crate::pipeline::SendOutcome::Sent {
+                        auth_store.clear_ping_sent(&session.instance_uuid7, now_ms);
                     }
                 }
             }
@@ -4479,6 +4546,8 @@ where
                 last_activity_ms: reconnect_now,
                 last_probe_at_ms: 0,
                 probe_deadline_ms: 0,
+                ping_ms: 0,
+                ping_sent_at_ms: 0,
                 unresponsive: false,
                 peer_loopback,
                 socket_token,
@@ -4860,6 +4929,8 @@ where
             last_activity_ms: now_ms,
             last_probe_at_ms: 0,
             probe_deadline_ms: 0,
+            ping_ms: 0,
+            ping_sent_at_ms: 0,
             unresponsive: false,
             peer_loopback,
             socket_token,
@@ -5104,9 +5175,14 @@ where
                                 log_event_broadcast(&ui_state, "Ignoring ConnectionRequest from authenticated module");
                             }
                             Some(EnginePayload::AuthVerify(_)) => {
-                                // Liveness probe response. The generic per-message auth
-                                // check above already verified the token; nothing more
-                                // to do — last_activity was refreshed.
+                                // Liveness/latency probe response. The generic
+                                // per-message auth check above already verified the
+                                // token and refreshed last_activity; record RTT if a
+                                // latency ping was outstanding.
+                                auth_store.record_ping_response(
+                                    &container.module_instance_uuid7,
+                                    activity_now,
+                                );
                             }
                             Some(EnginePayload::MessagePreProcess(ref msg)) => {
                                 let mut enriched = msg.clone();

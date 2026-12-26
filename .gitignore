@@ -130,3 +130,5 @@ remote_modules/
 dev-nodes.json
 dev-remote_modules.json
 dev-remote_modules/
+
+dev-modules.json

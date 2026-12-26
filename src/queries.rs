@@ -1107,36 +1107,50 @@ fn report_dropped_query_response(ctx: &QueryContext<'_>) {
 
 /// Order a `module_list` result for display.
 ///
-/// Pre/post/input stages are UNORDERED sets, so their modules sort
-/// alphabetically (the deterministic order a set has). The in-process stage is
-/// an ORDERED CHAIN — its config.json order is what the engine steps through —
-/// so those modules sort by chain position, not by name. This is what makes the
-/// chain VISIBLE to the TUI: the UI renders `module_list` in response order, so
-/// the in-process group shows the real chain and Shift+up/down reorders land
-/// somewhere the operator can see.
+/// Every stage list in config.json is ordered (Shift+up/down reorders rewrite
+/// these lists and the engine walks them in order), so within each stage group
+/// `module_list` preserves the config list order for inputs, preprocess,
+/// inprocess and postprocess alike. Modules not present in any list fall back
+/// to alphabetical order. Position remains the primary key so the TUI's stage
+/// groups stay grouped.
 fn sort_module_list(config: &Config, list: &mut [serde_json::Value]) {
-    let chain_order: std::collections::HashMap<String, usize> = config
-        .inprocess_modules
-        .iter()
-        .enumerate()
-        .map(|(i, m)| (m.name.clone(), i))
-        .collect();
+    fn index_of(list: &[crate::ModuleEntry]) -> std::collections::HashMap<String, usize> {
+        list.iter()
+            .enumerate()
+            .map(|(i, m)| (m.name.clone(), i))
+            .collect()
+    }
+    let input_order = index_of(&config.inputs);
+    let pre_order = index_of(&config.preprocess_modules);
+    let in_order = index_of(&config.inprocess_modules);
+    let post_order = index_of(&config.postprocess_modules);
+    let order_for = |name: &str, pos: &str| -> Option<usize> {
+        match pos {
+            "input" => input_order.get(name).copied(),
+            "preprocess" => pre_order.get(name).copied(),
+            "inprocess" => in_order.get(name).copied(),
+            "postprocess" => post_order.get(name).copied(),
+            _ => input_order
+                .get(name)
+                .or_else(|| pre_order.get(name))
+                .or_else(|| in_order.get(name))
+                .or_else(|| post_order.get(name))
+                .copied(),
+        }
+    };
     list.sort_by(|a, b| {
         let aname = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let bname = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let apos = a.get("position").and_then(|v| v.as_str()).unwrap_or("");
         let bpos = b.get("position").and_then(|v| v.as_str()).unwrap_or("");
-        match (chain_order.get(aname), chain_order.get(bname)) {
-            (Some(i), Some(j)) => i.cmp(j),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => {
-                // ...everything else alphabetical. Position is a tiebreak so the
-                // pipeline groups stay grouped even though the TUI groups by
-                // position anyway.
-                apos.cmp(bpos).then_with(|| aname.cmp(bname))
-            }
-        }
+        apos.cmp(bpos)
+            .then_with(|| match (order_for(aname, apos), order_for(bname, bpos)) {
+                (Some(i), Some(j)) => i.cmp(&j),
+                (Some(_), None) => std::cmp::Ordering::Less,
+                (None, Some(_)) => std::cmp::Ordering::Greater,
+                (None, None) => std::cmp::Ordering::Equal,
+            })
+            .then_with(|| aname.cmp(bname))
     });
 }
 
@@ -1238,6 +1252,9 @@ fn apply_module_row_defaults(entry: &mut serde_json::Value) {
     }
     if entry.get("build_percent").is_none() {
         entry["build_percent"] = serde_json::json!(0);
+    }
+    if entry.get("ping_ms").is_none() {
+        entry["ping_ms"] = serde_json::json!(0);
     }
 }
 
@@ -2339,6 +2356,22 @@ pub(crate) fn add_node_modules(
         let alias = crate::remote_modules::alias_for(&system_name, source);
         if !crate::remote_modules::valid_alias_name(&alias) {
             skipped.push(format!("{source}: invalid alias '{alias}'"));
+            continue;
+        }
+        // One alias per source module: a source already imported (on this node
+        // or any other) must not be aliased twice, or two modules would own the
+        // same commands/config. Same alias is an idempotent re-add; a changed
+        // system_name/node is reported with the existing alias and left alone.
+        let existing_for_source = remote_map
+            .iter()
+            .find(|(_, rec)| rec.source_module_name.trim() == source)
+            .map(|(name, _)| name.clone());
+        if let Some(existing_alias) = existing_for_source {
+            if existing_alias == alias {
+                skipped.push(format!("{alias}: already added"));
+            } else {
+                skipped.push(format!("{alias}: already added as {existing_alias}"));
+            }
             continue;
         }
         let alias_exists = remote_map.contains_key(&alias)
@@ -4326,6 +4359,7 @@ async fn dispatch(
                 entry["shutdown_at"] = serde_json::json!(s.shutdown_at);
                 entry["alive"] = serde_json::json!(!s.unresponsive);
                 entry["last_seen"] = serde_json::json!(s.last_activity_ms);
+                entry["ping_ms"] = serde_json::json!(s.ping_ms);
                 entry["pending_prompt"] =
                     serde_json::json!(pending_prompts.contains(&s.module_name));
             }
@@ -10943,6 +10977,17 @@ mod tests {
         apply_module_row_defaults(&mut reported);
         assert_eq!(reported["ram_bytes"], serde_json::json!(1234));
     }
+
+    #[test]
+    fn module_list_rows_default_ping_ms_to_zero() {
+        let mut row = serde_json::json!({ "name": "clip" });
+        apply_module_row_defaults(&mut row);
+        assert_eq!(row["ping_ms"], serde_json::json!(0));
+        // A measured latency must survive the defaults pass.
+        let mut measured = serde_json::json!({ "name": "clip", "ping_ms": 12 });
+        apply_module_row_defaults(&mut measured);
+        assert_eq!(measured["ping_ms"], serde_json::json!(12));
+    }
 }
 
 #[test]
@@ -11023,6 +11068,8 @@ fn module_load_counts_expects_autostart_plus_live_and_excludes_the_host() {
             last_activity_ms: 1,
             last_probe_at_ms: 0,
             probe_deadline_ms: 0,
+            ping_ms: 0,
+            ping_sent_at_ms: 0,
             unresponsive,
             peer_loopback: true,
             socket_token: 1,
@@ -11062,10 +11109,52 @@ fn module_load_counts_expects_autostart_plus_live_and_excludes_the_host() {
 }
 
 #[test]
+fn sort_module_list_keeps_config_order_for_every_stage() {
+    let config: Config = serde_json::from_str(
+        r#"{
+        "timeline_database_location": "./t.db",
+        "timeline_database_backup_location": "./b.db",
+        "port": 9734,
+        "inputs": [{"name":"twitch","priority":100},{"name":"discord","priority":100}],
+        "preprocessModules": [{"name":"zeta","priority":100},{"name":"alpha","priority":100}],
+        "inprocessModules": [{"name":"score-messages","priority":100},{"name":"demerit","priority":100}],
+        "postprocessModules": [{"name":"tts","priority":100},{"name":"clip","priority":100}]
+    }"#,
+    )
+    .unwrap();
+    let mk = |name: &str, pos: &str| serde_json::json!({ "name": name, "position": pos });
+    let mut list = vec![
+        mk("mystery-b", "unknown"),
+        mk("alpha", "preprocess"),
+        mk("clip", "postprocess"),
+        mk("discord", "input"),
+        mk("demerit", "inprocess"),
+        mk("zeta", "preprocess"),
+        mk("mystery-a", "unknown"),
+        mk("tts", "postprocess"),
+        mk("score-messages", "inprocess"),
+        mk("twitch", "input"),
+    ];
+    sort_module_list(&config, &mut list);
+
+    let names_for = |pos: &str| -> Vec<String> {
+        list.iter()
+            .filter(|e| e["position"] == pos)
+            .map(|e| e["name"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(names_for("input"), vec!["twitch", "discord"]);
+    assert_eq!(names_for("preprocess"), vec!["zeta", "alpha"]);
+    assert_eq!(names_for("inprocess"), vec!["score-messages", "demerit"]);
+    assert_eq!(names_for("postprocess"), vec!["tts", "clip"]);
+    assert_eq!(names_for("unknown"), vec!["mystery-a", "mystery-b"]);
+}
+
+#[test]
 fn sort_module_list_keeps_the_inprocess_chain_order_visible() {
     // The in-process stage is an ordered chain; the TUI renders module_list in
     // response order, so the chain position must be preserved there while the
-    // unordered stages stay alphabetical.
+    // pre-process stage now preserves its config order too.
     let config: Config = serde_json::from_str(
         r#"{
         "timeline_database_location": "./t.db",

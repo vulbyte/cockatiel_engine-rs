@@ -63,6 +63,12 @@ pub struct Config {
     #[serde(default = "default_probe_response_secs")]
     pub module_probe_response_secs: u32,
 
+    /// Seconds between lightweight AuthVerify latency pings sent to connected
+    /// authenticated modules (fills `module_list`'s `ping_ms`). Defaults to 5;
+    /// 0 falls back to the default. Ping sends never start a liveness deadline.
+    #[serde(default = "default_module_ping_interval_secs")]
+    pub module_ping_interval_secs: u32,
+
     /// How long (milliseconds) the pipeline waits for a module to ack a stage
     /// message before timing out. Defaults to 15000; clamped to 250..=120000
     /// at use.
@@ -681,6 +687,10 @@ fn default_probe_response_secs() -> u32 {
     15
 }
 
+fn default_module_ping_interval_secs() -> u32 {
+    5
+}
+
 fn default_approval_policy() -> String {
     "auto-deny".to_string()
 }
@@ -1131,7 +1141,7 @@ pub fn backfill_config_defaults(state: &Arc<Mutex<ConfigState>>) {
     };
 
     let mut changed = false;
-    let defaults: [(&str, serde_json::Value); 24] = [
+    let defaults: [(&str, serde_json::Value); 25] = [
         (
             "max_message_bytes",
             serde_json::json!(default_max_message_bytes()),
@@ -1184,6 +1194,10 @@ pub fn backfill_config_defaults(state: &Arc<Mutex<ConfigState>>) {
         (
             "module_rescan_secs",
             serde_json::json!(default_module_rescan_secs()),
+        ),
+        (
+            "module_ping_interval_secs",
+            serde_json::json!(default_module_ping_interval_secs()),
         ),
         (
             "currency_rates_path",
@@ -1483,6 +1497,7 @@ const CONFIG_TEMPLATE: &str = r##"{
     "postprocessModules": [],
     "module_probe_interval_secs": 30,
     "module_probe_response_secs": 15,
+    "module_ping_interval_secs": 5,
     "module_ack_timeout_ms": 15000,
     "module_approval_policy": "auto-deny",
     "max_message_bytes": 16777216,
