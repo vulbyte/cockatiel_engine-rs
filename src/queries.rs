@@ -1233,19 +1233,18 @@ fn discovered_module_entry(
     })
 }
 
-/// Populate each `module_list` entry's `derived_from` field from the remote
-/// module map (empty for standalone modules).
+/// Populate each `module_list` entry's `derived_from` and `is_remote` fields
+/// from the remote module map (`derived_from` is empty and `is_remote` false for
+/// local/standalone modules).
 fn apply_remote_derived_fields(
     entries: &mut HashMap<String, serde_json::Value>,
     remote_map: &crate::remote_modules::RemoteModuleMap,
 ) {
     for (name, entry) in entries.iter_mut() {
-        entry["derived_from"] = serde_json::json!(
-            remote_map
-                .get(name)
-                .map(|r| r.derived_from.clone())
-                .unwrap_or_default()
-        );
+        let record = remote_map.get(name);
+        entry["derived_from"] =
+            serde_json::json!(record.map(|r| r.derived_from.clone()).unwrap_or_default());
+        entry["is_remote"] = serde_json::json!(record.is_some());
     }
 }
 
@@ -1322,6 +1321,9 @@ fn apply_module_row_defaults(entry: &mut serde_json::Value) {
     }
     if entry.get("ping_ms").is_none() {
         entry["ping_ms"] = serde_json::json!(0);
+    }
+    if entry.get("is_remote").is_none() {
+        entry["is_remote"] = serde_json::json!(false);
     }
 }
 
@@ -12912,7 +12914,19 @@ mod config_sync_query_tests {
         );
         apply_remote_derived_fields(&mut entries, &map);
         assert_eq!(entries["fish"]["derived_from"], "");
+        assert_eq!(entries["fish"]["is_remote"], false);
         assert_eq!(entries["rig-fish"]["derived_from"], "fish");
+        assert_eq!(entries["rig-fish"]["is_remote"], true);
+    }
+
+    #[test]
+    fn module_list_rows_default_is_remote_false() {
+        let mut row = serde_json::json!({ "name": "clip" });
+        apply_module_row_defaults(&mut row);
+        assert_eq!(row["is_remote"], serde_json::json!(false));
+        let mut remote = serde_json::json!({ "name": "rig-clip", "is_remote": true });
+        apply_module_row_defaults(&mut remote);
+        assert_eq!(remote["is_remote"], serde_json::json!(true));
     }
 
     #[test]
