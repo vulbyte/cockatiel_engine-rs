@@ -1929,3 +1929,67 @@ async fn command_token_update_pushes_to_connected_authenticated_live_sessions() 
     assert_eq!(blob["command_token"], "?");
     assert!(rx.try_recv().is_err(), "only the connected session receives a push");
 }
+
+#[tokio::test]
+async fn is_module_connected_requires_live_auth_session_when_wired() {
+    use crate::auth::{AuthSession, AuthStore};
+
+    let db = test_db().await;
+    let (mut orchestrator, receivers) = wired_orchestrator(db, &["pre"], &[], &[]);
+    let auth_store = AuthStore::new("test-secret".to_string());
+    auth_store.insert(AuthSession {
+        module_name: "pre".to_string(),
+        instance_uuid7: "inst-pre".to_string(),
+        auth_token: "tok".to_string(),
+        position: "preprocess".to_string(),
+        priority: 100,
+        authenticated: true,
+        connected_at: Some(1),
+        shutdown_at: None,
+        last_activity_ms: 1,
+        last_probe_at_ms: 0,
+        probe_deadline_ms: 0,
+        unresponsive: false,
+        peer_loopback: true,
+        socket_token: 7,
+    });
+    orchestrator.auth_store = Some(auth_store.clone());
+
+    assert!(orchestrator.is_module_connected("pre").await);
+    assert!(
+        !orchestrator.is_module_connected("no-session").await,
+        "a sender without a live auth session is not connected"
+    );
+
+    // Session marked shut down (closed) while the sender slot still lingers.
+    auth_store.set_shutdown_if_socket("inst-pre", 2, 7);
+    assert!(
+        !orchestrator.is_module_connected("pre").await,
+        "a shut-down session must count as disconnected even if its sender is open"
+    );
+
+    // Session removed while the sender slot still lingers.
+    assert!(auth_store.remove_if_socket("inst-pre", 7));
+    assert!(!orchestrator.is_module_connected("pre").await);
+
+    // Restore a live session but close the sender channel: still disconnected.
+    auth_store.insert(AuthSession {
+        module_name: "pre".to_string(),
+        instance_uuid7: "inst-pre-2".to_string(),
+        auth_token: "tok".to_string(),
+        position: "preprocess".to_string(),
+        priority: 100,
+        authenticated: true,
+        connected_at: Some(3),
+        shutdown_at: None,
+        last_activity_ms: 3,
+        last_probe_at_ms: 0,
+        probe_deadline_ms: 0,
+        unresponsive: false,
+        peer_loopback: true,
+        socket_token: 8,
+    });
+    assert!(orchestrator.is_module_connected("pre").await);
+    drop(receivers);
+    assert!(!orchestrator.is_module_connected("pre").await);
+}

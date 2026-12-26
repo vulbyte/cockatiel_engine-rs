@@ -12,6 +12,7 @@
     "postprocessModules": [],
     "module_probe_interval_secs": 30,
     "module_probe_response_secs": 15,
+    "module_ack_timeout_ms": 15000,
     "module_approval_policy": "auto-deny",
     "max_message_bytes": 16777216,
     "max_connections": 128,

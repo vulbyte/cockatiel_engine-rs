@@ -2409,6 +2409,31 @@ pub(crate) fn add_node_modules(
         place_remote_alias_in_config(config_state, &alias, node_id, &stage, live_only);
         added.push(alias.clone());
 
+        // A remote alias supersedes the local source module: remove the local
+        // source from local pipeline/profile use and stop any supervised local
+        // child so the two cannot collide on commands or double-render. A source
+        // itself placed on a node (legacy `module_placements`) is left alone.
+        let source_placed_remotely = get_config(config_state)
+            .module_placements
+            .contains_key(source);
+        if !source_placed_remotely {
+            let removed = crate::remote_modules::suppress_local_source(config_state, source);
+            let stopped = {
+                let mut sup = supervisor.lock().unwrap();
+                sup.clear_manual_running(source);
+                sup.clear_restarting(source);
+                sup.stop(source)
+            };
+            if removed || stopped {
+                crate::log_event_broadcast(
+                    ui_state,
+                    format!(
+                        "[node] remote alias '{alias}' replaces local module '{source}' (removed from profiles/pipeline; stopped local process)"
+                    ),
+                );
+            }
+        }
+
         if start {
             if offline {
                 if !offline_warned {

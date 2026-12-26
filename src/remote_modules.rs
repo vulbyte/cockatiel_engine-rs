@@ -17,7 +17,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 
-use crate::config::ConfigState;
+use crate::config::{Config, ConfigState};
 use crate::module_manager::{ModuleManifest, ModuleRegistry};
 use crate::module_registry::{ModuleRegistryPersistence, RegisteredModule};
 
@@ -262,13 +262,108 @@ fn manifest_from_record(alias: &str, record: &RemoteModuleRecord) -> serde_json:
     })
 }
 
+/// Local source module names currently superseded by remote aliases: each
+/// alias's `source_module_name` unless that source is itself placed on a node
+/// through legacy `module_placements`.
+pub fn superseded_local_sources(
+    config_dir: &Path,
+    config: &Config,
+) -> std::collections::HashSet<String> {
+    let map = load(config_dir);
+    let mut out = std::collections::HashSet::new();
+    for record in map.values() {
+        let source = record.source_module_name.trim();
+        if source.is_empty() || !valid_source_name(source) {
+            continue;
+        }
+        if config.module_placements.contains_key(source) {
+            continue;
+        }
+        out.insert(source.to_string());
+    }
+    out
+}
+
+fn local_source_present(cfg: &Config, source: &str) -> bool {
+    let in_ordering = [
+        &cfg.inputs,
+        &cfg.preprocess_modules,
+        &cfg.inprocess_modules,
+        &cfg.postprocess_modules,
+    ]
+    .iter()
+    .any(|list| list.iter().any(|e| e.name == source));
+    let in_profiles = cfg.profiles.not_live.modules.iter().any(|m| m == source)
+        || cfg.profiles.currently_live.modules.iter().any(|m| m == source)
+        || cfg
+            .profiles
+            .custom
+            .values()
+            .any(|def| def.modules.iter().any(|m| m == source));
+    in_ordering || in_profiles
+}
+
+/// Remove a superseded local source module from every pipeline ordering list
+/// and profile list. Returns false (no-op) when the source is itself placed on
+/// a node via legacy `module_placements` — only local profile/pipeline use is
+/// suppressed. Never touches the module manifest or registry.
+pub fn suppress_local_source_in_config(cfg: &mut Config, source: &str) -> bool {
+    let source = source.trim();
+    if source.is_empty() || cfg.module_placements.contains_key(source) {
+        return false;
+    }
+    let mut changed = false;
+    for list in [
+        &mut cfg.inputs,
+        &mut cfg.preprocess_modules,
+        &mut cfg.inprocess_modules,
+        &mut cfg.postprocess_modules,
+    ] {
+        let before = list.len();
+        list.retain(|e| e.name != source);
+        changed |= list.len() != before;
+    }
+    for list in [
+        &mut cfg.profiles.not_live.modules,
+        &mut cfg.profiles.currently_live.modules,
+    ] {
+        let before = list.len();
+        list.retain(|m| m != source);
+        changed |= list.len() != before;
+    }
+    for def in cfg.profiles.custom.values_mut() {
+        let before = def.modules.len();
+        def.modules.retain(|m| m != source);
+        changed |= def.modules.len() != before;
+    }
+    changed
+}
+
+/// Apply [`suppress_local_source_in_config`] through `update_config`. Returns
+/// whether anything was actually removed.
+pub fn suppress_local_source(config_state: &Arc<Mutex<ConfigState>>, source: &str) -> bool {
+    let source = source.trim().to_string();
+    if source.is_empty() {
+        return false;
+    }
+    let cfg = crate::config::get_config(config_state);
+    if cfg.module_placements.contains_key(&source) || !local_source_present(&cfg, &source) {
+        return false;
+    }
+    let mut changed = false;
+    crate::config::update_config(config_state, |cfg| {
+        changed = suppress_local_source_in_config(cfg, &source);
+    });
+    changed
+}
+
 /// Restore alias manifests, discovered entries and `modules.json` approval
 /// entries from `remote_modules.json`. Idempotent; called on engine startup
 /// after config/module registry load (nodes may be offline). Returns aliases
 /// restored.
 pub fn restore_on_startup(
     config_dir: &Path,
-    _config_state: &Arc<Mutex<ConfigState>>,
+    config_state: &Arc<Mutex<ConfigState>>,
     discovered_registry: &Arc<Mutex<ModuleRegistry>>,
     module_registry: &ModuleRegistryPersistence,
 ) -> Vec<String> {
@@ -307,6 +402,9 @@ pub fn restore_on_startup(
                 auto_auth: true,
                 auth_token: String::new(),
             });
+        }
+        if let Some(source) = source_for_alias(config_dir, &alias) {
+            suppress_local_source(config_state, &source);
         }
         restored.push(alias);
     }

@@ -13,7 +13,7 @@ use crate::command_registry::CommandRegistry;
 use crate::database::{DatabaseManager, PipelineOutcome, PipelineResult};
 use crate::stream_rewards::{SharedStreamTracker, StreamTracker};
 
-const DEFAULT_ACK_TIMEOUT_MS: u32 = 3000;
+const DEFAULT_ACK_TIMEOUT_MS: u32 = 15000;
 
 /// How many times the engine resends a stage message whose RECEIPT ping never
 /// arrived. Past this the module is treated as dead (normal timeout path).
@@ -938,6 +938,10 @@ pub struct PipelineOrchestrator {
     /// Per-module gates: module name -> authority/rank/price. Populated from
     /// the discovered module manifests.
     pub module_gates: Arc<std::sync::Mutex<HashMap<String, ModuleGate>>>,
+    /// Optional auth-session store. When set, `is_module_connected` also
+    /// requires a live authenticated session, so a lingering sender slot or a
+    /// removed/shut-down session is treated as disconnected.
+    pub auth_store: Option<crate::auth::AuthStore>,
     /// The user database client, used by the price/rank gate to charge score
     /// and check rank. `None` in unit tests that don't gate.
     pub user_db: Option<crate::user_db_client::SharedUserDbClient>,
@@ -991,6 +995,7 @@ impl PipelineOrchestrator {
             pause_state: Arc::new(Mutex::new(PauseState::default())),
             module_timings: Arc::new(Mutex::new(ModuleTimings::default())),
             module_gates: Arc::new(std::sync::Mutex::new(HashMap::new())),
+            auth_store: None,
             user_db: None,
             stream_tracker: Arc::new(std::sync::Mutex::new(StreamTracker::new())),
             blocked_users: Arc::new(std::sync::Mutex::new(HashSet::new())),
@@ -1253,6 +1258,11 @@ impl PipelineOrchestrator {
     /// profile) was charged its price on every plain message even though the
     /// send would no-op.
     pub async fn is_module_connected(&self, module_name: &str) -> bool {
+        if let Some(auth_store) = &self.auth_store
+            && !auth_store.has_live_session(module_name)
+        {
+            return false;
+        }
         let senders = self.module_senders.lock().await;
         senders
             .get(module_name)

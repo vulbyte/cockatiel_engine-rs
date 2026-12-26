@@ -814,3 +814,46 @@ fn normalize_command_token_rejects_whitespace_control_and_empty() {
         );
     }
 }
+
+#[test]
+fn module_ack_timeout_defaults_backfills_and_clamps() {
+    use crate::config::effective_module_ack_timeout_ms;
+
+    let absent: Config = serde_json::from_str(MINIMAL).unwrap();
+    assert_eq!(absent.module_ack_timeout_ms, 15000);
+    assert_eq!(effective_module_ack_timeout_ms(0), 250);
+    assert_eq!(effective_module_ack_timeout_ms(1), 250);
+    assert_eq!(effective_module_ack_timeout_ms(250), 250);
+    assert_eq!(effective_module_ack_timeout_ms(15000), 15000);
+    assert_eq!(effective_module_ack_timeout_ms(120_000), 120_000);
+    assert_eq!(effective_module_ack_timeout_ms(999_999), 120_000);
+
+    let dir = std::env::temp_dir().join(format!("cockatiel-ack-cfg-{}", uuid::Uuid::new_v4()));
+    let (state, path) = temp_state(&dir, MINIMAL);
+    backfill_config_defaults(&state);
+    let v: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(v["module_ack_timeout_ms"], 15000);
+
+    let dir2 = std::env::temp_dir().join(format!("cockatiel-ack-cfg2-{}", uuid::Uuid::new_v4()));
+    let custom = r#"{
+        "timeline_database_location": "./test.db",
+        "timeline_database_backup_location": "./test-backup.db",
+        "port": 9734,
+        "module_ack_timeout_ms": 42000
+    }"#;
+    let (state2, path2) = temp_state(&dir2, custom);
+    backfill_config_defaults(&state2);
+    let v2: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path2).unwrap()).unwrap();
+    assert_eq!(v2["module_ack_timeout_ms"], 42000);
+
+    let template = include_str!("../config.rs");
+    assert!(template.contains("\"module_ack_timeout_ms\": 15000"));
+    let default_json: Config =
+        serde_json::from_str(include_str!("../../default-config.json")).unwrap();
+    assert_eq!(default_json.module_ack_timeout_ms, 15000);
+
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&dir2).ok();
+}

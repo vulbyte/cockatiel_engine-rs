@@ -63,6 +63,12 @@ pub struct Config {
     #[serde(default = "default_probe_response_secs")]
     pub module_probe_response_secs: u32,
 
+    /// How long (milliseconds) the pipeline waits for a module to ack a stage
+    /// message before timing out. Defaults to 15000; clamped to 250..=120000
+    /// at use.
+    #[serde(default = "default_module_ack_timeout_ms")]
+    pub module_ack_timeout_ms: u32,
+
     /// Headless module-approval policy: "auto-deny" (default) or "auto-allow".
     #[serde(default = "default_approval_policy")]
     pub module_approval_policy: String,
@@ -788,6 +794,15 @@ fn default_stats_sample_secs() -> u32 {
     30
 }
 
+fn default_module_ack_timeout_ms() -> u32 {
+    15000
+}
+
+/// Clamp the configured module ack timeout to a sane range (250..=120000ms).
+pub fn effective_module_ack_timeout_ms(configured: u32) -> u32 {
+    configured.clamp(250, 120_000)
+}
+
 fn default_restart_grace_ms() -> u64 {
     200
 }
@@ -1227,6 +1242,15 @@ pub fn backfill_config_defaults(state: &Arc<Mutex<ConfigState>>) {
         }
     }
 
+    // Pipeline module ack timeout.
+    if obj.get("module_ack_timeout_ms").is_none() {
+        obj.insert(
+            "module_ack_timeout_ms".to_string(),
+            serde_json::json!(default_module_ack_timeout_ms()),
+        );
+        changed = true;
+    }
+
     // Chat-driven restart timings.
     for (key, value) in [
         (
@@ -1459,6 +1483,7 @@ const CONFIG_TEMPLATE: &str = r##"{
     "postprocessModules": [],
     "module_probe_interval_secs": 30,
     "module_probe_response_secs": 15,
+    "module_ack_timeout_ms": 15000,
     "module_approval_policy": "auto-deny",
     "max_message_bytes": 16777216,
     "max_connections": 128,

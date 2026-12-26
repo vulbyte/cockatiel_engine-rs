@@ -90,6 +90,16 @@ pub fn run(config_state: &Arc<Mutex<ConfigState>>, registry: &ModuleRegistry) ->
         state.config.port
     };
     let engine_pin = config::get_pin(config_state);
+    let config_dir = {
+        let state = config_state.lock().unwrap();
+        state
+            .path
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf()
+    };
+    let cfg = config::get_config(config_state);
+    let superseded = crate::remote_modules::superseded_local_sources(&config_dir, &cfg);
 
     let mut sorted: Vec<_> = registry.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(b.0));
@@ -98,7 +108,9 @@ pub fn run(config_state: &Arc<Mutex<ConfigState>>, registry: &ModuleRegistry) ->
         if let Some(msg) = register_module(config_state, name, &module.manifest.capabilities) {
             log.push(format!("[auto-config] {}: {}", name, msg));
         }
-        if let Some(msg) = add_to_ordering(config_state, name, &module.manifest.capabilities) {
+        if !superseded.contains(name)
+            && let Some(msg) = add_to_ordering(config_state, name, &module.manifest.capabilities)
+        {
             log.push(format!("[auto-config] {}: {}", name, msg));
         }
         if let Some(msg) =

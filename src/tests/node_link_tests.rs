@@ -1610,3 +1610,215 @@ fn cleanup_remote_alias_removes_mapping_manifest_discovered_and_config_lists() {
     assert!(!cfg.profiles.currently_live.modules.iter().any(|m| m == alias));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn seed_local_source_in_config(
+    config_state: &Arc<std::sync::Mutex<crate::config::ConfigState>>,
+    source: &str,
+) {
+    crate::config::update_config(config_state, |cfg| {
+        for list in [
+            &mut cfg.inputs,
+            &mut cfg.preprocess_modules,
+            &mut cfg.inprocess_modules,
+            &mut cfg.postprocess_modules,
+        ] {
+            if !list.iter().any(|e| e.name == source) {
+                list.push(crate::ModuleEntry {
+                    name: source.to_string(),
+                    priority: 50,
+                });
+            }
+        }
+        cfg.profiles.not_live.modules.push(source.to_string());
+        cfg.profiles.currently_live.modules.push(source.to_string());
+        let mut custom = crate::config::ProfileDef::default();
+        custom.modules.push(source.to_string());
+        cfg.profiles.custom.insert("custom".to_string(), custom);
+    });
+}
+
+#[test]
+fn node_add_modules_suppresses_local_source_in_pipeline_and_profiles() {
+    let (dir, config_state, module_registry) = temp_alias_state();
+    let source = "tts-rs";
+    let alias = "rig-tts-rs";
+    let local_manifest_dir = dir.join("modules").join(source);
+    std::fs::create_dir_all(&local_manifest_dir).unwrap();
+    std::fs::write(
+        local_manifest_dir.join("cockatiel_module_info.json"),
+        r#"{"name":"tts-rs","capabilities":"inprocess"}"#,
+    )
+    .unwrap();
+    seed_local_source_in_config(&config_state, source);
+    let hub = silent_hub(2, 30, HashMap::new());
+    let (ack, _rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted);
+    report_inventory(&hub, "node-1", 1, 2, vec![tts_inventory_module()]);
+    let discovered = Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let ui_state = Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    let supervisor: crate::SharedSupervisor =
+        Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+    supervisor.lock().unwrap().mark_manual_running(source);
+
+    let outcome = crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+        Some("rig"),
+        &[source.to_string()],
+        false,
+    )
+    .expect("add modules succeeds");
+    assert_eq!(outcome.added, vec![alias.to_string()]);
+
+    let cfg = crate::config::get_config(&config_state);
+    for list in [
+        &cfg.inputs,
+        &cfg.preprocess_modules,
+        &cfg.inprocess_modules,
+        &cfg.postprocess_modules,
+    ] {
+        assert!(!list.iter().any(|e| e.name == source), "source removed from ordering");
+    }
+    assert!(!cfg.profiles.not_live.modules.iter().any(|m| m == source));
+    assert!(!cfg.profiles.currently_live.modules.iter().any(|m| m == source));
+    assert!(!cfg
+        .profiles
+        .custom
+        .values()
+        .any(|d| d.modules.iter().any(|m| m == source)));
+
+    // The alias itself is untouched (present in its stage/profile).
+    assert!(cfg.inprocess_modules.iter().any(|e| e.name == alias));
+    assert!(cfg.profiles.not_live.modules.iter().any(|m| m == alias));
+    assert!(cfg.profiles.currently_live.modules.iter().any(|m| m == alias));
+    assert_eq!(
+        cfg.module_placements.get(alias).map(String::as_str),
+        Some("node-1")
+    );
+    assert!(!supervisor.lock().unwrap().is_manual_running(source));
+    assert!(
+        local_manifest_dir
+            .join("cockatiel_module_info.json")
+            .is_file(),
+        "the local source manifest must stay on disk"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn node_add_modules_does_not_suppress_source_placed_remotely() {
+    let (dir, config_state, module_registry) = temp_alias_state();
+    let source = "tts-rs";
+    seed_local_source_in_config(&config_state, source);
+    crate::config::update_config(&config_state, |cfg| {
+        cfg.module_placements
+            .insert(source.to_string(), "legacy-node".to_string());
+    });
+    let hub = silent_hub(2, 30, HashMap::new());
+    let (ack, _rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted);
+    report_inventory(&hub, "node-1", 1, 2, vec![tts_inventory_module()]);
+    let discovered = Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let ui_state = Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    let supervisor: crate::SharedSupervisor =
+        Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+
+    crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+        Some("rig"),
+        &[source.to_string()],
+        false,
+    )
+    .expect("add modules succeeds");
+
+    let cfg = crate::config::get_config(&config_state);
+    assert!(cfg.inprocess_modules.iter().any(|e| e.name == source));
+    assert!(cfg.profiles.not_live.modules.iter().any(|m| m == source));
+    assert!(cfg.profiles.currently_live.modules.iter().any(|m| m == source));
+    assert!(cfg
+        .profiles
+        .custom
+        .values()
+        .any(|d| d.modules.iter().any(|m| m == source)));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn restore_on_startup_suppresses_local_source_for_restored_alias() {
+    let (dir, config_state, module_registry) = temp_alias_state();
+    let source = "tts-rs";
+    let alias = "rig-tts-rs";
+    let hub = silent_hub(2, 30, HashMap::new());
+    let (ack, _rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted);
+    report_inventory(&hub, "node-1", 1, 2, vec![tts_inventory_module()]);
+    let discovered = Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let ui_state = Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    let supervisor: crate::SharedSupervisor =
+        Arc::new(std::sync::Mutex::new(crate::supervision::ProcessTable::new()));
+    crate::queries::add_node_modules(
+        &hub,
+        &config_state,
+        &module_registry,
+        &discovered,
+        &ui_state,
+        &supervisor,
+        "node-1",
+        Some("rig"),
+        &[source.to_string()],
+        false,
+    )
+    .unwrap();
+    // Simulate a pre-fix config that still lists the local source.
+    seed_local_source_in_config(&config_state, source);
+
+    let fresh_discovered = Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let fresh_persist = crate::module_registry::ModuleRegistryPersistence::load(&config_state);
+    let restored = crate::remote_modules::restore_on_startup(
+        &dir,
+        &config_state,
+        &fresh_discovered,
+        &fresh_persist,
+    );
+    assert_eq!(restored, vec![alias.to_string()]);
+
+    let cfg = crate::config::get_config(&config_state);
+    for list in [
+        &cfg.inputs,
+        &cfg.preprocess_modules,
+        &cfg.inprocess_modules,
+        &cfg.postprocess_modules,
+    ] {
+        assert!(!list.iter().any(|e| e.name == source));
+    }
+    assert!(cfg.inprocess_modules.iter().any(|e| e.name == alias));
+    assert!(cfg.profiles.not_live.modules.iter().any(|m| m == alias));
+    assert!(cfg.profiles.currently_live.modules.iter().any(|m| m == alias));
+    assert!(!cfg.profiles.not_live.modules.iter().any(|m| m == source));
+    assert!(!cfg.profiles.currently_live.modules.iter().any(|m| m == source));
+    assert!(!cfg
+        .profiles
+        .custom
+        .values()
+        .any(|d| d.modules.iter().any(|m| m == source)));
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -244,6 +244,19 @@ impl AuthStore {
             .map(|s| (s.instance_uuid7.clone(), s.last_activity_ms))
     }
 
+    /// Whether `module_name` has a live authenticated session (not shut down and
+    /// not declared unresponsive). Used by the pipeline's connectivity check so
+    /// a stale sender slot or removed/closed session never receives messages.
+    pub fn has_live_session(&self, module_name: &str) -> bool {
+        let sessions = self.sessions.lock().unwrap();
+        sessions.values().any(|s| {
+            s.module_name == module_name
+                && s.authenticated
+                && s.shutdown_at.is_none()
+                && !s.unresponsive
+        })
+    }
+
     pub fn generate_token(&self, instance_uuid7: &str, module_name: &str) -> String {
         generate_auth_token(&self.secret, instance_uuid7, module_name)
     }

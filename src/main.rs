@@ -2862,7 +2862,7 @@ cockatiel
             .map(|m| m.name.clone())
             .collect(),
         input_modules: config.inputs.iter().map(|m| m.name.clone()).collect(),
-        ack_timeout_ms: 3000,
+        ack_timeout_ms: config::effective_module_ack_timeout_ms(config.module_ack_timeout_ms),
         critical_modules: Vec::new(),
     };
 
@@ -2878,6 +2878,7 @@ cockatiel
     // meet the module's authority + rank and pay its price for the module to
     // run on their message.
     {
+        orchestrator.auth_store = Some(auth_store.clone());
         orchestrator.set_module_gates(discovered_gates(&discovered_registry));
         orchestrator.user_db = Some(user_db_client.clone());
     }
@@ -3473,7 +3474,7 @@ cockatiel
                         .map(|m| m.name.clone())
                         .collect(),
                     input_modules: config.inputs.iter().map(|m| m.name.clone()).collect(),
-                    ack_timeout_ms: 3000,
+                    ack_timeout_ms: config::effective_module_ack_timeout_ms(config.module_ack_timeout_ms),
                     critical_modules: Vec::new(),
                 };
                 orchestrator.set_config(updated).await;

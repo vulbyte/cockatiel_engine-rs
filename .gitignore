@@ -125,3 +125,8 @@ nodes.json
 node_epoch
 remote_modules.json
 remote_modules/
+
+# Dev-scoped remote state
+dev-nodes.json
+dev-remote_modules.json
+dev-remote_modules/

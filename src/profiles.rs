@@ -76,6 +76,18 @@ pub fn reconcile_tick(
     state: &mut ReconcileState,
     any_live: bool,
 ) {
+    let config_dir = {
+        let state = config_state.lock().unwrap();
+        state
+            .path
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf()
+    };
+    let cfg_snapshot = config::get_config(config_state);
+    let suppressed =
+        crate::remote_modules::superseded_local_sources(&config_dir, &cfg_snapshot);
+
     // Snapshot discovery (name, autostart, live_only, is_control) once; never
     // hold the registry lock while spawning, since start_module re-locks it.
     let (modules, known): (Vec<(String, bool, bool, bool, bool, bool)>, HashSet<String>) = {
@@ -83,6 +95,9 @@ pub fn reconcile_tick(
         let mut modules = Vec::new();
         let mut known = HashSet::new();
         for (name, m) in reg.iter() {
+            if suppressed.contains(name) {
+                continue;
+            }
             known.insert(name.clone());
             let control = m.manifest.capabilities == "control"
                 || m.manifest.kind == "tui"
@@ -98,6 +113,9 @@ pub fn reconcile_tick(
             ));
         }
         known.extend(extra_known_names(module_registry, auth_store));
+        for name in &suppressed {
+            known.remove(name);
+        }
         (modules, known)
     };
 
