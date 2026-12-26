@@ -1310,6 +1310,8 @@ fn node_add_modules_creates_alias_manifest_config_registry_and_start_op() {
     let (ack, mut rx) = register_valid(&hub, 1, "node-1", "boot-1");
     assert!(ack.accepted, "reason: {}", ack.reason);
     hub.registry().set_name("node-1", "stream-rig");
+    hub.registry()
+        .update_address("node-1", NodeAddress::new("101.102.103.104", 9735));
     report_inventory(&hub, "node-1", 1, 2, vec![tts_inventory_module()]);
     let discovered = Arc::new(std::sync::Mutex::new(
         crate::module_manager::ModuleRegistry::new(),
@@ -1352,6 +1354,7 @@ fn node_add_modules_creates_alias_manifest_config_registry_and_start_op() {
     assert_eq!(manifest["launch_command"], "");
     assert!(manifest["binary"].is_null());
     assert_eq!(manifest["permissions"], serde_json::json!(["adapter:send"]));
+    assert_eq!(manifest["color"], "#7dff81");
 
     // Discovered first-class module + auto-approved in modules.json.
     assert!(discovered.lock().unwrap().get(alias).is_some());

@@ -1126,12 +1126,12 @@ fn report_dropped_query_response(ctx: &QueryContext<'_>) {
 
 /// Order a `module_list` result for display.
 ///
-/// Every stage list in config.json is ordered (Shift+up/down reorders rewrite
-/// these lists and the engine walks them in order), so within each stage group
-/// `module_list` preserves the config list order for inputs, preprocess,
-/// inprocess and postprocess alike. Modules not present in any list fall back
-/// to alphabetical order. Position remains the primary key so the TUI's stage
-/// groups stay grouped.
+/// Only in-process is an ordered chain: `inprocess` preserves the config
+/// `inprocessModules` order (with modules absent from the chain falling back
+/// alphabetically). Every other stage — inputs/adapters (including control
+/// entries whose reported position may be input or control), pre-process and
+/// post-process — is displayed alphabetically by module name. Position remains
+/// the primary key so the TUI's stage groups stay grouped.
 fn sort_module_list(config: &Config, list: &mut [serde_json::Value]) {
     fn index_of(list: &[crate::ModuleEntry]) -> std::collections::HashMap<String, usize> {
         list.iter()
@@ -1139,35 +1139,25 @@ fn sort_module_list(config: &Config, list: &mut [serde_json::Value]) {
             .map(|(i, m)| (m.name.clone(), i))
             .collect()
     }
-    let input_order = index_of(&config.inputs);
-    let pre_order = index_of(&config.preprocess_modules);
     let in_order = index_of(&config.inprocess_modules);
-    let post_order = index_of(&config.postprocess_modules);
-    let order_for = |name: &str, pos: &str| -> Option<usize> {
-        match pos {
-            "input" => input_order.get(name).copied(),
-            "preprocess" => pre_order.get(name).copied(),
-            "inprocess" => in_order.get(name).copied(),
-            "postprocess" => post_order.get(name).copied(),
-            _ => input_order
-                .get(name)
-                .or_else(|| pre_order.get(name))
-                .or_else(|| in_order.get(name))
-                .or_else(|| post_order.get(name))
-                .copied(),
-        }
-    };
+    let inprocess_rank = |name: &str| -> Option<usize> { in_order.get(name).copied() };
     list.sort_by(|a, b| {
         let aname = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let bname = b.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let apos = a.get("position").and_then(|v| v.as_str()).unwrap_or("");
         let bpos = b.get("position").and_then(|v| v.as_str()).unwrap_or("");
         apos.cmp(bpos)
-            .then_with(|| match (order_for(aname, apos), order_for(bname, bpos)) {
-                (Some(i), Some(j)) => i.cmp(&j),
-                (Some(_), None) => std::cmp::Ordering::Less,
-                (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => std::cmp::Ordering::Equal,
+            .then_with(|| {
+                if apos == "inprocess" && bpos == "inprocess" {
+                    match (inprocess_rank(aname), inprocess_rank(bname)) {
+                        (Some(i), Some(j)) => i.cmp(&j),
+                        (Some(_), None) => std::cmp::Ordering::Less,
+                        (None, Some(_)) => std::cmp::Ordering::Greater,
+                        (None, None) => std::cmp::Ordering::Equal,
+                    }
+                } else {
+                    std::cmp::Ordering::Equal
+                }
             })
             .then_with(|| aname.cmp(bname))
     });
@@ -1255,6 +1245,28 @@ fn apply_remote_derived_fields(
                 .get(name)
                 .map(|r| r.derived_from.clone())
                 .unwrap_or_default()
+        );
+    }
+}
+
+/// Override remote aliases' `color` with the quaternion-derived colour of their
+/// source node (current registry address, falling back to a hash of node_id).
+/// Local modules keep their manifest colour.
+fn apply_remote_colors(
+    entries: &mut HashMap<String, serde_json::Value>,
+    remote_map: &crate::remote_modules::RemoteModuleMap,
+    registry: &crate::node_link::NodeRegistry,
+) {
+    for (name, entry) in entries.iter_mut() {
+        let Some(record) = remote_map.get(name) else {
+            continue;
+        };
+        let host = registry
+            .get(&record.node_id)
+            .and_then(|entry| entry.address)
+            .map(|address| address.host);
+        entry["color"] = serde_json::json!(
+            crate::quaternion_color::color_for_node_address(host.as_deref(), &record.node_id)
         );
     }
 }
@@ -2463,7 +2475,7 @@ pub(crate) fn add_node_modules(
             }
             derived_from = base.to_string();
         }
-        let manifest_json = crate::remote_modules::synthetic_manifest_json(
+        let mut manifest_json = crate::remote_modules::synthetic_manifest_json(
             &alias,
             &inv_module.module_name,
             &inv_module.description,
@@ -2471,6 +2483,14 @@ pub(crate) fn add_node_modules(
             &inv_module.capabilities,
             &inv_module.manifest_json,
         );
+        let node_host = hub
+            .registry()
+            .get(node_id)
+            .and_then(|entry| entry.address)
+            .map(|address| address.host);
+        let alias_color =
+            crate::quaternion_color::color_for_node_address(node_host.as_deref(), node_id);
+        manifest_json["color"] = serde_json::json!(alias_color);
         let manifest: crate::module_manager::ModuleManifest =
             match serde_json::from_value(manifest_json.clone()) {
                 Ok(m) => m,
@@ -4538,6 +4558,12 @@ async fn dispatch(
                 apply_module_build_fields(entry, supervisor, name);
             }
             apply_remote_derived_fields(&mut entries, &remote_map);
+            let node_registry = crate::node_link::global()
+                .map(|hub| hub.registry())
+                .unwrap_or_else(|| {
+                    crate::node_link::NodeRegistry::load(&node_config_dir(config_state))
+                });
+            apply_remote_colors(&mut entries, &remote_map, &node_registry);
 
             // Refresh the in-memory gates from the LIVE manifests so a
             // price/rank/authority edit made in the TUI takes effect without an
@@ -11304,7 +11330,7 @@ fn module_load_counts_expects_autostart_plus_live_and_excludes_the_host() {
 }
 
 #[test]
-fn sort_module_list_keeps_config_order_for_every_stage() {
+fn sort_module_list_alphabetizes_fixed_stages_and_keeps_the_inprocess_chain() {
     let config: Config = serde_json::from_str(
         r#"{
         "timeline_database_location": "./t.db",
@@ -11329,6 +11355,8 @@ fn sort_module_list_keeps_config_order_for_every_stage() {
         mk("tts", "postprocess"),
         mk("score-messages", "inprocess"),
         mk("twitch", "input"),
+        mk("control-z", "control"),
+        mk("control-a", "control"),
     ];
     sort_module_list(&config, &mut list);
 
@@ -11338,10 +11366,11 @@ fn sort_module_list_keeps_config_order_for_every_stage() {
             .map(|e| e["name"].as_str().unwrap().to_string())
             .collect()
     };
-    assert_eq!(names_for("input"), vec!["twitch", "discord"]);
-    assert_eq!(names_for("preprocess"), vec!["zeta", "alpha"]);
+    assert_eq!(names_for("input"), vec!["discord", "twitch"]);
+    assert_eq!(names_for("preprocess"), vec!["alpha", "zeta"]);
     assert_eq!(names_for("inprocess"), vec!["score-messages", "demerit"]);
-    assert_eq!(names_for("postprocess"), vec!["tts", "clip"]);
+    assert_eq!(names_for("postprocess"), vec!["clip", "tts"]);
+    assert_eq!(names_for("control"), vec!["control-a", "control-z"]);
     assert_eq!(names_for("unknown"), vec!["mystery-a", "mystery-b"]);
 }
 
@@ -12884,6 +12913,45 @@ mod config_sync_query_tests {
         apply_remote_derived_fields(&mut entries, &map);
         assert_eq!(entries["fish"]["derived_from"], "");
         assert_eq!(entries["rig-fish"]["derived_from"], "fish");
+    }
+
+    #[test]
+    fn module_list_override_uses_quaternion_color_for_remote_aliases_only() {
+        let mut entries: HashMap<String, serde_json::Value> = HashMap::new();
+        entries.insert(
+            "fish".to_string(),
+            serde_json::json!({"name": "fish", "color": "#123456"}),
+        );
+        entries.insert(
+            "rig-fish".to_string(),
+            serde_json::json!({"name": "rig-fish", "color": "#000000"}),
+        );
+        let mut map = crate::remote_modules::RemoteModuleMap::new();
+        map.insert(
+            "rig-fish".to_string(),
+            crate::remote_modules::RemoteModuleRecord {
+                node_id: "node-1".to_string(),
+                source_module_name: "fish".to_string(),
+                system_name: "rig".to_string(),
+                autostart: false,
+                manifest: serde_json::json!({}),
+                derived_from: String::new(),
+            },
+        );
+        let registry = crate::node_link::NodeRegistry::in_memory();
+        registry.preapprove_node("node-1", "rig", "");
+        registry.update_address("node-1", crate::node_link::NodeAddress::new("101.102.103.104", 9735));
+        apply_remote_colors(&mut entries, &map, &registry);
+        assert_eq!(entries["fish"]["color"], "#123456");
+        assert_eq!(entries["rig-fish"]["color"], "#7dff81");
+
+        // Address missing or non-IPv4 -> deterministic node_id hash fallback.
+        let empty = crate::node_link::NodeRegistry::in_memory();
+        apply_remote_colors(&mut entries, &map, &empty);
+        assert_eq!(
+            entries["rig-fish"]["color"],
+            crate::quaternion_color::color_for_node_address(None, "node-1")
+        );
     }
 
     #[test]

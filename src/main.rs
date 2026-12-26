@@ -38,6 +38,8 @@ mod node_link;
 
 mod remote_modules;
 
+mod quaternion_color;
+
 #[cfg(feature = "iroh-transport")]
 mod iroh_transport;
 
