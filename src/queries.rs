@@ -399,6 +399,9 @@ pub(crate) struct QueryContext<'a> {
     pub module_metrics: &'a SharedModuleMetrics,
     /// The engine-owned metrics database, for `stats_chart` / `stats_metrics`.
     pub stats_db: &'a crate::stats::SharedStatsDb,
+    /// Engine config-sync manager + module state DB, for `config_sync_*` /
+    /// `module_state_get`.
+    pub config_sync: &'a crate::config_sync::SharedConfigSync,
     /// The engine-owned process table, for `module_start` / `module_stop` /
     /// `module_restart` (the single-WebSocket control-surface rewrite).
     pub supervisor: &'a crate::SharedSupervisor,
@@ -554,6 +557,14 @@ pub(crate) enum QueryRoute {
     ConfigRead,
     /// Write one config source of a target (`config_write`). Control surface only.
     ConfigWrite,
+    /// List pending config-sync conflicts (`config_sync_conflicts`). Control
+    /// surface only.
+    ConfigSyncConflicts,
+    /// Resolve a pending config-sync conflict (`config_sync_resolve`). Control
+    /// surface only.
+    ConfigSyncResolve,
+    /// Read stored module state (`module_state_get`). Control surface only.
+    ModuleStateGet,
     /// Global block / unblock (`userdb_block`, `userdb_unblock`). Open to any
     /// authenticated module at the dispatcher; the handler
     /// (`resolve_block_actor_and_target`) enforces that the *actor* named in
@@ -784,6 +795,9 @@ pub(crate) fn classify_query(query_id: &str) -> QueryRoute {
         "config_targets" => QueryRoute::ConfigTargets,
         "config_read" => QueryRoute::ConfigRead,
         "config_write" => QueryRoute::ConfigWrite,
+        "config_sync_conflicts" => QueryRoute::ConfigSyncConflicts,
+        "config_sync_resolve" => QueryRoute::ConfigSyncResolve,
+        "module_state_get" => QueryRoute::ModuleStateGet,
         "set_credentials" => QueryRoute::SetCredentials,
         "test_archive" => QueryRoute::TestArchive,
         "stats" => QueryRoute::Stats,
@@ -999,6 +1013,11 @@ pub(crate) fn caller_gate(
         }
         QueryRoute::ConfigTargets | QueryRoute::ConfigRead | QueryRoute::ConfigWrite => {
             (!control_surface).then_some("config editor denied: not the control surface")
+        }
+        QueryRoute::ConfigSyncConflicts
+        | QueryRoute::ConfigSyncResolve
+        | QueryRoute::ModuleStateGet => {
+            (!control_surface).then_some("config sync denied: not the control surface")
         }
         // There is no raw-SQL escape hatch and no unknown-query path: a query
         // the engine does not name is denied outright.
@@ -1222,6 +1241,42 @@ fn discovered_module_entry(
         "credential_values": credential_values,
         "config_complete": config_complete,
     })
+}
+
+/// Populate each `module_list` entry's `derived_from` field from the remote
+/// module map (empty for standalone modules).
+fn apply_remote_derived_fields(
+    entries: &mut HashMap<String, serde_json::Value>,
+    remote_map: &crate::remote_modules::RemoteModuleMap,
+) {
+    for (name, entry) in entries.iter_mut() {
+        entry["derived_from"] = serde_json::json!(
+            remote_map
+                .get(name)
+                .map(|r| r.derived_from.clone())
+                .unwrap_or_default()
+        );
+    }
+}
+
+/// Parse the optional `share_settings` map from a `node_add_modules` payload.
+fn parse_share_settings_payload(
+    payload: &serde_json::Value,
+) -> std::collections::BTreeMap<String, String> {
+    payload
+        .get("share_settings")
+        .and_then(|v| v.as_object())
+        .map(|obj| {
+            obj.iter()
+                .filter_map(|(k, v)| {
+                    let key = k.trim();
+                    let base = v.as_str()?.trim();
+                    (!key.is_empty() && !base.is_empty())
+                        .then(|| (key.to_string(), base.to_string()))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 /// Apply the empty defaults every `module_list` row carries even when it only
@@ -2300,6 +2355,7 @@ pub(crate) fn add_node_modules(
     node_id: &str,
     system_name_override: Option<&str>,
     modules: &[String],
+    share_settings: &std::collections::BTreeMap<String, String>,
     start: bool,
 ) -> Result<NodeModuleAddOutcome, String> {
     if hub.registry().get(node_id).is_none() && hub.node_snapshot(node_id).is_none() {
@@ -2387,6 +2443,26 @@ pub(crate) fn add_node_modules(
             skipped.push(format!("{alias}: alias already exists"));
             continue;
         }
+        let mut derived_from = String::new();
+        if let Some(raw_base) = share_settings.get(source) {
+            let base = raw_base.trim();
+            let cfg = get_config(config_state);
+            let exists = crate::remote_modules::base_module_exists(
+                &config_dir,
+                &cfg,
+                &discovered_registry.lock().unwrap(),
+                module_registry,
+                base,
+            ) || remote_map.contains_key(base)
+                || remote_map.values().any(|r| r.source_module_name == base);
+            if !exists {
+                skipped.push(format!(
+                    "{alias}: share_settings base '{base}' does not exist"
+                ));
+                continue;
+            }
+            derived_from = base.to_string();
+        }
         let manifest_json = crate::remote_modules::synthetic_manifest_json(
             &alias,
             &inv_module.module_name,
@@ -2417,6 +2493,7 @@ pub(crate) fn add_node_modules(
             system_name: system_name.clone(),
             autostart: manifest.autostart,
             manifest: manifest_json,
+            derived_from: derived_from.clone(),
         };
         if let Err(e) = crate::remote_modules::put_record(&config_dir, &alias, record.clone()) {
             let _ = std::fs::remove_dir_all(&dir);
@@ -2619,6 +2696,7 @@ async fn node_connect_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
             &dialed.node_id,
             None,
             &modules,
+            &Default::default(),
             start,
         ) {
             Ok(outcome) => {
@@ -2679,6 +2757,7 @@ fn node_add_modules_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
         .get("start")
         .and_then(|v| v.as_bool())
         .unwrap_or(true);
+    let share_settings = parse_share_settings_payload(&payload);
     let Some(hub) = crate::node_link::global() else {
         return QueryOutcome::denied("node link unavailable");
     };
@@ -2692,6 +2771,7 @@ fn node_add_modules_query(ctx: &QueryContext<'_>, sql: &str) -> QueryOutcome {
         node_id,
         system_name,
         &modules,
+        &share_settings,
         start,
     ) {
         Ok(outcome) => {
@@ -4243,6 +4323,7 @@ async fn dispatch(
                 })
                 .collect();
             let registered = module_registry.values();
+            let remote_map = crate::remote_modules::load(&node_config_dir(config_state));
 
             // Merge by module name: discovered (manifests on disk) +
             // registered (persisted modules.json) + live sessions.
@@ -4456,6 +4537,7 @@ async fn dispatch(
                 entry["profile_styles"] = serde_json::Value::Object(profile_styles.clone());
                 apply_module_build_fields(entry, supervisor, name);
             }
+            apply_remote_derived_fields(&mut entries, &remote_map);
 
             // Refresh the in-memory gates from the LIVE manifests so a
             // price/rank/authority edit made in the TUI takes effect without an
@@ -4998,6 +5080,112 @@ async fn dispatch(
                     result_blob: Vec::new(),
                     error: e,
                 },
+            }
+        }
+        QueryRoute::ConfigSyncConflicts => {
+            let v = serde_json::json!({ "conflicts": ctx.config_sync.list_pending() });
+            QueryOutcome::success(v.to_string().into_bytes())
+        }
+        QueryRoute::ConfigSyncResolve => {
+            let payload: serde_json::Value = match serde_json::from_str(sql) {
+                Ok(v) => v,
+                Err(_) => return QueryOutcome::denied("config_sync_resolve requires JSON"),
+            };
+            let module_name = payload
+                .get("module_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(module_name) = module_name else {
+                return QueryOutcome::denied("config_sync_resolve requires module_name");
+            };
+            let keep = payload
+                .get("keep")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .unwrap_or("");
+            let keep_module = match keep {
+                "engine" => false,
+                "module" => true,
+                _ => {
+                    return QueryOutcome::denied(
+                        "config_sync_resolve requires keep: \"engine\" or \"module\"",
+                    );
+                }
+            };
+            let request_id = payload.get("request_id").and_then(|v| v.as_str());
+            match ctx
+                .config_sync
+                .resolve_by_query(ctx.config_state, module_name, request_id, keep_module)
+                .await
+            {
+                Ok(Some((target_module, ack))) => {
+                    let sender = {
+                        let senders = orchestrator.module_senders.lock().await;
+                        senders.get(&target_module).cloned()
+                    };
+                    if let Some(sender) = sender {
+                        let session = auth_store
+                            .values()
+                            .into_iter()
+                            .find(|s| s.module_name == target_module && s.shutdown_at.is_none());
+                        let (auth_token, instance_uuid7) = session
+                            .map(|s| (s.auth_token, s.instance_uuid7))
+                            .unwrap_or_default();
+                        let reply = ContainerForModule {
+                            version: 3,
+                            auth_token,
+                            module_instance_uuid7: instance_uuid7,
+                            payload: Some(Payload::ModuleConfigSyncAck(ack.clone())),
+                        };
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(1000),
+                            sender.send(reply),
+                        )
+                        .await;
+                    }
+                    let v = serde_json::json!({
+                        "resolved": true,
+                        "module_name": target_module,
+                        "settings_key": ack.settings_key,
+                        "settings_sha256": ack.settings_sha256,
+                        "conflict_keys": ack.conflict_keys,
+                    });
+                    QueryOutcome::success(v.to_string().into_bytes())
+                }
+                Ok(None) => {
+                    let v = serde_json::json!({
+                        "resolved": false,
+                        "error": "no pending conflict for that module/request",
+                    });
+                    QueryOutcome::success(v.to_string().into_bytes())
+                }
+                Err(e) => QueryOutcome::denied(e),
+            }
+        }
+        QueryRoute::ModuleStateGet => {
+            let payload: serde_json::Value =
+                serde_json::from_str(sql).unwrap_or(serde_json::Value::Null);
+            let module_name = payload
+                .get("module_name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let Some(module_name) = module_name else {
+                return QueryOutcome::denied("module_state_get requires module_name");
+            };
+            let file_key = payload
+                .get("file_key")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            match ctx
+                .config_sync
+                .state_get(ctx.config_state, module_name, file_key)
+                .await
+            {
+                Ok(v) => QueryOutcome::success(v.to_string().into_bytes()),
+                Err(e) => QueryOutcome::denied(e),
             }
         }
         QueryRoute::UserdbBlock => {
@@ -10024,6 +10212,10 @@ mod tests {
         ("module_metrics_report", QueryRoute::ModuleMetricsReport),
         // Predictions read surface.
         ("prediction_get_score", QueryRoute::PredictionGetScore),
+        // Config sync + module state (control surface).
+        ("config_sync_conflicts", QueryRoute::ConfigSyncConflicts),
+        ("config_sync_resolve", QueryRoute::ConfigSyncResolve),
+        ("module_state_get", QueryRoute::ModuleStateGet),
         // Remote-node management (control surface).
         ("node_list", QueryRoute::NodeList),
         ("node_connect", QueryRoute::NodeConnect),
@@ -10201,6 +10393,9 @@ mod tests {
             QueryRoute::PlatformPollControl,
             QueryRoute::PlatformPollReport,
             QueryRoute::PlatformPollStatus,
+            QueryRoute::ConfigSyncConflicts,
+            QueryRoute::ConfigSyncResolve,
+            QueryRoute::ModuleStateGet,
         ] {
             assert!(
                 reachable.contains(&route),
@@ -12088,6 +12283,7 @@ async fn remote_alias_start_and_stop_ops_route_source_and_placement_instance() {
             system_name: "rig".into(),
             autostart: false,
             manifest: serde_json::json!({}),
+            derived_from: String::new(),
         },
     )
     .unwrap();
@@ -12663,3 +12859,55 @@ fn lifecycle_force_defaults_and_explicit_override() {
         let _ = std::fs::remove_dir_all(&root);
         let _ = std::fs::remove_dir_all(&data_dir);
     }
+
+#[cfg(test)]
+mod config_sync_query_tests {
+    use super::*;
+
+    #[test]
+    fn module_list_rows_carry_derived_from_from_remote_map() {
+        let mut entries: HashMap<String, serde_json::Value> = HashMap::new();
+        entries.insert("fish".to_string(), serde_json::json!({"name": "fish"}));
+        entries.insert("rig-fish".to_string(), serde_json::json!({"name": "rig-fish"}));
+        let mut map = crate::remote_modules::RemoteModuleMap::new();
+        map.insert(
+            "rig-fish".to_string(),
+            crate::remote_modules::RemoteModuleRecord {
+                node_id: "node-1".to_string(),
+                source_module_name: "fish".to_string(),
+                system_name: "rig".to_string(),
+                autostart: false,
+                manifest: serde_json::json!({}),
+                derived_from: "fish".to_string(),
+            },
+        );
+        apply_remote_derived_fields(&mut entries, &map);
+        assert_eq!(entries["fish"]["derived_from"], "");
+        assert_eq!(entries["rig-fish"]["derived_from"], "fish");
+    }
+
+    #[test]
+    fn share_settings_payload_maps_source_to_base() {
+        let payload = serde_json::json!({
+            "share_settings": {
+                "tts-rs": "base-tts",
+                "fish": "fish-base",
+                "": "ignored",
+                "bad": ""
+            }
+        });
+        let parsed = parse_share_settings_payload(&payload);
+        assert_eq!(parsed.get("tts-rs").map(String::as_str), Some("base-tts"));
+        assert_eq!(parsed.get("fish").map(String::as_str), Some("fish-base"));
+        assert_eq!(parsed.len(), 2);
+    }
+
+    #[test]
+    fn config_sync_routes_are_control_surface_only() {
+        for q in ["config_sync_conflicts", "config_sync_resolve", "module_state_get"] {
+            let route = classify_query(q);
+            assert!(caller_gate(route, &[]).is_some());
+            assert!(caller_gate(route, &["surface:control".to_string()]).is_none());
+        }
+    }
+}

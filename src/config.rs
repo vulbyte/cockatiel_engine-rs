@@ -313,6 +313,17 @@ pub struct Config {
     /// at use.
     #[serde(default = "default_standby_check_secs")]
     pub standby_check_secs: u32,
+
+    /// Periodic module<->engine config/state sync interval (seconds).
+    /// Defaults to 300. Also drives the mtime tolerance window (1.5x) used to
+    /// tell delayed syncs apart from real conflicts. 0 falls back to 300.
+    #[serde(default = "default_config_sync_interval_secs")]
+    pub config_sync_interval_secs: u32,
+
+    /// Unknown top-level sections (e.g. per-module settings backups written by
+    /// config sync) preserved verbatim across config reads/writes/backfill.
+    #[serde(default, flatten)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One module profile: a short display abbreviation, a display color, and the
@@ -869,6 +880,15 @@ fn default_standby_check_secs() -> u32 {
     30
 }
 
+fn default_config_sync_interval_secs() -> u32 {
+    300
+}
+
+/// Effective config-sync interval (seconds). 0 falls back to the 300s default.
+pub fn effective_config_sync_interval_secs(configured: u32) -> u32 {
+    if configured == 0 { 300 } else { configured }
+}
+
 /// Clamp the configured standby check cadence to a sane minimum (1s).
 pub fn effective_standby_check_secs(configured: u32) -> u32 {
     configured.max(1)
@@ -1141,7 +1161,7 @@ pub fn backfill_config_defaults(state: &Arc<Mutex<ConfigState>>) {
     };
 
     let mut changed = false;
-    let defaults: [(&str, serde_json::Value); 25] = [
+    let defaults: [(&str, serde_json::Value); 26] = [
         (
             "max_message_bytes",
             serde_json::json!(default_max_message_bytes()),
@@ -1235,6 +1255,10 @@ pub fn backfill_config_defaults(state: &Arc<Mutex<ConfigState>>) {
         (
             "standby_check_secs",
             serde_json::json!(default_standby_check_secs()),
+        ),
+        (
+            "config_sync_interval_secs",
+            serde_json::json!(default_config_sync_interval_secs()),
         ),
     ];
     for (key, value) in defaults {
@@ -1490,6 +1514,7 @@ const CONFIG_TEMPLATE: &str = r##"{
     "allow_standby": false,
     "standby_idle_secs": 300,
     "standby_check_secs": 30,
+    "config_sync_interval_secs": 300,
     "command_token": "!",
     "inputs": [],
     "preprocessModules": [],

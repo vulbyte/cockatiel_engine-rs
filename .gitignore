@@ -132,3 +132,4 @@ dev-remote_modules.json
 dev-remote_modules/
 
 dev-modules.json
+dev-module_states.db

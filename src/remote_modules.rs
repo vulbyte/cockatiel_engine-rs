@@ -39,6 +39,10 @@ pub struct RemoteModuleRecord {
     /// manifest directory on startup if it was removed).
     #[serde(default)]
     pub manifest: serde_json::Value,
+    /// When this alias shares settings/state with a local/base module, the base
+    /// module's name (empty for standalone aliases).
+    #[serde(default)]
+    pub derived_from: String,
 }
 
 pub type RemoteModuleMap = BTreeMap<String, RemoteModuleRecord>;
@@ -233,6 +237,55 @@ pub fn source_for_alias(config_dir: &Path, alias: &str) -> Option<String> {
         .get(alias)
         .map(|r| r.source_module_name.clone())
         .filter(|s| !s.trim().is_empty())
+}
+
+/// The shared base module for a derived/linked alias, if configured.
+pub fn derived_from_for_alias(config_dir: &Path, alias: &str) -> Option<String> {
+    load(config_dir)
+        .get(alias)
+        .map(|r| r.derived_from.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// True when `base` names a known module (remote alias, discovered manifest,
+/// registered module, or present in the engine's pipeline/placement config).
+pub fn base_module_exists(
+    config_dir: &Path,
+    config: &Config,
+    discovered: &ModuleRegistry,
+    module_registry: &ModuleRegistryPersistence,
+    base: &str,
+) -> bool {
+    let base = base.trim();
+    if base.is_empty() {
+        return false;
+    }
+    let map = load(config_dir);
+    if map.contains_key(base) {
+        return true;
+    }
+    if discovered.get(base).is_some() {
+        return true;
+    }
+    if module_registry.find(base).is_some() {
+        return true;
+    }
+    [
+        &config.inputs,
+        &config.preprocess_modules,
+        &config.inprocess_modules,
+        &config.postprocess_modules,
+    ]
+    .iter()
+    .any(|list| list.iter().any(|e| e.name == base))
+        || config.module_placements.contains_key(base)
+        || config.profiles.not_live.modules.iter().any(|m| m == base)
+        || config.profiles.currently_live.modules.iter().any(|m| m == base)
+        || config
+            .profiles
+            .custom
+            .values()
+            .any(|d| d.modules.iter().any(|m| m == base))
 }
 
 /// Remove one alias mapping + its synthetic manifest directory. Returns the
@@ -463,6 +516,20 @@ mod tests {
         assert!(!valid_alias_name("../escape"));
         assert!(!valid_alias_name("a/b"));
         assert!(!valid_alias_name(".."));
+    }
+
+    #[test]
+    fn derived_from_defaults_empty_and_roundtrips() {
+        let legacy = r#"{"node_id":"n1","source_module_name":"tts-rs","system_name":"rig"}"#;
+        let rec: RemoteModuleRecord = serde_json::from_str(legacy).unwrap();
+        assert_eq!(rec.derived_from, "");
+        let with = RemoteModuleRecord {
+            derived_from: "base-fish".to_string(),
+            ..rec
+        };
+        let raw = serde_json::to_string(&with).unwrap();
+        let back: RemoteModuleRecord = serde_json::from_str(&raw).unwrap();
+        assert_eq!(back.derived_from, "base-fish");
     }
 
     #[test]

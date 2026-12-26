@@ -1328,6 +1328,7 @@ fn node_add_modules_creates_alias_manifest_config_registry_and_start_op() {
         "node-1",
         None,
         &["tts-rs".to_string()],
+        &Default::default(),
         true,
     )
     .expect("add modules succeeds");
@@ -1434,6 +1435,7 @@ fn node_add_modules_sanitizes_system_name_and_dedups_aliases() {
         "node-1",
         Some("  Stream Rig / 01  "),
         &["tts-rs".to_string()],
+        &Default::default(),
         false,
     )
     .unwrap();
@@ -1455,6 +1457,7 @@ fn node_add_modules_sanitizes_system_name_and_dedups_aliases() {
             "../escape".to_string(),
             "missing-module".to_string(),
         ],
+        &Default::default(),
         false,
     )
     .unwrap();
@@ -1478,6 +1481,7 @@ fn node_add_modules_sanitizes_system_name_and_dedups_aliases() {
         "node-1",
         Some("../.."),
         &["tts-rs".to_string()],
+        &Default::default(),
         false,
     )
     .err()
@@ -1514,6 +1518,7 @@ fn node_add_modules_offline_persists_alias_and_warns_start_skipped() {
         "node-1",
         None,
         &["tts-rs".to_string()],
+        &Default::default(),
         true,
     )
     .unwrap();
@@ -1592,6 +1597,7 @@ fn cleanup_remote_alias_removes_mapping_manifest_discovered_and_config_lists() {
         "node-1",
         Some("rig"),
         &["tts-rs".to_string()],
+        &Default::default(),
         false,
     )
     .unwrap();
@@ -1676,6 +1682,7 @@ fn node_add_modules_suppresses_local_source_in_pipeline_and_profiles() {
         "node-1",
         Some("rig"),
         &[source.to_string()],
+        &Default::default(),
         false,
     )
     .expect("add modules succeeds");
@@ -1746,6 +1753,7 @@ fn node_add_modules_does_not_suppress_source_placed_remotely() {
         "node-1",
         Some("rig"),
         &[source.to_string()],
+        &Default::default(),
         false,
     )
     .expect("add modules succeeds");
@@ -1787,6 +1795,7 @@ fn restore_on_startup_suppresses_local_source_for_restored_alias() {
         "node-1",
         Some("rig"),
         &[source.to_string()],
+        &Default::default(),
         false,
     )
     .unwrap();
@@ -1853,6 +1862,7 @@ fn node_add_modules_re_add_same_alias_is_fully_idempotent() {
         "node-1",
         None,
         &["tts-rs".to_string()],
+        &Default::default(),
         false,
     )
     .unwrap();
@@ -1868,6 +1878,7 @@ fn node_add_modules_re_add_same_alias_is_fully_idempotent() {
             "node-1",
             None,
             &["tts-rs".to_string()],
+        &Default::default(),
             false,
         )
         .unwrap();
@@ -1946,6 +1957,7 @@ fn node_add_modules_reports_existing_alias_for_changed_system_name_or_node() {
         "node-1",
         Some("rig"),
         &["tts-rs".to_string()],
+        &Default::default(),
         false,
     )
     .unwrap();
@@ -1962,6 +1974,7 @@ fn node_add_modules_reports_existing_alias_for_changed_system_name_or_node() {
         "node-1",
         Some("other"),
         &["tts-rs".to_string()],
+        &Default::default(),
         false,
     )
     .unwrap();
@@ -1986,6 +1999,7 @@ fn node_add_modules_reports_existing_alias_for_changed_system_name_or_node() {
         "node-2",
         Some("rig2"),
         &["tts-rs".to_string()],
+        &Default::default(),
         false,
     )
     .unwrap();
@@ -2039,6 +2053,7 @@ fn restore_on_startup_skips_duplicate_alias_for_same_source() {
         "node-1",
         Some("rig"),
         &["tts-rs".to_string()],
+        &Default::default(),
         false,
     )
     .unwrap();

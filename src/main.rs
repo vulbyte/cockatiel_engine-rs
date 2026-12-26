@@ -88,6 +88,8 @@ mod queries;
 mod profiles;
 mod standby;
 mod config_io;
+mod config_sync;
+mod module_states;
 mod stats;
 use queries::{QueryContext, SharedModuleMetrics, SharedShutdown, ShutdownStage};
 
@@ -3889,6 +3891,15 @@ cockatiel
         });
     }
 
+    // ── Engine-owned module state DB + config sync manager ──────────────
+    let module_states = {
+        let path = module_states::module_states_path(&remote_config_dir);
+        Arc::new(module_states::ModuleStates::open(&path).await?)
+    };
+    let config_sync: config_sync::SharedConfigSync = Arc::new(
+        config_sync::ConfigSyncManager::new(module_states),
+    );
+
     // Control-surface shutdown signal. Parked at Idle until an accepted
     // `engine_shutdown` request moves it to Requested; the accept loop below
     // watches for that and, once the answer has reached the TUI's socket
@@ -4079,6 +4090,7 @@ cockatiel
         let events = Arc::clone(&events);
         let module_metrics = Arc::clone(&module_metrics);
         let stats_db = Arc::clone(&stats_db);
+        let config_sync = Arc::clone(&config_sync);
         let leaderboard = Arc::clone(&leaderboard);
         let stream_schedule = Arc::clone(&stream_schedule);
         let platform_polls = Arc::clone(&platform_polls);
@@ -4125,6 +4137,7 @@ cockatiel
                         events,
                         module_metrics,
                         stats_db,
+                        config_sync,
                         leaderboard,
                         stream_schedule,
                         platform_polls,
@@ -4342,6 +4355,7 @@ async fn handle_connection<S>(
     events: SharedEvents,
     module_metrics: SharedModuleMetrics,
     stats_db: crate::stats::SharedStatsDb,
+    config_sync: crate::config_sync::SharedConfigSync,
     leaderboard: queries::SharedLeaderboard,
     stream_schedule: queries::SharedStreamSchedule,
     platform_polls: SharedPlatformPolls,
@@ -5096,6 +5110,24 @@ where
         }
     }
 
+    // Replay any pending config-sync conflict prompts to this new connection so
+    // a UI that connects after a conflict still sees it.
+    for prompt in config_sync.pending_prompts() {
+        let frame = ContainerForModule {
+            version: 3,
+            auth_token: auth_store
+                .get(&instance_uuid7)
+                .map(|s| s.auth_token)
+                .unwrap_or_default(),
+            module_instance_uuid7: instance_uuid7.clone(),
+            payload: Some(ModulePayload::Prompt(prompt)),
+        };
+        match tokio::time::timeout(Duration::from_millis(500), tx.send(frame)).await {
+            Ok(Ok(())) => {}
+            _ => break,
+        }
+    }
+
     loop {
         tokio::select! {
                     incoming = ws_reader.next() => {
@@ -5183,6 +5215,73 @@ where
                                     &container.module_instance_uuid7,
                                     activity_now,
                                 );
+                            }
+                            Some(EnginePayload::ModuleConfigSync(ref req)) => {
+                                let online: std::collections::HashSet<String> = {
+                                    let senders = orchestrator.module_senders.lock().await;
+                                    senders
+                                        .iter()
+                                        .filter(|(_, s)| !s.is_closed())
+                                        .map(|(n, _)| n.clone())
+                                        .collect()
+                                };
+                                let caller = if route_name.trim().is_empty() {
+                                    module_name.as_str()
+                                } else {
+                                    route_name.as_str()
+                                };
+                                let (ack, prompt_opt) = config_sync
+                                    .process_request(&config_state, caller, req, &online)
+                                    .await;
+                                if let Some(prompt) = prompt_opt {
+                                    let forward = ContainerForModule {
+                                        version: 3,
+                                        auth_token: container.auth_token.clone(),
+                                        module_instance_uuid7: container.module_instance_uuid7.clone(),
+                                        payload: Some(ModulePayload::Prompt(prompt)),
+                                    };
+                                    let senders: Vec<tokio::sync::mpsc::Sender<ContainerForModule>> = {
+                                        let senders = orchestrator.module_senders.lock().await;
+                                        senders.values().cloned().collect()
+                                    };
+                                    for sender in senders {
+                                        if sender.try_send(forward.clone()).is_err() {
+                                            let _ = tokio::time::timeout(
+                                                Duration::from_millis(500),
+                                                sender.send(forward.clone()),
+                                            )
+                                            .await;
+                                        }
+                                    }
+                                }
+                                let sync_ok = ack.ok;
+                                let sync_conflict = ack.conflict;
+                                let sync_error = ack.error.clone();
+                                let reply = ContainerForModule {
+                                    version: 3,
+                                    auth_token: container.auth_token.clone(),
+                                    module_instance_uuid7: container.module_instance_uuid7.clone(),
+                                    payload: Some(ModulePayload::ModuleConfigSyncAck(ack)),
+                                };
+                                let _ = tokio::time::timeout(
+                                    Duration::from_millis(1000),
+                                    tx.send(reply),
+                                )
+                                .await;
+                                if sync_conflict {
+                                    log_event(
+                                        &ui_state,
+                                        format!(
+                                            "[{}] config sync conflict pending operator resolution",
+                                            caller
+                                        ),
+                                    );
+                                } else if !sync_ok {
+                                    log_event(
+                                        &ui_state,
+                                        format!("[{}] config sync rejected: {}", caller, sync_error),
+                                    );
+                                }
                             }
                             Some(EnginePayload::MessagePreProcess(ref msg)) => {
                                 let mut enriched = msg.clone();
@@ -5491,6 +5590,7 @@ where
                                     stream_override: &stream_override,
                                     module_metrics: &module_metrics,
                                     stats_db: &stats_db,
+                                    config_sync: &config_sync,
                                     module_name: &module_name,
                                     instance_uuid7: &instance_uuid7,
                                     tx: &tx,
@@ -5551,6 +5651,7 @@ where
                                     stream_override: &stream_override,
                                     module_metrics: &module_metrics,
                                     stats_db: &stats_db,
+                                    config_sync: &config_sync,
                                     module_name: &module_name,
                                     instance_uuid7: &instance_uuid7,
                                     tx: &tx,
@@ -6099,6 +6200,54 @@ where
                                 }
                             }
                             Some(EnginePayload::PromptResponse(ref resp)) => {
+                                // Config-sync conflict prompts are intercepted here
+                                // before the generic prompt route: Boolean yes (accepted)
+                                // keeps the engine, no keeps the module.
+                                if config_sync::is_config_sync_prompt_id(&resp.prompt_id_uuid7) {
+                                    let keep_module = !resp.accepted;
+                                    match config_sync
+                                        .handle_prompt_response(
+                                            &config_state,
+                                            &resp.prompt_id_uuid7,
+                                            keep_module,
+                                        )
+                                        .await
+                                    {
+                                        Ok(Some((target_module, ack))) => {
+                                            let sender = {
+                                                let senders = orchestrator.module_senders.lock().await;
+                                                senders.get(&target_module).cloned()
+                                            };
+                                            if let Some(sender) = sender {
+                                                let reply = ContainerForModule {
+                                                    version: 3,
+                                                    auth_token: container.auth_token.clone(),
+                                                    module_instance_uuid7: container.module_instance_uuid7.clone(),
+                                                    payload: Some(ModulePayload::ModuleConfigSyncAck(ack)),
+                                                };
+                                                let _ = tokio::time::timeout(
+                                                    Duration::from_millis(1000),
+                                                    sender.send(reply),
+                                                )
+                                                .await;
+                                            }
+                                            log_event(
+                                                &ui_state,
+                                                format!(
+                                                    "[config-sync] conflict resolved for '{}' ({})",
+                                                    target_module,
+                                                    if keep_module { "module" } else { "engine" }
+                                                ),
+                                            );
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => log_event(
+                                            &ui_state,
+                                            format!("[config-sync] resolve failed: {}", e),
+                                        ),
+                                    }
+                                    continue;
+                                }
                                 // Route the user's answer back to whoever is waiting on
                                 // this prompt_id (the engine's own connection prompt, or
                                 // the module that originally raised the prompt).
