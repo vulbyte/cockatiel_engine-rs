@@ -2480,6 +2480,8 @@ cockatiel
         .parent()
         .unwrap_or(Path::new("."))
         .to_path_buf();
+    // Dev runs reset node/alias state (dev-* files) unless COCKATIEL_NOCLEAR.
+    config::reset_dev_runtime_state(&remote_config_dir);
     let remote_modules_root = remote_modules::modules_root(&remote_config_dir);
     if !search_paths.iter().any(|p| p == &remote_modules_root) {
         search_paths.push(remote_modules_root);

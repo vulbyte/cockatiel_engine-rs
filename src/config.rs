@@ -1530,7 +1530,7 @@ pub fn create_config(directory: PathBuf) -> Result<String, String> {
 }
 
 /// Whether `COCKATIEL_NOCLEAR` is truthy (dev resets suppressed).
-fn dev_noclear() -> bool {
+pub fn dev_noclear() -> bool {
     matches!(std::env::var("COCKATIEL_NOCLEAR"), Ok(v) if {
         let v = v.trim().to_ascii_lowercase();
         !(v.is_empty() || v == "0" || v == "false" || v == "no")
@@ -1539,7 +1539,7 @@ fn dev_noclear() -> bool {
 
 /// Whether dev mode is active (`COCKATIEL_DEV` truthy). Inlined here because the
 /// engine does not depend on `cockatiel-client`.
-fn dev_mode() -> bool {
+pub fn dev_mode() -> bool {
     match std::env::var("COCKATIEL_DEV") {
         Ok(v) => {
             let v = v.trim().to_ascii_lowercase();
@@ -1556,6 +1556,41 @@ fn dev_sibling(base: &std::path::Path, prefix: &str) -> PathBuf {
         .map(|n| n.to_string_lossy().to_string())
         .unwrap_or_default();
     base.with_file_name(format!("{prefix}{name}"))
+}
+
+/// Path for engine runtime state in `dir`, dev-prefixed (`dev-<name>`) when
+/// `COCKATIEL_DEV` is active so dev runs do not leak node/alias state into prod
+/// files (and vice versa).
+pub fn runtime_state_path(dir: &std::path::Path, name: &str) -> PathBuf {
+    let base = dir.join(name);
+    if dev_mode() {
+        dev_sibling(&base, "dev-")
+    } else {
+        base
+    }
+}
+
+/// In dev mode (unless `COCKATIEL_NOCLEAR`), drop the dev node registry,
+/// remote-module aliases and their data dirs so each `--dev` run starts clean.
+/// Never touches the production files. Best-effort; called before loading state.
+pub fn reset_dev_runtime_state(config_dir: &std::path::Path) {
+    if !dev_mode() || dev_noclear() {
+        return;
+    }
+    let aliases_file = runtime_state_path(config_dir, "remote_modules.json");
+    if let Ok(raw) = fs::read_to_string(&aliases_file) {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(&raw) {
+            let data_root = crate::module_paths::data_root();
+            for alias in map.keys() {
+                if crate::remote_modules::valid_alias_name(alias) {
+                    let _ = fs::remove_dir_all(crate::module_paths::module_data_dir_in(alias, &data_root));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(runtime_state_path(config_dir, "nodes.json"));
+    let _ = fs::remove_file(&aliases_file);
+    let _ = fs::remove_dir_all(runtime_state_path(config_dir, "remote_modules"));
 }
 
 /// In dev, reset `dev-config.json` from `default-config.json` (copy), or remove

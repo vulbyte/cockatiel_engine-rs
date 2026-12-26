@@ -217,7 +217,7 @@ pub struct NodeRegistry {
 
 impl NodeRegistry {
     pub fn load(dir: &Path) -> Self {
-        let path = dir.join(NODES_FILE);
+        let path = crate::config::runtime_state_path(dir, NODES_FILE);
         let nodes = std::fs::read_to_string(&path)
             .ok()
             .and_then(|raw| serde_json::from_str::<NodeRegistryFile>(&raw).ok())

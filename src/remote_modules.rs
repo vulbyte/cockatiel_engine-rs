@@ -44,11 +44,11 @@ pub struct RemoteModuleRecord {
 pub type RemoteModuleMap = BTreeMap<String, RemoteModuleRecord>;
 
 pub fn file_path(config_dir: &Path) -> PathBuf {
-    config_dir.join(REMOTE_MODULES_FILE)
+    crate::config::runtime_state_path(config_dir, REMOTE_MODULES_FILE)
 }
 
 pub fn modules_root(config_dir: &Path) -> PathBuf {
-    config_dir.join(REMOTE_MODULES_DIR)
+    crate::config::runtime_state_path(config_dir, REMOTE_MODULES_DIR)
 }
 
 pub fn manifest_dir(config_dir: &Path, alias: &str) -> PathBuf {
