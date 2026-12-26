@@ -1640,7 +1640,45 @@ fn reset_dev_config(base_config: &std::path::Path) {
     }
     let dev = dev_sibling(base_config, "dev-");
     let def = dev_sibling(base_config, "default-");
+    // Topology prepared by `scripts/prep-remote.sh --dev` is environment state,
+    // not a user setting: keep node_port/node_advertise_ip across a clean dev
+    // reset so plain `--dev` can drop remote modules/profiles while still
+    // reaching the rig (the script is run before startup).
+    let preserved: Option<serde_json::Value> = fs::read_to_string(&dev)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .map(|old| {
+            let mut keep = serde_json::Map::new();
+            for key in ["node_port", "node_advertise_ip"] {
+                if let Some(v) = old.get(key) {
+                    keep.insert(key.to_string(), v.clone());
+                }
+            }
+            serde_json::Value::Object(keep)
+        });
     if def.exists() {
+        if let Some(keep) = preserved {
+            if let (Ok(def_raw), Ok(mut def_json)) = (
+                fs::read_to_string(&def),
+                fs::read_to_string(&def).and_then(|r| {
+                    serde_json::from_str::<serde_json::Value>(&r)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                }),
+            ) {
+                if let (Some(obj), Some(keep_obj)) =
+                    (def_json.as_object_mut(), keep.as_object())
+                {
+                    for (k, v) in keep_obj {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                    if let Ok(pretty) = serde_json::to_string_pretty(&def_json) {
+                        let _ = write_atomic(&dev, &pretty);
+                        let _ = def_raw;
+                        return;
+                    }
+                }
+            }
+        }
         let _ = fs::copy(&def, &dev);
     } else if dev.exists() {
         let _ = fs::remove_file(&dev);
