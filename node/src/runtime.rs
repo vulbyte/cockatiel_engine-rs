@@ -39,6 +39,7 @@ pub struct NodeCore {
     build_locks: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     lifecycle_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     active_builds: Arc<Mutex<HashMap<String, u32>>>,
+    instance_builds: Arc<Mutex<HashMap<String, InstanceBuild>>>,
     #[cfg(feature = "iroh-transport")]
     pub iroh_endpoint: tokio::sync::OnceCell<iroh::Endpoint>,
 }
@@ -102,6 +103,12 @@ impl RuntimeState {
     }
 }
 
+pub struct InstanceBuild {
+    pub op_id: String,
+    pub pid: Option<u32>,
+    pub cancel: tokio::sync::watch::Sender<bool>,
+}
+
 pub struct ProcHandle {
     pub child: Option<Child>,
     pub log: Arc<Mutex<LogRing>>,
@@ -128,6 +135,7 @@ impl NodeCore {
             build_locks: Arc::new(Mutex::new(HashMap::new())),
             lifecycle_locks: Mutex::new(HashMap::new()),
             active_builds: Arc::new(Mutex::new(HashMap::new())),
+            instance_builds: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(feature = "iroh-transport")]
             iroh_endpoint: tokio::sync::OnceCell::new(),
         }
@@ -185,6 +193,64 @@ impl NodeCore {
         }
     }
 
+    pub fn register_instance_build(
+        &self,
+        instance_id: &str,
+        op_id: &str,
+        cancel: tokio::sync::watch::Sender<bool>,
+    ) {
+        if let Ok(mut builds) = self.instance_builds.lock() {
+            builds.insert(
+                instance_id.to_string(),
+                InstanceBuild {
+                    op_id: op_id.to_string(),
+                    pid: None,
+                    cancel,
+                },
+            );
+        }
+    }
+
+    pub fn set_instance_build_pid(&self, instance_id: &str, op_id: &str, pid: u32) {
+        if let Ok(mut builds) = self.instance_builds.lock()
+            && let Some(build) = builds.get_mut(instance_id)
+            && build.op_id == op_id
+        {
+            build.pid = Some(pid);
+        }
+    }
+
+    /// Cancel an in-flight auto-build for `instance_id` (STOP while BUILDING):
+    /// notify the build task and kill its process group. Returns true when a
+    /// build was present.
+    pub fn cancel_instance_build(&self, instance_id: &str) -> bool {
+        let removed = match self.instance_builds.lock() {
+            Ok(mut builds) => builds.remove(instance_id),
+            Err(_) => None,
+        };
+        let Some(build) = removed else {
+            return false;
+        };
+        let _ = build.cancel.send(true);
+        if let Some(pid) = build.pid {
+            #[cfg(unix)]
+            process::send_kill(pid);
+            #[cfg(not(unix))]
+            let _ = pid;
+        }
+        true
+    }
+
+    pub fn finish_instance_build(&self, instance_id: &str, op_id: &str) {
+        if let Ok(mut builds) = self.instance_builds.lock()
+            && builds
+                .get(instance_id)
+                .is_some_and(|build| build.op_id == op_id)
+        {
+            builds.remove(instance_id);
+        }
+    }
+
     /// Kill any in-flight build process groups (best-effort, on shutdown).
     pub fn cancel_builds(&self) {
         let pids: Vec<u32> = match self.active_builds.lock() {
@@ -196,6 +262,19 @@ impl NodeCore {
             process::send_kill(pid);
             #[cfg(not(unix))]
             let _ = pid;
+        }
+        let instance_builds: Vec<InstanceBuild> = match self.instance_builds.lock() {
+            Ok(mut builds) => builds.drain().map(|(_, b)| b).collect(),
+            Err(_) => Vec::new(),
+        };
+        for build in instance_builds {
+            let _ = build.cancel.send(true);
+            if let Some(pid) = build.pid {
+                #[cfg(unix)]
+                process::send_kill(pid);
+                #[cfg(not(unix))]
+                let _ = pid;
+            }
         }
     }
 
@@ -415,11 +494,23 @@ pub async fn stop_instance(
             .map(|p| p.child.is_some())
             .unwrap_or(false);
         if !has_child {
+            // An auto-build-on-START has no child process yet: cancel the build
+            // process group and land in STOPPED (explicit STOP wins).
+            let had_build = core.cancel_instance_build(instance_id);
             rt.table.mark_stopped(instance_id, existing_code);
-            return Ok(StopOutcome::AlreadyStopped {
-                exit_code: existing_code,
+            return Ok(if had_build {
+                StopOutcome::Stopped {
+                    exit_code: existing_code,
+                }
+            } else {
+                StopOutcome::AlreadyStopped {
+                    exit_code: existing_code,
+                }
             });
         }
+        // A build may still be tracked for this instance if the process table
+        // already held a child from an earlier start; cancel it too.
+        let _ = core.cancel_instance_build(instance_id);
         rt.table.mark_stopping(instance_id);
         rt.table.get(instance_id).and_then(|r| r.pid)
     };

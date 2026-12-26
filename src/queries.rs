@@ -1236,6 +1236,9 @@ fn apply_module_row_defaults(entry: &mut serde_json::Value) {
     if entry.get("ram_bytes").is_none() {
         entry["ram_bytes"] = serde_json::Value::Null;
     }
+    if entry.get("build_percent").is_none() {
+        entry["build_percent"] = serde_json::json!(0);
+    }
 }
 
 /// The LIVE gate fields (`price`, `min_rank`, `authority`) for a discovered
@@ -3989,6 +3992,45 @@ pub(crate) fn module_building(supervisor: &crate::SharedSupervisor, name: &str) 
     false
 }
 
+/// Fill a `module_list` row's `building` + `build_percent` fields. Kept pure
+/// enough to test the JSON shape directly: remote START/RESTART progress drives
+/// `build_percent`, local builds report 0, non-building rows report 0.
+fn apply_module_build_fields(
+    entry: &mut serde_json::Value,
+    supervisor: &crate::SharedSupervisor,
+    name: &str,
+) {
+    let was_building = entry
+        .get("building")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let building_now = was_building || module_building(supervisor, name);
+    entry["building"] = serde_json::json!(building_now);
+    entry["build_percent"] = serde_json::json!(if building_now {
+        module_build_percent(supervisor, name)
+    } else {
+        0
+    });
+}
+
+/// Current build progress percent (0-100) for `module_list`'s `build_percent`
+/// column: remote modules use the hub's latest START/RESTART progress; local
+/// builds (and non-building modules) report 0.
+pub(crate) fn module_build_percent(supervisor: &crate::SharedSupervisor, name: &str) -> u32 {
+    if supervisor.lock().unwrap().is_building(name) {
+        return 0;
+    }
+    if let Some(hub) = crate::node_link::global()
+        && let Some(node_id) = hub.placement_for(name)
+    {
+        if !hub.is_online(&node_id) {
+            return 0;
+        }
+        return hub.remote_instance_build_percent(&node_id, name);
+    }
+    0
+}
+
 /// Whether a manual-restart hold is active for `name` (expired holds prune).
 pub(crate) fn module_restarting(supervisor: &crate::SharedSupervisor, name: &str) -> bool {
     supervisor.lock().unwrap().is_restarting(name)
@@ -4353,6 +4395,7 @@ async fn dispatch(
                 entry["profiles"] = serde_json::json!(membership);
                 entry["active_profile"] = serde_json::json!(active_profile);
                 entry["profile_styles"] = serde_json::Value::Object(profile_styles.clone());
+                apply_module_build_fields(entry, supervisor, name);
             }
 
             // Refresh the in-memory gates from the LIVE manifests so a
@@ -10730,6 +10773,142 @@ mod tests {
     }
 
     #[test]
+    fn module_list_build_percent_tracks_remote_start_progress_updates() {
+        use crate::cockatiel_protobuf::{
+            node_envelope::Payload, NodeEnvelope, NodeIdentity, NodeInstance,
+            NodeInstanceState, NodeOpKind, NodeOpOutcome, NodeOperation,
+            NodeOperationProgress, NodeOperationResult, NodeRegister, NodeStartParams,
+            NodeStateReport,
+        };
+        let mut placements = HashMap::new();
+        placements.insert("remote-mod".to_string(), "node-1".to_string());
+        let hub = crate::node_link::NodeHub::new_with_logger(
+            1,
+            "",
+            30,
+            1024 * 1024,
+            placements,
+            Some(std::sync::Arc::new(|_| {})),
+        );
+        hub.registry().preapprove_node("node-1", "rig", "");
+        let (tx, _rx) = tokio::sync::mpsc::channel(16);
+        let ack = hub.register_node(
+            1,
+            &NodeRegister {
+                identity: Some(NodeIdentity {
+                    node_id: "node-1".into(),
+                    node_boot_id: "boot-1".into(),
+                    name: "rig".into(),
+                    os: "linux".into(),
+                    arch: "x86_64".into(),
+                    node_version: "0.1.0".into(),
+                }),
+                protocol_version: cockatiel_proto::NODE_PROTOCOL_VERSION,
+                engine_epoch: 1,
+                auth_token: String::new(),
+            },
+            tx,
+        );
+        assert!(ack.accepted);
+        crate::node_link::init_global(hub.clone());
+
+        let supervisor = std::sync::Arc::new(std::sync::Mutex::new(
+            crate::supervision::ProcessTable::new(),
+        ));
+        hub.send_operation(
+            "node-1",
+            NodeOperation {
+                op_id: "op-remote-start".into(),
+                kind: NodeOpKind::Start as i32,
+                instance_id: "inst-r".into(),
+                module_name: "remote-mod".into(),
+                node_id: "node-1".into(),
+                engine_epoch: 1,
+                placement_generation: 1,
+                timeout_secs: 60,
+                source_module_name: String::new(),
+                params: Some(crate::cockatiel_protobuf::node_operation::Params::Start(
+                    NodeStartParams::default(),
+                )),
+            },
+        )
+        .unwrap();
+        let envelope = |payload: Payload| NodeEnvelope {
+            version: cockatiel_proto::NODE_PROTOCOL_VERSION,
+            engine_epoch: 1,
+            node_id: "node-1".into(),
+            correlation_id: String::new(),
+            seq: 1,
+            payload: Some(payload),
+        };
+
+        let mut row = serde_json::json!({ "name": "remote-mod" });
+        apply_module_build_fields(&mut row, &supervisor, "remote-mod");
+        // START op pending before building progress: module_list already marks
+        // building (no session yet) and progress starts at 0.
+        assert_eq!(row["building"], serde_json::json!(true));
+        assert_eq!(row["build_percent"], serde_json::json!(0));
+
+        for percent in [42u32, 87u32] {
+            hub.handle_envelope(
+                "node-1",
+                1,
+                envelope(Payload::OperationProgress(NodeOperationProgress {
+                    op_id: "op-remote-start".into(),
+                    state: NodeInstanceState::Building as i32,
+                    stage: "build".into(),
+                    detail: String::new(),
+                    percent,
+                })),
+            )
+            .unwrap();
+            let mut row = serde_json::json!({ "name": "remote-mod" });
+            apply_module_build_fields(&mut row, &supervisor, "remote-mod");
+            assert_eq!(row["building"], serde_json::json!(true));
+            assert_eq!(row["build_percent"], serde_json::json!(percent));
+        }
+
+        hub.handle_envelope(
+            "node-1",
+            1,
+            envelope(Payload::OperationResult(NodeOperationResult {
+                op_id: "op-remote-start".into(),
+                outcome: NodeOpOutcome::Succeeded as i32,
+                reason: String::new(),
+                exit_code: 0,
+                error_code: String::new(),
+                detail: String::new(),
+            })),
+        )
+        .unwrap();
+        hub.handle_envelope(
+            "node-1",
+            1,
+            envelope(Payload::StateReport(NodeStateReport {
+                seq: 1,
+                instances: vec![NodeInstance {
+                    instance_id: "inst-r".into(),
+                    module_name: "remote-mod".into(),
+                    state: NodeInstanceState::Running as i32,
+                    pid: 123,
+                    started_at_ms: 0,
+                    restart_count: 0,
+                    rss_bytes: 0,
+                    pss_bytes: 0,
+                    placement_generation: 1,
+                }],
+                generated_at_ms: 0,
+                engine_epoch: 1,
+            })),
+        )
+        .unwrap();
+        let mut row = serde_json::json!({ "name": "remote-mod" });
+        apply_module_build_fields(&mut row, &supervisor, "remote-mod");
+        assert_eq!(row["building"], serde_json::json!(false));
+        assert_eq!(row["build_percent"], serde_json::json!(0));
+    }
+
+    #[test]
     fn module_list_rows_default_ram_bytes_to_null() {
         let mut row = serde_json::json!({ "name": "clip" });
         apply_module_row_defaults(&mut row);
@@ -11769,6 +11948,110 @@ fn test_config_state(dir: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<c
         pin: 0,
         jwt_secret: String::new(),
     }))
+}
+
+#[tokio::test]
+async fn remote_alias_start_and_stop_ops_route_source_and_placement_instance() {
+    use crate::cockatiel_protobuf::{
+        node_envelope::Payload, NodeIdentity, NodeOpKind, NodeRegister,
+    };
+    let dir = std::env::temp_dir().join(format!("ckt-remote-alias-ops-{}", uuid::Uuid::now_v7()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let config_state = test_config_state(&dir);
+    {
+        let mut st = config_state.lock().unwrap();
+        st.config
+            .module_placements
+            .insert("rig-tts".into(), "node-1".into());
+        st.jwt_secret = "jwt-secret".into();
+    }
+    crate::remote_modules::put_record(
+        &dir,
+        "rig-tts",
+        crate::remote_modules::RemoteModuleRecord {
+            node_id: "node-1".into(),
+            source_module_name: "tts".into(),
+            system_name: "rig".into(),
+            autostart: false,
+            manifest: serde_json::json!({}),
+        },
+    )
+    .unwrap();
+    let registry = std::sync::Arc::new(std::sync::Mutex::new(
+        crate::module_manager::ModuleRegistry::new(),
+    ));
+    let ui_state = std::sync::Arc::new(std::sync::Mutex::new(crate::EngineState::new()));
+    let hub = crate::node_link::NodeHub::new_with_logger(
+        1,
+        "",
+        30,
+        1024 * 1024,
+        HashMap::new(),
+        Some(std::sync::Arc::new(|_| {})),
+    );
+    hub.registry().preapprove_node("node-1", "rig", "");
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let ack = hub.register_node(
+        1,
+        &NodeRegister {
+            identity: Some(NodeIdentity {
+                node_id: "node-1".into(),
+                node_boot_id: "boot-1".into(),
+                name: "rig".into(),
+                os: "linux".into(),
+                arch: "x86_64".into(),
+                node_version: "0.1.0".into(),
+            }),
+            protocol_version: cockatiel_proto::NODE_PROTOCOL_VERSION,
+            engine_epoch: 1,
+            auth_token: String::new(),
+        },
+        tx,
+    );
+    assert!(ack.accepted);
+
+    let start_id = remote_send_start(
+        &hub,
+        &config_state,
+        &registry,
+        &ui_state,
+        "node-1",
+        "rig-tts",
+        false,
+        false,
+    )
+    .unwrap();
+    let sent = rx.try_recv().expect("START envelope");
+    let Some(Payload::Operation(start_op)) = sent.payload else {
+        panic!("expected operation");
+    };
+    assert_eq!(start_op.op_id, start_id);
+    assert_eq!(start_op.kind, NodeOpKind::Start as i32);
+    assert_eq!(start_op.module_name, "rig-tts");
+    assert_eq!(start_op.source_module_name, "tts");
+    let instance_id = start_op.instance_id.clone();
+    let generation = start_op.placement_generation;
+    assert_eq!(
+        hub.placement_instance("node-1", "rig-tts").generation,
+        generation
+    );
+    assert_eq!(
+        hub.placement_instance("node-1", "rig-tts").instance_id,
+        instance_id
+    );
+
+    let stop_id = remote_send_stop(&hub, "node-1", "rig-tts").unwrap();
+    let sent_stop = rx.try_recv().expect("STOP envelope");
+    let Some(Payload::Operation(stop_op)) = sent_stop.payload else {
+        panic!("expected operation");
+    };
+    assert_eq!(stop_op.op_id, stop_id);
+    assert_eq!(stop_op.kind, NodeOpKind::Stop as i32);
+    assert_eq!(stop_op.module_name, "rig-tts");
+    assert_eq!(stop_op.instance_id, instance_id);
+    assert_eq!(stop_op.placement_generation, generation);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

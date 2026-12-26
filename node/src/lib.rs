@@ -1,5 +1,6 @@
 //! Cockatiel placement node daemon library.
 
+pub mod build_progress;
 pub mod config;
 pub mod identity;
 pub mod listener;

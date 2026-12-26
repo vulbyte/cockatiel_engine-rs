@@ -165,6 +165,29 @@ impl InstanceTable {
         Ok(inst)
     }
 
+    /// Begin an auto-build-on-START: create/track the instance as BUILDING
+    /// before the build starts so STOP can find and cancel it.
+    pub fn begin_build(
+        &mut self,
+        instance_id: &str,
+        module_name: &str,
+        op_generation: u64,
+        now_ms: i64,
+    ) -> Result<&mut InstanceRecord, FenceError> {
+        self.check_generation(instance_id, op_generation)?;
+        let inst = self
+            .instances
+            .entry(instance_id.to_string())
+            .or_insert_with(|| InstanceRecord::new(instance_id, module_name));
+        inst.module_name = module_name.to_string();
+        inst.placement_generation = inst.placement_generation.max(op_generation);
+        inst.state = InstanceState::Building;
+        inst.pid = None;
+        inst.started_at_ms = now_ms;
+        inst.exit_code = None;
+        Ok(inst)
+    }
+
     pub fn mark_running(&mut self, instance_id: &str, pid: u32, now_ms: i64) -> bool {
         if let Some(inst) = self.instances.get_mut(instance_id) {
             inst.state = InstanceState::Running;

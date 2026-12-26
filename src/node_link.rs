@@ -1260,13 +1260,57 @@ impl NodeHub {
         let Some(record) = nodes.get(node_id) else {
             return false;
         };
-        record.instances.values().any(|inst| {
+        const BUILDING: i32 = NodeInstanceState::Building as i32;
+        if record.instances.values().any(|inst| {
             inst.module_name == module
                 && matches!(
                     NodeInstanceState::try_from(inst.state),
                     Ok(NodeInstanceState::Building) | Ok(NodeInstanceState::Starting)
                 )
+        }) {
+            return true;
+        }
+        // A START/RESTART op can report BUILDING progress before any instance
+        // state report arrives; treat that as building too.
+        record.pending_ops.values().any(|op| {
+            !op.completed
+                && op.result_outcome.is_none()
+                && op.module_name == module
+                && matches!(
+                    NodeOpKind::try_from(op.kind),
+                    Ok(NodeOpKind::Start) | Ok(NodeOpKind::Restart)
+                )
+                && (op.last_state == Some(BUILDING) || op.last_stage == "build")
         })
+    }
+
+    /// Current build percent (0-100) for a remote module, taken from the latest
+    /// pending START/RESTART op's progress while it is building.
+    pub fn remote_instance_build_percent(&self, node_id: &str, module: &str) -> u32 {
+        let nodes = self.inner.nodes.lock().unwrap();
+        let Some(record) = nodes.get(node_id) else {
+            return 0;
+        };
+        if !self.lease_fresh(record, now_ms()) {
+            return 0;
+        }
+        const BUILDING: i32 = NodeInstanceState::Building as i32;
+        record
+            .pending_ops
+            .values()
+            .filter(|op| {
+                !op.completed
+                    && op.result_outcome.is_none()
+                    && op.module_name == module
+                    && matches!(
+                        NodeOpKind::try_from(op.kind),
+                        Ok(NodeOpKind::Start) | Ok(NodeOpKind::Restart)
+                    )
+                    && (op.last_state == Some(BUILDING) || op.last_stage == "build")
+            })
+            .map(|op| op.last_percent.min(100))
+            .max()
+            .unwrap_or(0)
     }
 
     pub fn operation_record(&self, node_id: &str, op_id: &str) -> Option<OpRecord> {

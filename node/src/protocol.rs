@@ -26,6 +26,7 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::{WebSocketStream, client_async};
 
+use crate::build_progress::{BuildProgress, package_count_from_metadata};
 use crate::config::{DEFAULT_HEARTBEAT_SECS, TransportMode, now_ms};
 use crate::identity::AckEpochDecision;
 use crate::manifest::{DiscoveredModule, build_inventory, resolve_module};
@@ -1042,27 +1043,32 @@ async fn handle_start(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperati
         return;
     };
 
-    let launch = match build_launch_spec(
-        &core.config,
-        &core.identity.node_id,
-        &core.identity.node_boot_id,
-        &module,
-        &instance_id,
-        &module_name,
-        &params,
-    ) {
-        Ok(launch) => launch,
-        Err(e) => {
-            tracing::warn!(op_id = %op_id, error = %e, "start rejected: invalid launch");
-            reject_op(
-                core,
-                outbound,
-                &op_id,
-                &instance_id,
-                "invalid_request",
-                "invalid_launch",
-            );
-            return;
+    let needs_build = module.binary_path.is_none() && has_build_recipe(&module);
+    let launch = if needs_build {
+        None
+    } else {
+        match build_launch_spec(
+            &core.config,
+            &core.identity.node_id,
+            &core.identity.node_boot_id,
+            &module,
+            &instance_id,
+            &module_name,
+            &params,
+        ) {
+            Ok(launch) => Some(launch),
+            Err(e) => {
+                tracing::warn!(op_id = %op_id, error = %e, "start rejected: invalid launch");
+                reject_op(
+                    core,
+                    outbound,
+                    &op_id,
+                    &instance_id,
+                    "invalid_request",
+                    "invalid_launch",
+                );
+                return;
+            }
         }
     };
 
@@ -1115,6 +1121,66 @@ async fn handle_start(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperati
         }
         let _ = stop_instance(core, &instance_id, true, 2).await;
     }
+    let _ = core.cancel_instance_build(&instance_id);
+
+    if needs_build {
+        let cancel = match begin_instance_build_tracking(
+            core,
+            &instance_id,
+            &module_name,
+            &op_id,
+            op.placement_generation,
+        )
+        .await
+        {
+            Ok(cancel) => cancel,
+            Err(_) => {
+                emit_result(
+                    core,
+                    outbound,
+                    &op_id,
+                    NodeOpOutcome::Failed,
+                    "stale_generation",
+                    0,
+                    "stale_generation",
+                );
+                finish_op(core, &op_id);
+                return;
+            }
+        };
+        emit_ack(
+            core,
+            outbound,
+            &op_id,
+            &instance_id,
+            NodeOpOutcome::Accepted,
+            "",
+        );
+        emit_progress(outbound, &op_id, InstanceState::Building, "build", "", 0);
+        let timeout_secs = if op.timeout_secs == 0 {
+            DEFAULT_BUILD_TIMEOUT_SECS
+        } else {
+            op.timeout_secs.max(DEFAULT_BUILD_TIMEOUT_SECS)
+        };
+        let serial_key = format!("instance:{instance_id}");
+        let serial = core.build_lock(&serial_key);
+        spawn_auto_build_task(
+            Arc::clone(core),
+            outbound.clone(),
+            op_id.clone(),
+            instance_id.clone(),
+            module_name.clone(),
+            source_name.clone(),
+            module.clone(),
+            params,
+            op.placement_generation,
+            timeout_secs,
+            cancel,
+            serial,
+        );
+        emit_state_report(core, outbound).await;
+        return;
+    }
 
     emit_ack(
         core,
@@ -1131,7 +1197,7 @@ async fn handle_start(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperati
         &module,
         &instance_id,
         &module_name,
-        &launch,
+        launch.as_ref().expect("launch resolved when no build needed"),
         params,
         op.placement_generation,
     )
@@ -1217,6 +1283,574 @@ fn build_command_spec(module: &DiscoveredModule) -> (String, Vec<String>) {
     (program, args)
 }
 
+/// Whether a module with no built binary should be auto-built on START.
+/// Explicit `build_command`/`build_flags` count, as do cargo-run manifests
+/// (default `cargo build --release`) and directories containing a Cargo.toml.
+fn has_build_recipe(module: &DiscoveredModule) -> bool {
+    if !module.manifest.build_command.trim().is_empty()
+        || !module.manifest.build_flags.is_empty()
+    {
+        return true;
+    }
+    if module
+        .manifest
+        .launch_command
+        .split_whitespace()
+        .next()
+        .is_some_and(is_cargo_program)
+    {
+        return true;
+    }
+    module.dir.join("Cargo.toml").is_file()
+}
+
+fn is_cargo_program(program: &str) -> bool {
+    Path::new(program)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n == "cargo" || n == "cargo.exe")
+}
+
+async fn cargo_metadata_package_count(module_dir: &Path) -> Option<u32> {
+    let fut = tokio::process::Command::new("cargo")
+        .args(["metadata", "--format-version", "1"])
+        .current_dir(module_dir)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(3), fut)
+        .await
+        .ok()?
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    package_count_from_metadata(&output.stdout)
+}
+
+struct BuildExecOutcome {
+    outcome: NodeOpOutcome,
+    reason: String,
+    exit_code: i32,
+    error_code: String,
+}
+
+enum BuildWait {
+    Exited(std::io::Result<std::process::ExitStatus>),
+    TimedOut,
+    Cancelled,
+}
+
+/// Run one build process with log streaming, progress estimation, timeout and
+/// optional cancellation (STOP while building). Shared by explicit BUILD ops
+/// and auto-build-on-START.
+#[allow(clippy::too_many_arguments)]
+async fn execute_build_process(
+    core: &Arc<NodeCore>,
+    outbound: &Outbound,
+    op_id: &str,
+    module: &DiscoveredModule,
+    module_name: &str,
+    log_instance_id: &str,
+    serial: Arc<tokio::sync::Mutex<()>>,
+    timeout_secs: u32,
+    mut cancel: Option<watch::Receiver<bool>>,
+    instance_build_id: Option<&str>,
+) -> BuildExecOutcome {
+    let is_cancelled = |cancel: &Option<watch::Receiver<bool>>| {
+        cancel.as_ref().is_some_and(|rx| *rx.borrow())
+    };
+    let cancelled_outcome = || BuildExecOutcome {
+        outcome: NodeOpOutcome::Cancelled,
+        reason: "cancelled".to_string(),
+        exit_code: -1,
+        error_code: "cancelled".to_string(),
+    };
+
+    let _serial_guard = serial.lock().await;
+    if is_cancelled(&cancel) {
+        return cancelled_outcome();
+    }
+
+    let (program, args) = build_command_spec(module);
+    let is_cargo = is_cargo_program(&program);
+    let total_crates = if is_cargo {
+        tokio::select! {
+            biased;
+            _ = async {
+                if let Some(rx) = cancel.as_mut() {
+                    if *rx.borrow() { return; }
+                    let _ = rx.changed().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => None,
+            count = cargo_metadata_package_count(&module.dir) => count,
+        }
+    } else {
+        None
+    };
+    if is_cancelled(&cancel) {
+        return cancelled_outcome();
+    }
+
+    let spec = LaunchSpec {
+        program,
+        args,
+        cwd: module.dir.clone(),
+        env: BTreeMap::new(),
+        data_dir: module.dir.clone(),
+    };
+    let mut child = match spawn_child(&spec) {
+        Ok(child) => child,
+        Err(e) => {
+            return BuildExecOutcome {
+                outcome: NodeOpOutcome::Failed,
+                reason: truncate_tail(
+                    &format!("spawn {}: {e}", spec.program),
+                    RESULT_REASON_MAX_CHARS,
+                ),
+                exit_code: 0,
+                error_code: "spawn_failed".to_string(),
+            };
+        }
+    };
+    let pid = child.id();
+    if let Some(pid) = pid {
+        core.register_build_pid(op_id, pid);
+        if let Some(instance_id) = instance_build_id {
+            core.set_instance_build_pid(instance_id, op_id, pid);
+        }
+    }
+    let ring = Arc::new(std::sync::Mutex::new(LogRing::new(BUILD_TAIL_CAP)));
+    let emitter = core.log_emitter(log_instance_id.to_string());
+    let estimator = Arc::new(std::sync::Mutex::new(BuildProgress::new(
+        is_cargo,
+        total_crates,
+    )));
+    let sink: LogChunkSink = {
+        let outbound = outbound.clone();
+        let op_id = op_id.to_string();
+        let estimator = estimator.clone();
+        Arc::new(move |chunk: &[u8]| {
+            emitter.emit(chunk);
+            let mut est = estimator.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(percent) = est.feed_bytes(chunk) {
+                emit_progress(
+                    &outbound,
+                    &op_id,
+                    InstanceState::Building,
+                    "build",
+                    "",
+                    percent,
+                );
+            }
+        })
+    };
+    let handles = spawn_log_readers(
+        &mut child,
+        ring.clone(),
+        format!("{module_name}:build"),
+        Some(sink),
+    );
+    if let Some(percent) = estimator
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .mark_started()
+    {
+        emit_progress(
+            outbound,
+            op_id,
+            InstanceState::Building,
+            "build",
+            "",
+            percent,
+        );
+    }
+
+    let waited = {
+        let wait = tokio::time::timeout(Duration::from_secs(timeout_secs as u64), child.wait());
+        tokio::pin!(wait);
+        if let Some(rx) = cancel.as_mut() {
+            if *rx.borrow() {
+                BuildWait::Cancelled
+            } else {
+                tokio::select! {
+                    biased;
+                    _ = rx.changed() => BuildWait::Cancelled,
+                    result = &mut wait => match result {
+                        Ok(status) => BuildWait::Exited(status),
+                        Err(_) => BuildWait::TimedOut,
+                    },
+                }
+            }
+        } else {
+            match wait.await {
+                Ok(status) => BuildWait::Exited(status),
+                Err(_) => BuildWait::TimedOut,
+            }
+        }
+    };
+
+    // Explicit cancellation wins even if the child happened to exit at the same
+    // time as the STOP request.
+    let effectively_cancelled = is_cancelled(&cancel) || matches!(waited, BuildWait::Cancelled);
+    let outcome = if effectively_cancelled {
+        if let Some(pid) = pid {
+            #[cfg(unix)]
+            crate::process::send_kill(pid);
+            #[cfg(not(unix))]
+            let _ = pid;
+        }
+        let _ = child.start_kill();
+        let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+        cancelled_outcome()
+    } else {
+        match waited {
+            BuildWait::Exited(Ok(status)) => {
+                let code = status.code().unwrap_or(-1);
+                if code == 0 {
+                    let percent = estimator
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .finish_success();
+                    emit_progress(
+                        outbound,
+                        op_id,
+                        InstanceState::Building,
+                        "build",
+                        "",
+                        percent,
+                    );
+                    BuildExecOutcome {
+                        outcome: NodeOpOutcome::Succeeded,
+                        reason: String::new(),
+                        exit_code: 0,
+                        error_code: String::new(),
+                    }
+                } else {
+                    let tail = ring
+                        .lock()
+                        .map(|ring| {
+                            String::from_utf8_lossy(&ring.snapshot())
+                                .trim()
+                                .to_string()
+                        })
+                        .unwrap_or_default();
+                    let reason = if tail.is_empty() {
+                        format!("build exited with code {code}")
+                    } else {
+                        truncate_tail(&tail, RESULT_REASON_MAX_CHARS)
+                    };
+                    BuildExecOutcome {
+                        outcome: NodeOpOutcome::Failed,
+                        reason,
+                        exit_code: code,
+                        error_code: "build_failed".to_string(),
+                    }
+                }
+            }
+            BuildWait::Exited(Err(e)) => BuildExecOutcome {
+                outcome: NodeOpOutcome::Failed,
+                reason: truncate_tail(&format!("wait for build: {e}"), RESULT_REASON_MAX_CHARS),
+                exit_code: -1,
+                error_code: "internal".to_string(),
+            },
+            BuildWait::TimedOut => {
+                if let Some(pid) = pid {
+                    #[cfg(unix)]
+                    crate::process::send_kill(pid);
+                    #[cfg(not(unix))]
+                    let _ = pid;
+                }
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+                BuildExecOutcome {
+                    outcome: NodeOpOutcome::Failed,
+                    reason: format!("build timed out after {timeout_secs}s"),
+                    exit_code: -1,
+                    error_code: "timeout".to_string(),
+                }
+            }
+            BuildWait::Cancelled => cancelled_outcome(),
+        }
+    };
+    for handle in handles {
+        let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
+    }
+    core.unregister_build(op_id);
+    if let Some(instance_id) = instance_build_id {
+        core.finish_instance_build(instance_id, op_id);
+    }
+    outcome
+}
+
+async fn begin_instance_build_tracking(
+    core: &NodeCore,
+    instance_id: &str,
+    module_name: &str,
+    op_id: &str,
+    generation: u64,
+) -> Result<watch::Receiver<bool>, crate::state::FenceError> {
+    {
+        let mut rt = core.runtime.lock().await;
+        rt.cancel_standby(instance_id);
+        rt.table
+            .begin_build(instance_id, module_name, generation, now_ms())?;
+    }
+    let (tx, rx) = watch::channel(false);
+    core.register_instance_build(instance_id, op_id, tx);
+    Ok(rx)
+}
+
+async fn mark_building_failed_if_current(
+    core: &NodeCore,
+    instance_id: &str,
+    generation: u64,
+    exit_code: Option<i32>,
+) {
+    let mut rt = core.runtime.lock().await;
+    let matches = rt.table.get(instance_id).is_some_and(|rec| {
+        rec.placement_generation == generation && rec.state == InstanceState::Building
+    });
+    if matches {
+        rt.table.mark_failed(instance_id, exit_code);
+    }
+}
+
+async fn mark_building_stopped_if_current(core: &NodeCore, instance_id: &str, generation: u64) {
+    let mut rt = core.runtime.lock().await;
+    let matches = rt.table.get(instance_id).is_some_and(|rec| {
+        rec.placement_generation == generation
+            && matches!(rec.state, InstanceState::Building | InstanceState::Starting)
+    });
+    if matches {
+        rt.table.mark_stopped(instance_id, None);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_auto_build_task(
+    core: Arc<NodeCore>,
+    outbound: Outbound,
+    op_id: String,
+    instance_id: String,
+    module_name: String,
+    source_name: String,
+    module: DiscoveredModule,
+    params: NodeStartParams,
+    generation: u64,
+    timeout_secs: u32,
+    cancel: watch::Receiver<bool>,
+    serial: Arc<tokio::sync::Mutex<()>>,
+) {
+    tokio::spawn(async move {
+        let log_instance_id = if instance_id.is_empty() {
+            module_name.clone()
+        } else {
+            instance_id.clone()
+        };
+        let cancel_check = cancel.clone();
+        let build = execute_build_process(
+            &core,
+            &outbound,
+            &op_id,
+            &module,
+            &module_name,
+            &log_instance_id,
+            serial,
+            timeout_secs,
+            Some(cancel),
+            Some(&instance_id),
+        )
+        .await;
+
+        match build.outcome {
+            NodeOpOutcome::Succeeded => {
+                let refreshed = resolve_module(&core.config.module_paths, &source_name)
+                    .unwrap_or_else(|| module.clone());
+                let launch = match build_launch_spec(
+                    &core.config,
+                    &core.identity.node_id,
+                    &core.identity.node_boot_id,
+                    &refreshed,
+                    &instance_id,
+                    &module_name,
+                    &params,
+                ) {
+                    Ok(launch) => launch,
+                    Err(e) => {
+                        mark_building_failed_if_current(&core, &instance_id, generation, None).await;
+                        emit_result(
+                            &core,
+                            &outbound,
+                            &op_id,
+                            NodeOpOutcome::Failed,
+                            &e,
+                            0,
+                            "invalid_launch",
+                        );
+                        emit_state_report(&core, &outbound).await;
+                        finish_op(&core, &op_id);
+                        return;
+                    }
+                };
+                if *cancel_check.borrow() {
+                    mark_building_stopped_if_current(&core, &instance_id, generation).await;
+                    emit_progress(
+                        &outbound,
+                        &op_id,
+                        InstanceState::Stopped,
+                        "stopped",
+                        "",
+                        100,
+                    );
+                    emit_result(
+                        &core,
+                        &outbound,
+                        &op_id,
+                        NodeOpOutcome::Cancelled,
+                        "cancelled",
+                        -1,
+                        "cancelled",
+                    );
+                    emit_state_report(&core, &outbound).await;
+                    finish_op(&core, &op_id);
+                    return;
+                }
+                emit_progress(
+                    &outbound,
+                    &op_id,
+                    InstanceState::Starting,
+                    "starting",
+                    "",
+                    100,
+                );
+                match spawn_instance(
+                    &core,
+                    &refreshed,
+                    &instance_id,
+                    &module_name,
+                    &launch,
+                    params,
+                    generation,
+                )
+                .await
+                {
+                    Ok(_pid) => {
+                        emit_progress(
+                            &outbound,
+                            &op_id,
+                            InstanceState::Running,
+                            "running",
+                            "",
+                            100,
+                        );
+                        emit_result(
+                            &core,
+                            &outbound,
+                            &op_id,
+                            NodeOpOutcome::Succeeded,
+                            "",
+                            0,
+                            "",
+                        );
+                    }
+                    Err(StartError::Fence(_)) => {
+                        emit_result(
+                            &core,
+                            &outbound,
+                            &op_id,
+                            NodeOpOutcome::Failed,
+                            "stale_generation",
+                            0,
+                            "stale_generation",
+                        );
+                    }
+                    Err(StartError::Config(e)) => {
+                        tracing::warn!(op_id = %op_id, error = %e, "start failed writing config");
+                        emit_result(
+                            &core,
+                            &outbound,
+                            &op_id,
+                            NodeOpOutcome::Failed,
+                            &e,
+                            0,
+                            "config_write_failed",
+                        );
+                    }
+                    Err(StartError::Spawn(e)) => {
+                        tracing::warn!(op_id = %op_id, error = %e, "start failed spawning process");
+                        emit_result(
+                            &core,
+                            &outbound,
+                            &op_id,
+                            NodeOpOutcome::Failed,
+                            &e,
+                            0,
+                            "spawn_failed",
+                        );
+                    }
+                }
+                emit_state_report(&core, &outbound).await;
+                finish_op(&core, &op_id);
+            }
+            NodeOpOutcome::Cancelled => {
+                mark_building_stopped_if_current(&core, &instance_id, generation).await;
+                emit_progress(
+                    &outbound,
+                    &op_id,
+                    InstanceState::Stopped,
+                    "stopped",
+                    "",
+                    100,
+                );
+                emit_result(
+                    &core,
+                    &outbound,
+                    &op_id,
+                    NodeOpOutcome::Cancelled,
+                    "cancelled",
+                    -1,
+                    "cancelled",
+                );
+                emit_state_report(&core, &outbound).await;
+                finish_op(&core, &op_id);
+            }
+            _ => {
+                let exit_code = build.exit_code;
+                mark_building_failed_if_current(
+                    &core,
+                    &instance_id,
+                    generation,
+                    (exit_code != 0).then_some(exit_code),
+                )
+                .await;
+                emit_progress(
+                    &outbound,
+                    &op_id,
+                    InstanceState::Failed,
+                    "failed",
+                    "",
+                    100,
+                );
+                emit_result(
+                    &core,
+                    &outbound,
+                    &op_id,
+                    NodeOpOutcome::Failed,
+                    &build.reason,
+                    exit_code,
+                    &build.error_code,
+                );
+                emit_state_report(&core, &outbound).await;
+                finish_op(&core, &op_id);
+            }
+        }
+    });
+}
+
 async fn handle_build(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperation) {
     let op_id = op.op_id.clone();
     let instance_id = op.instance_id.trim().to_string();
@@ -1257,7 +1891,6 @@ async fn handle_build(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperati
         return;
     };
 
-    let (program, args) = build_command_spec(&module);
     let timeout_secs = if op.timeout_secs == 0 {
         DEFAULT_BUILD_TIMEOUT_SECS
     } else {
@@ -1288,116 +1921,27 @@ async fn handle_build(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOperati
     emit_progress(outbound, &op_id, InstanceState::Building, "build", "", 0);
 
     tokio::spawn(async move {
-        let _serial_guard = serial.lock().await;
-        let spec = LaunchSpec {
-            program,
-            args,
-            cwd: module.dir.clone(),
-            env: BTreeMap::new(),
-            data_dir: module.dir.clone(),
-        };
-        let mut child = match spawn_child(&spec) {
-            Ok(child) => child,
-            Err(e) => {
-                let reason = truncate_tail(
-                    &format!("spawn {}: {e}", spec.program),
-                    RESULT_REASON_MAX_CHARS,
-                );
-                emit_result(
-                    &core_task,
-                    &outbound_task,
-                    &op_id,
-                    NodeOpOutcome::Failed,
-                    &reason,
-                    0,
-                    "spawn_failed",
-                );
-                finish_op(&core_task, &op_id);
-                return;
-            }
-        };
-        let pid = child.id();
-        if let Some(pid) = pid {
-            core_task.register_build_pid(&op_id, pid);
-        }
-        let ring = Arc::new(std::sync::Mutex::new(LogRing::new(BUILD_TAIL_CAP)));
-        let emitter = core_task.log_emitter(log_instance_id.clone());
-        let sink: LogChunkSink = Arc::new(move |chunk: &[u8]| emitter.emit(chunk));
-        let handles = spawn_log_readers(
-            &mut child,
-            ring.clone(),
-            format!("{module_name}:build"),
-            Some(sink),
-        );
-
-        let wait = tokio::time::timeout(
-            Duration::from_secs(timeout_secs as u64),
-            child.wait(),
+        let result = execute_build_process(
+            &core_task,
+            &outbound_task,
+            &op_id,
+            &module,
+            &module_name,
+            &log_instance_id,
+            serial,
+            timeout_secs,
+            None,
+            None,
         )
         .await;
-
-        let (outcome, reason, exit_code, error_code) = match wait {
-            Ok(Ok(status)) => {
-                for handle in handles {
-                    let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
-                }
-                let code = status.code().unwrap_or(-1);
-                if code == 0 {
-                    (NodeOpOutcome::Succeeded, String::new(), 0, "")
-                } else {
-                    let tail = ring
-                        .lock()
-                        .map(|ring| {
-                            String::from_utf8_lossy(&ring.snapshot())
-                                .trim()
-                                .to_string()
-                        })
-                        .unwrap_or_default();
-                    let reason = if tail.is_empty() {
-                        format!("build exited with code {code}")
-                    } else {
-                        truncate_tail(&tail, RESULT_REASON_MAX_CHARS)
-                    };
-                    (NodeOpOutcome::Failed, reason, code, "build_failed")
-                }
-            }
-            Ok(Err(e)) => {
-                for handle in handles {
-                    let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
-                }
-                let reason =
-                    truncate_tail(&format!("wait for build: {e}"), RESULT_REASON_MAX_CHARS);
-                (NodeOpOutcome::Failed, reason, -1, "internal")
-            }
-            Err(_) => {
-                if let Some(pid) = pid {
-                    crate::process::send_kill(pid);
-                    let _ = child.start_kill();
-                    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
-                } else {
-                    let _ = child.start_kill();
-                    let _ = child.wait().await;
-                }
-                for handle in handles {
-                    let _ = tokio::time::timeout(Duration::from_millis(500), handle).await;
-                }
-                (
-                    NodeOpOutcome::Failed,
-                    format!("build timed out after {timeout_secs}s"),
-                    -1,
-                    "timeout",
-                )
-            }
-        };
-        core_task.unregister_build(&op_id);
         emit_result(
             &core_task,
             &outbound_task,
             &op_id,
-            outcome,
-            &reason,
-            exit_code,
-            error_code,
+            result.outcome,
+            &result.reason,
+            result.exit_code,
+            &result.error_code,
         );
         finish_op(&core_task, &op_id);
     });
@@ -1634,27 +2178,32 @@ async fn handle_restart(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOpera
         );
         return;
     };
-    let launch = match build_launch_spec(
-        &core.config,
-        &core.identity.node_id,
-        &core.identity.node_boot_id,
-        &module,
-        &instance_id,
-        &module_name,
-        &params,
-    ) {
-        Ok(launch) => launch,
-        Err(e) => {
-            tracing::warn!(op_id = %op_id, error = %e, "restart rejected: invalid launch");
-            reject_op(
-                core,
-                outbound,
-                &op_id,
-                &instance_id,
-                "invalid_request",
-                "invalid_launch",
-            );
-            return;
+    let needs_build = module.binary_path.is_none() && has_build_recipe(&module);
+    let launch = if needs_build {
+        None
+    } else {
+        match build_launch_spec(
+            &core.config,
+            &core.identity.node_id,
+            &core.identity.node_boot_id,
+            &module,
+            &instance_id,
+            &module_name,
+            &params,
+        ) {
+            Ok(launch) => Some(launch),
+            Err(e) => {
+                tracing::warn!(op_id = %op_id, error = %e, "restart rejected: invalid launch");
+                reject_op(
+                    core,
+                    outbound,
+                    &op_id,
+                    &instance_id,
+                    "invalid_request",
+                    "invalid_launch",
+                );
+                return;
+            }
         }
     };
 
@@ -1688,6 +2237,59 @@ async fn handle_restart(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOpera
         let mut rt = core.runtime.lock().await;
         rt.table.increment_restart_count(&instance_id);
     }
+
+    if needs_build {
+        let cancel = match begin_instance_build_tracking(
+            core,
+            &instance_id,
+            &module_name,
+            &op_id,
+            op.placement_generation,
+        )
+        .await
+        {
+            Ok(cancel) => cancel,
+            Err(_) => {
+                emit_result(
+                    core,
+                    outbound,
+                    &op_id,
+                    NodeOpOutcome::Failed,
+                    "stale_generation",
+                    0,
+                    "stale_generation",
+                );
+                emit_state_report(core, outbound).await;
+                finish_op(core, &op_id);
+                return;
+            }
+        };
+        emit_progress(outbound, &op_id, InstanceState::Building, "build", "", 0);
+        let timeout_secs = if op.timeout_secs == 0 {
+            DEFAULT_BUILD_TIMEOUT_SECS
+        } else {
+            op.timeout_secs.max(DEFAULT_BUILD_TIMEOUT_SECS)
+        };
+        let serial_key = format!("instance:{instance_id}");
+        let serial = core.build_lock(&serial_key);
+        spawn_auto_build_task(
+            Arc::clone(core),
+            outbound.clone(),
+            op_id.clone(),
+            instance_id.clone(),
+            module_name.clone(),
+            source_name.clone(),
+            module.clone(),
+            params,
+            op.placement_generation,
+            timeout_secs,
+            cancel,
+            serial,
+        );
+        emit_state_report(core, outbound).await;
+        return;
+    }
+
     emit_progress(outbound, &op_id, InstanceState::Starting, "starting", "", 50);
 
     match spawn_instance(
@@ -1695,7 +2297,7 @@ async fn handle_restart(core: &Arc<NodeCore>, outbound: &Outbound, op: NodeOpera
         &module,
         &instance_id,
         &module_name,
-        &launch,
+        launch.as_ref().expect("launch resolved when no build needed"),
         params,
         op.placement_generation,
     )
@@ -2265,6 +2867,205 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn binary_route() -> serde_json::Value {
+        let mut arch = serde_json::Map::new();
+        arch.insert(
+            std::env::consts::ARCH.to_string(),
+            serde_json::json!("target/release/m"),
+        );
+        let mut map = serde_json::Map::new();
+        map.insert(
+            std::env::consts::OS.to_string(),
+            serde_json::Value::Object(arch),
+        );
+        serde_json::Value::Object(map)
+    }
+
+    fn write_binary_module(root: &Path, name: &str, build_script: &str) {
+        let dir = root.join("mods").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("build.sh"), build_script).unwrap();
+        let manifest = serde_json::json!({
+            "name": name,
+            "version": "0.1.0",
+            "binary": binary_route(),
+            "build_command": "sh",
+            "build_flags": ["build.sh"],
+            "launch_command": "sh",
+            "command_flags": ["-c", "sleep 30"]
+        });
+        fs::write(
+            dir.join("cockatiel_module_info.json"),
+            serde_json::to_string(&manifest).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_auto_builds_missing_binary_streams_progress_and_runs_binary() {
+        let dir = temp_dir("proto-start-build");
+        let mut h = harness(&dir);
+        h.core.set_epoch(1);
+        write_binary_module(
+            &dir,
+            "autobuild",
+            "#!/bin/sh\necho compiling-out\necho compiling-err >&2\nmkdir -p target/release\nprintf '#!/bin/sh\\nexec sleep 30\\n' > target/release/m\nchmod +x target/release/m\n",
+        );
+
+        let mut start = op("op-start-build", NodeOpKind::Start, "inst-b", "autobuild", 1);
+        start.params = Some(OpParams::Start(NodeStartParams {
+            config_json: br#"{"hello":"build"}"#.to_vec(),
+            ..Default::default()
+        }));
+        process_operation(&h.core, &h.outbound, start).await;
+        let (envs, result) = h.wait_for_result("op-start-build").await;
+        assert_eq!(result.outcome, NodeOpOutcome::Succeeded as i32, "{}", result.reason);
+        assert!(envs.iter().any(|env| matches!(
+            &env.payload,
+            Some(NodePayload::OperationProgress(p))
+                if p.state == InstanceState::Building.to_proto()
+                    && p.stage == "build"
+                    && p.percent <= 100
+        )));
+        assert!(envs.iter().any(|env| matches!(
+            &env.payload,
+            Some(NodePayload::LogChunk(chunk))
+                if String::from_utf8_lossy(&chunk.data).contains("compiling")
+        )));
+        assert!(envs.iter().any(|env| matches!(
+            &env.payload,
+            Some(NodePayload::OperationProgress(p))
+                if p.state == InstanceState::Running.to_proto() && p.percent == 100
+        )));
+        assert!(dir.join("mods/autobuild/target/release/m").is_file());
+        assert_eq!(
+            fs::read_to_string(dir.join("data/modules/autobuild/config.json")).unwrap(),
+            r#"{"hello":"build"}"#
+        );
+        {
+            let rt = h.core.runtime.lock().await;
+            let rec = rt.table.get("inst-b").unwrap();
+            assert_eq!(rec.state, InstanceState::Running);
+            assert!(rec.pid.is_some());
+        }
+        let _ = crate::runtime::stop_instance(&h.core, "inst-b", false, 0).await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_auto_build_failure_marks_failed_and_returns_build_failed_tail() {
+        let dir = temp_dir("proto-start-build-fail");
+        let mut h = harness(&dir);
+        h.core.set_epoch(1);
+        write_binary_module(
+            &dir,
+            "failbuild",
+            "#!/bin/sh\necho boom-tail >&2\nexit 7\n",
+        );
+        let start = op("op-start-fail", NodeOpKind::Start, "inst-f", "failbuild", 1);
+        process_operation(&h.core, &h.outbound, start).await;
+        let (_envs, result) = h.wait_for_result("op-start-fail").await;
+        assert_eq!(result.outcome, NodeOpOutcome::Failed as i32);
+        assert_eq!(result.error_code, "build_failed");
+        assert_eq!(result.exit_code, 7);
+        assert!(result.reason.contains("boom-tail"), "{}", result.reason);
+        {
+            let rt = h.core.runtime.lock().await;
+            assert_eq!(rt.table.get("inst-f").unwrap().state, InstanceState::Failed);
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_during_auto_build_cancels_build_and_later_start_works() {
+        let dir = temp_dir("proto-start-build-stop");
+        let mut h = harness(&dir);
+        h.core.set_epoch(1);
+        write_binary_module(
+            &dir,
+            "slowbuild",
+            "#!/bin/sh\nif [ ! -f second_run ]; then\n  touch build_started\n  sleep 5\nelse\n  mkdir -p target/release\n  printf '#!/bin/sh\\nexec sleep 30\\n' > target/release/m\n  chmod +x target/release/m\nfi\n",
+        );
+        let start = op("op-start-slow", NodeOpKind::Start, "inst-s", "slowbuild", 1);
+        process_operation(&h.core, &h.outbound, start).await;
+        for _ in 0..100 {
+            if dir.join("mods/slowbuild/build_started").is_file() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(dir.join("mods/slowbuild/build_started").is_file());
+        {
+            let rt = h.core.runtime.lock().await;
+            assert_eq!(rt.table.get("inst-s").unwrap().state, InstanceState::Building);
+        }
+
+        let stop = op("op-stop-build", NodeOpKind::Stop, "inst-s", "slowbuild", 1);
+        process_operation(&h.core, &h.outbound, stop).await;
+        let (_stop_envs, stop_result) = h.wait_for_result("op-stop-build").await;
+        assert_eq!(stop_result.outcome, NodeOpOutcome::Succeeded as i32);
+        {
+            let rt = h.core.runtime.lock().await;
+            assert_eq!(rt.table.get("inst-s").unwrap().state, InstanceState::Stopped);
+        }
+        // The START op reports cancellation, and the killed build must not
+        // continue to completion.
+        let (_envs, start_result) = h.wait_for_result("op-start-slow").await;
+        assert_eq!(start_result.outcome, NodeOpOutcome::Cancelled as i32);
+        assert!(!dir.join("mods/slowbuild/target/release/m").exists());
+
+        // A later START runs a fresh build and launches.
+        fs::write(dir.join("mods/slowbuild/second_run"), b"1").unwrap();
+        let start2 = op("op-start-slow-2", NodeOpKind::Start, "inst-s", "slowbuild", 2);
+        process_operation(&h.core, &h.outbound, start2).await;
+        let (_envs, result2) = h.wait_for_result("op-start-slow-2").await;
+        assert_eq!(result2.outcome, NodeOpOutcome::Succeeded as i32, "{}", result2.reason);
+        {
+            let rt = h.core.runtime.lock().await;
+            assert_eq!(rt.table.get("inst-s").unwrap().state, InstanceState::Running);
+        }
+        let _ = crate::runtime::stop_instance(&h.core, "inst-s", false, 0).await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn start_uses_existing_prebuilt_binary_without_building() {
+        let dir = temp_dir("proto-start-prebuilt");
+        let mut h = harness(&dir);
+        h.core.set_epoch(1);
+        write_binary_module(
+            &dir,
+            "prebuilt",
+            "#!/bin/sh\ntouch build_ran\nexit 1\n",
+        );
+        let bin_dir = dir.join("mods/prebuilt/target/release");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let bin = bin_dir.join("m");
+        fs::write(&bin, b"#!/bin/sh\nexec sleep 30\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&bin, perms).unwrap();
+        }
+        let start = op("op-start-prebuilt", NodeOpKind::Start, "inst-p", "prebuilt", 1);
+        process_operation(&h.core, &h.outbound, start).await;
+        let (_envs, result) = h.wait_for_result("op-start-prebuilt").await;
+        assert_eq!(result.outcome, NodeOpOutcome::Succeeded as i32);
+        assert!(!dir.join("mods/prebuilt/build_ran").exists());
+        {
+            let rt = h.core.runtime.lock().await;
+            assert_eq!(rt.table.get("inst-p").unwrap().state, InstanceState::Running);
+        }
+        let _ = crate::runtime::stop_instance(&h.core, "inst-p", false, 0).await;
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]

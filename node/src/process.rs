@@ -196,6 +196,21 @@ pub fn build_launch_spec(
         )
     } else if !module.manifest.launch_command.trim().is_empty() {
         let mut args = module.manifest.command_flags.clone();
+        // Mirror the engine's supervision.append_conn_args: `cargo run --release
+        // -- --ip ...` needs the `--` separator or cargo rejects the module args.
+        let mut command_tokens: Vec<String> = module
+            .manifest
+            .launch_command
+            .split_whitespace()
+            .map(String::from)
+            .collect();
+        command_tokens.extend(module.manifest.command_flags.iter().cloned());
+        if command_tokens
+            .iter()
+            .any(|s| s == "run" || s == "start" || s == "exec")
+        {
+            args.push("--".to_string());
+        }
         args.extend(conn_args);
         (
             module.manifest.launch_command.clone(),
@@ -558,6 +573,43 @@ mod tests {
             vec!["-c", "echo hi", "--ip", "127.0.0.1", "--port", "9735", "--name", "foo"]
         );
         assert_eq!(spec.cwd, mod_dir);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launch_spec_inserts_dash_dash_for_cargo_run_like_flags() {
+        let dir = temp_dir("spec-cargo");
+        let cfg = test_config(&dir);
+        let mod_dir = dir.join("mods").join("foo");
+        for (launch, flags) in [
+            ("cargo", vec!["run", "--release"]),
+            ("cargo", vec!["start"]),
+            ("cargo", vec!["exec"]),
+            ("cargo run --release", vec![]),
+        ] {
+            let manifest: Manifest = serde_json::from_value(serde_json::json!({
+                "name": "foo",
+                "launch_command": launch,
+                "command_flags": flags
+            }))
+            .unwrap();
+            let m = module(&mod_dir, None, manifest);
+            let spec = build_launch_spec(
+                &cfg,
+                "n",
+                "b",
+                &m,
+                "i",
+                "foo",
+                &NodeStartParams::default(),
+            )
+            .unwrap();
+            let dash = spec.args.iter().position(|a| a == "--").expect("-- separator");
+            assert_eq!(
+                &spec.args[dash + 1..],
+                &["--ip", "127.0.0.1", "--port", "9735", "--name", "foo"]
+            );
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 

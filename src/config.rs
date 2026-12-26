@@ -1034,19 +1034,30 @@ pub fn ensure_secrets(state: &Arc<Mutex<ConfigState>>) -> String {
     let pin = pin.unwrap_or_else(|| 100000 + (Uuid::new_v4().as_u128() % 900000) as u32);
     let secret = secret.unwrap_or_else(|| Uuid::new_v4().to_string());
 
-    // 4. Persist to `.env` (owner-only). Secrets are generated when missing;
-    //    settings are written with their code-default so they are present and
-    //    editable in place (a real environment variable always wins at load).
-    write_env_file(
-        &dir,
-        &[
-            ("COCKATIEL_PIN", &pin.to_string()),
-            ("COCKATIEL_JWT_SECRET", &secret),
-            ("COCKATIEL_BIND_IP", "127.0.0.1"),
-            ("USER_DB_HOST", "127.0.0.1"),
-            ("USER_DB_PORT", "9736"),
-        ],
-    );
+    // 4. Persist to `.env` (owner-only). Secrets are written from the resolved
+    //    values; connection settings are only backfilled when missing so an
+    //    operator-prepared bind address (e.g. 0.0.0.0 for remote modules) is
+    //    never clobbered back to 127.0.0.1 on every engine start.
+    let pin_s = pin.to_string();
+    let existing_env = fs::read_to_string(env_path(&dir)).unwrap_or_default();
+    let has_key = |key: &str| {
+        let prefix = format!("{key}=");
+        existing_env.lines().any(|l| l.trim().starts_with(&prefix))
+    };
+    let mut pairs: Vec<(&str, &str)> = vec![
+        ("COCKATIEL_PIN", pin_s.as_str()),
+        ("COCKATIEL_JWT_SECRET", secret.as_str()),
+    ];
+    for (key, default) in [
+        ("COCKATIEL_BIND_IP", "127.0.0.1"),
+        ("USER_DB_HOST", "127.0.0.1"),
+        ("USER_DB_PORT", "9736"),
+    ] {
+        if !has_key(key) {
+            pairs.push((key, default));
+        }
+    }
+    write_env_file(&dir, &pairs);
 
     // 5. Strip the legacy secrets out of config.json so settings stay
     // non-sensitive, and apply the resolved values to the in-memory config.

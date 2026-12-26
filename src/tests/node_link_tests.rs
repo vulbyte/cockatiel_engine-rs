@@ -333,6 +333,63 @@ async fn send_operation_offline_errors_and_tracks_ack_progress_result_idempotent
     assert!(err.contains("offline"), "err: {err}");
 }
 
+#[tokio::test]
+async fn remote_build_progress_and_building_recognize_start_op_in_building_state() {
+    let hub = silent_hub(7, 30, HashMap::new());
+    let (ack, _rx) = register_valid(&hub, 1, "node-1", "boot-1");
+    assert!(ack.accepted);
+    let op = NodeOperation {
+        op_id: "op-build-start".into(),
+        kind: NodeOpKind::Start as i32,
+        instance_id: "inst-b".into(),
+        module_name: "mod".into(),
+        node_id: "node-1".into(),
+        engine_epoch: 7,
+        placement_generation: 1,
+        timeout_secs: 60,
+        source_module_name: String::new(),
+        params: Some(Params::Start(NodeStartParams::default())),
+    };
+    hub.send_operation("node-1", op).unwrap();
+    // No instance state report yet; START progress BUILDING is enough.
+    assert!(!hub.remote_instance_building("node-1", "mod"));
+    assert_eq!(hub.remote_instance_build_percent("node-1", "mod"), 0);
+
+    for (percent, expected) in [(25u32, 25u32), (64, 64)] {
+        hub.handle_envelope(
+            "node-1",
+            1,
+            envelope(Payload::OperationProgress(NodeOperationProgress {
+                op_id: "op-build-start".into(),
+                state: NodeInstanceState::Building as i32,
+                stage: "build".into(),
+                detail: String::new(),
+                percent,
+            })),
+        )
+        .unwrap();
+        assert!(hub.remote_instance_building("node-1", "mod"));
+        assert_eq!(hub.remote_instance_build_percent("node-1", "mod"), expected);
+    }
+
+    // Once the build finishes and the instance state report says running, the
+    // build percent drops to 0 and building turns false.
+    hub.handle_envelope(
+        "node-1",
+        1,
+        envelope(Payload::OperationProgress(NodeOperationProgress {
+            op_id: "op-build-start".into(),
+            state: NodeInstanceState::Running as i32,
+            stage: "running".into(),
+            detail: String::new(),
+            percent: 100,
+        })),
+    )
+    .unwrap();
+    assert!(!hub.remote_instance_building("node-1", "mod"));
+    assert_eq!(hub.remote_instance_build_percent("node-1", "mod"), 0);
+}
+
 #[test]
 fn standby_state_is_not_active_and_standby_decision_completes_pending_op() {
     let hub = silent_hub(1, 30, HashMap::new());
